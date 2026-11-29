@@ -114,63 +114,63 @@ export class StaffService {
       throw new ConflictException(`Staff member with Official Email '${email}' already exists in your organization (${existingEmail.firstName} ${existingEmail.lastName || ''} - ${existingEmail.employeeCode}).`);
     }
 
-    // Provision auth user only if explicitly requested; HR onboarding defaults to profile-only
+    // Create an unprovisioned user shell so IT Governance can view and provision credentials
     let userId: string | null = null;
-    if (dto.createAuthAccount === true) {
-      try {
-        const passwordHash = await bcrypt.hash(dto.password || 'password123', 10);
-        let userRole: Role = Role.FACULTY;
-        if (dto.staffType === 'Administrative' || dto.staffType === 'Non-Teaching') {
-          userRole = Role.CAMPUS_ADMIN;
-        }
+    try {
+      const isTeaching = dto.staffType === 'Teaching' || dto.staffType === 'Faculty';
+      let userRole: Role = isTeaching ? Role.FACULTY : Role.CAMPUS_ADMIN;
 
-        const existingUser = await this.prisma.user.findFirst({
-          where: { tenantId, email: email.toLowerCase() },
+      const existingUser = await this.prisma.user.findFirst({
+        where: {
+          tenantId,
+          OR: [
+            { email: email.toLowerCase() },
+            { employeeCode },
+          ],
+        },
+      });
+
+      if (existingUser) {
+        userId = existingUser.id;
+      } else {
+        const user = await this.prisma.user.create({
+          data: {
+            tenantId,
+            role: userRole,
+            name: `${firstName} ${lastName || ''}`.trim(),
+            email: email.toLowerCase(),
+            passwordHash: dto.createAuthAccount && dto.password ? await bcrypt.hash(dto.password, 10) : 'PENDING_IT_PROVISIONING',
+            phone: dto.phone || null,
+            employeeCode,
+            department: dto.departmentName || null,
+            designation,
+            status: dto.createAuthAccount && dto.password ? 'active' : 'pending_provisioning',
+          },
         });
+        userId = user.id;
 
-        if (existingUser) {
-          userId = existingUser.id;
-        } else {
-          const user = await this.prisma.user.create({
-            data: {
-              tenantId,
-              role: userRole,
-              name: `${firstName} ${lastName || ''}`.trim(),
-              email: email.toLowerCase(),
-              passwordHash,
-              phone: dto.phone || null,
-              employeeCode,
-              department: dto.departmentName || null,
-              designation,
-            },
-          });
-          userId = user.id;
+        // Automatically assign standard default Access Group based on Staff Type & Designation
+        let defaultGroup = 'Faculty / Teaching Staff';
+        const des = (designation || '').toLowerCase();
+        if (des.includes('hr')) defaultGroup = 'HR Operations Executive';
+        else if (des.includes('account') || des.includes('fee')) defaultGroup = 'Accounts Officer / Fee Cashier';
+        else if (des.includes('admiss')) defaultGroup = 'Admissions Counselor';
+        else if (des.includes('exam')) defaultGroup = 'Examinations Assistant';
+        else if (des.includes('hostel') || des.includes('warden')) defaultGroup = 'Hostel Warden';
+        else if (des.includes('transport')) defaultGroup = 'Transport Supervisor';
+        else if (des.includes('librar')) defaultGroup = 'Librarian / Library Assistant';
+        else if (des.includes('placement')) defaultGroup = 'Training & Placement Officer (TPO)';
+        else if (!isTeaching) defaultGroup = 'Front Office / Reception Desk';
 
-          // Automatically assign standard Access Group based on Staff Type & Designation
-          let defaultGroup = 'Faculty / Teaching Staff';
-          if (dto.staffType === 'Administrative' || dto.staffType === 'Non-Teaching') {
-            const des = (designation || '').toLowerCase();
-            if (des.includes('hr')) defaultGroup = 'HR Operations Executive';
-            else if (des.includes('account') || des.includes('fee')) defaultGroup = 'Accounts Officer / Fee Cashier';
-            else if (des.includes('admiss')) defaultGroup = 'Admissions Counselor';
-            else if (des.includes('exam')) defaultGroup = 'Examinations Assistant';
-            else if (des.includes('hostel') || des.includes('warden')) defaultGroup = 'Hostel Warden';
-            else if (des.includes('transport')) defaultGroup = 'Transport Supervisor';
-            else if (des.includes('librar')) defaultGroup = 'Librarian / Library Assistant';
-            else if (des.includes('placement')) defaultGroup = 'Training & Placement Officer (TPO)';
-            else defaultGroup = 'Front Office / Reception Desk';
-          }
-
-          const settingKey = `${tenantId}:user_access_group:${user.id}`;
-          await this.prisma.platformSetting.upsert({
-            where: { key: settingKey },
-            create: { key: settingKey, value: [defaultGroup] },
-            update: { value: [defaultGroup] },
-          });
-        }
-      } catch (e) {
-        // Fallback: Continue profile creation even if auth record creation hit conflict
+        const settingKey = `${tenantId}:user_access_group:${user.id}`;
+        await this.prisma.platformSetting.upsert({
+          where: { key: settingKey },
+          create: { key: settingKey, value: [defaultGroup] },
+          update: { value: [defaultGroup] },
+        });
       }
+    } catch (e) {
+      // Continue profile creation even if auth shell creation hit conflict
     }
 
     return this.prisma.staffProfile.create({

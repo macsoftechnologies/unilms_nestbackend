@@ -345,6 +345,66 @@ export class AuthService {
   }
 
   async getUsers(tenantId: string) {
+    // Ensure all existing staff profiles are linked to a User account for IT governance
+    try {
+      const unlinkedStaff = await this.prisma.staffProfile.findMany({
+        where: { tenantId, userId: null },
+        include: { department: true },
+      });
+      for (const staff of unlinkedStaff) {
+        let u = await this.prisma.user.findFirst({
+          where: {
+            tenantId,
+            OR: [
+              { employeeCode: staff.employeeCode },
+              { email: staff.email.toLowerCase() },
+            ],
+          },
+        });
+        if (!u) {
+          const isTeaching = staff.staffType === 'Teaching' || staff.staffType === 'Faculty';
+          u = await this.prisma.user.create({
+            data: {
+              tenantId,
+              role: isTeaching ? Role.FACULTY : Role.CAMPUS_ADMIN,
+              name: `${staff.firstName} ${staff.lastName || ''}`.trim(),
+              email: staff.email.toLowerCase(),
+              phone: staff.phone || null,
+              passwordHash: 'PENDING_IT_PROVISIONING',
+              employeeCode: staff.employeeCode,
+              department: staff.department?.name || 'Central Administration',
+              designation: staff.designation || 'Staff Member',
+              status: 'pending_provisioning',
+            },
+          });
+          let defaultGroup = 'Faculty / Teaching Staff';
+          const des = (staff.designation || '').toLowerCase();
+          if (des.includes('hr')) defaultGroup = 'HR Operations Executive';
+          else if (des.includes('account') || des.includes('fee')) defaultGroup = 'Accounts Officer / Fee Cashier';
+          else if (des.includes('admiss')) defaultGroup = 'Admissions Counselor';
+          else if (des.includes('exam')) defaultGroup = 'Examinations Assistant';
+          else if (des.includes('hostel') || des.includes('warden')) defaultGroup = 'Hostel Warden';
+          else if (des.includes('transport')) defaultGroup = 'Transport Supervisor';
+          else if (des.includes('librar')) defaultGroup = 'Librarian / Library Assistant';
+          else if (des.includes('placement')) defaultGroup = 'Training & Placement Officer (TPO)';
+          else if (!isTeaching) defaultGroup = 'Front Office / Reception Desk';
+
+          const settingKey = `${tenantId}:user_access_group:${u.id}`;
+          await this.prisma.platformSetting.upsert({
+            where: { key: settingKey },
+            create: { key: settingKey, value: [defaultGroup] },
+            update: { value: [defaultGroup] },
+          });
+        }
+        await this.prisma.staffProfile.update({
+          where: { id: staff.id },
+          data: { userId: u.id },
+        });
+      }
+    } catch (e) {
+      // Continue even if unlinked staff sync hit transient issue
+    }
+
     await this.ensureAllInstitutionalUsers(tenantId);
 
     const [users, rbacSettings] = await Promise.all([
