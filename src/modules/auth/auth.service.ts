@@ -581,7 +581,7 @@ export class AuthService {
       action: 'CREATE',
       recordId: user.id,
       recordLabel: `User: ${user.name} (${user.email || user.employeeCode || user.id})`,
-      fieldChanged: 'access_groups',
+      fieldChanged: 'Assigned Access Roles',
       newValue: Array.isArray(data.access_groups) ? data.access_groups.join(', ') : user.role,
     });
 
@@ -644,34 +644,39 @@ export class AuthService {
     });
 
     const label = `User: ${updated.name} (${updated.email || updated.employeeCode || id})`;
+    const isInitialProvision =
+      existing.status === 'pending_provisioning' || existing.passwordHash === 'PENDING_IT_PROVISIONING';
     if (passwordChanged) {
       await this.auditService?.log({
         tenantId,
         module: 'Users & Security',
         subModule: 'Credentials',
-        action: existing.status === 'pending_provisioning' ? 'PROVISION' : 'RESET',
+        action: isInitialProvision ? 'PROVISION' : 'RESET',
         recordId: id,
         recordLabel: label,
-        fieldChanged: 'password',
-        oldValue: existing.status === 'pending_provisioning' ? 'PENDING_IT_PROVISIONING' : '[REDACTED]',
-        newValue: '[REDACTED]',
+        fieldChanged: 'Account Password',
+        oldValue: isInitialProvision ? 'Pending IT Setup' : 'Previous Password (Hidden)',
+        newValue: isInitialProvision ? 'Account Activated (Hidden)' : 'New Password Set (Hidden)',
       });
     }
-    if (data.access_groups && Array.isArray(data.access_groups)) {
+    const groupsChanged = Boolean(
+      data.access_groups &&
+        Array.isArray(data.access_groups) &&
+        data.access_groups.join(', ') !== prevGroups,
+    );
+    if (groupsChanged) {
       const nextGroups = data.access_groups.join(', ');
-      if (nextGroups !== prevGroups) {
-        await this.auditService?.log({
-          tenantId,
-          module: 'Users & Security',
-          subModule: 'Role Assignment',
-          action: 'UPDATE',
-          recordId: id,
-          recordLabel: label,
-          fieldChanged: 'access_groups',
-          oldValue: prevGroups || '(default)',
-          newValue: nextGroups || '(none)',
-        });
-      }
+      await this.auditService?.log({
+        tenantId,
+        module: 'Users & Security',
+        subModule: 'Role Assignment',
+        action: 'UPDATE',
+        recordId: id,
+        recordLabel: label,
+        fieldChanged: 'Assigned Access Roles',
+        oldValue: prevGroups || 'Default Role',
+        newValue: nextGroups || 'None',
+      });
     }
     await this.auditService?.logDiff({
       tenantId,
@@ -683,6 +688,7 @@ export class AuthService {
       before: existing,
       after: updated,
       fields: ['name', 'email', 'phone', 'designation', 'employeeCode', 'role', 'status'],
+      skipIfEmpty: passwordChanged || groupsChanged,
     });
 
     return updated;

@@ -33,7 +33,7 @@ const SENSITIVE_FIELD_PATTERN = /password|secret|token|hash|otp|pin/i;
 function serializeValue(val: any, fieldName?: string | null): string | null {
   if (val === undefined || val === null) return null;
   if (fieldName && SENSITIVE_FIELD_PATTERN.test(fieldName)) {
-    return '[REDACTED]';
+    return 'Hidden for Security';
   }
   if (val instanceof Date) return val.toISOString();
   if (typeof val === 'string') return val.slice(0, 2000);
@@ -104,19 +104,22 @@ export class AuditService {
     after: Record<string, any> | null | undefined;
     fields?: string[];
     performedBy?: string | null;
+    skipIfEmpty?: boolean;
   }): Promise<void> {
     try {
       const { before, after, fields } = params;
       if (!before || !after) {
-        await this.log({
-          tenantId: params.tenantId,
-          module: params.module,
-          subModule: params.subModule,
-          action: params.action || 'UPDATE',
-          recordId: params.recordId,
-          recordLabel: params.recordLabel,
-          performedBy: params.performedBy,
-        });
+        if (!params.skipIfEmpty) {
+          await this.log({
+            tenantId: params.tenantId,
+            module: params.module,
+            subModule: params.subModule,
+            action: params.action || 'UPDATE',
+            recordId: params.recordId,
+            recordLabel: params.recordLabel,
+            performedBy: params.performedBy,
+          });
+        }
         return;
       }
 
@@ -140,15 +143,17 @@ export class AuditService {
       }
 
       if (diffs.length === 0) {
-        await this.log({
-          tenantId: params.tenantId,
-          module: params.module,
-          subModule: params.subModule,
-          action: params.action || 'UPDATE',
-          recordId: params.recordId,
-          recordLabel: params.recordLabel,
-          performedBy: params.performedBy,
-        });
+        if (!params.skipIfEmpty) {
+          await this.log({
+            tenantId: params.tenantId,
+            module: params.module,
+            subModule: params.subModule,
+            action: params.action || 'UPDATE',
+            recordId: params.recordId,
+            recordLabel: params.recordLabel,
+            performedBy: params.performedBy,
+          });
+        }
         return;
       }
 
