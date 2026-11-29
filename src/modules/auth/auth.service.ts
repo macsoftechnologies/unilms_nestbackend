@@ -114,8 +114,8 @@ export class AuthService {
     // Check if user is the primary college administrator or has the full Admin access group
     const isPrimaryAdmin = user.email?.toLowerCase().startsWith('vorg@');
     const hasAdminGroup = userGroups.some(g => {
-      const str = (typeof g === 'string' ? g : '').toLowerCase();
-      return str.includes('admin') || str.includes('administrator');
+      const str = (typeof g === 'string' ? g : '').toLowerCase().trim();
+      return str === 'admin / college administrator' || str === 'college administrator' || str === 'super admin';
     });
     const isFullOrgAdmin = isPrimaryAdmin || hasAdminGroup;
 
@@ -127,7 +127,8 @@ export class AuthService {
         userGroups = ['Faculty / Teaching Staff'];
       } else {
         const des = (user.designation || '').toLowerCase();
-        if (des.includes('hr')) userGroups = ['HR Operations Executive'];
+        if (des.includes('it') || des.includes('system') || des.includes('network') || des.includes('helpdesk')) userGroups = ['IT Systems & User Security Desk'];
+        else if (des.includes('hr')) userGroups = ['HR Operations Executive'];
         else if (des.includes('account') || des.includes('fee')) userGroups = ['Accounts Officer / Fee Cashier'];
         else if (des.includes('admiss')) userGroups = ['Admissions Counselor'];
         else if (des.includes('exam')) userGroups = ['Examinations Assistant'];
@@ -442,8 +443,10 @@ export class AuthService {
 
       let groups = groupsMap.get(u.id);
       if (!groups || groups.length === 0) {
-        if (emailLower.startsWith('vorg@') || des.includes('admin') || des.includes('it system')) {
+        if (emailLower.startsWith('vorg@') || des.includes('college admin') || des.includes('principal') || des.includes('director')) {
           groups = ['Admin / College Administrator'];
+        } else if (des.includes('it') || des.includes('system') || des.includes('network') || des.includes('helpdesk')) {
+          groups = ['IT Systems & User Security Desk'];
         } else if (u.role === Role.FACULTY) {
           groups = ['Faculty / Teaching Staff'];
         } else if (des.includes('hr')) {
@@ -474,8 +477,8 @@ export class AuthService {
       }
 
       const hasAdminGroup = groups.some((g: any) => {
-        const str = (typeof g === 'string' ? g : g?.name || '').toLowerCase();
-        return str.includes('admin') || str.includes('administrator');
+        const str = (typeof g === 'string' ? g : g?.name || '').trim().toLowerCase();
+        return str === 'admin / college administrator' || str === 'college administrator' || str === 'super admin';
       });
       const isPrimaryAdmin = emailLower.startsWith('vorg@');
       const isFullAdmin = isPrimaryAdmin || hasAdminGroup;

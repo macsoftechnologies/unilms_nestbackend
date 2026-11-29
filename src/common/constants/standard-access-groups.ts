@@ -51,6 +51,11 @@ export const STANDARD_ACCESS_GROUPS: StandardAccessGroupDefinition[] = [
     permissionsCount: 10,
   },
   {
+    name: 'IT Systems & User Security Desk',
+    description: 'Manage campus user credentials, passwords, IT onboarding desk, and role-based access groups.',
+    permissionsCount: 2,
+  },
+  {
     name: 'Admin / College Administrator',
     description: 'Full administrative control across all institutional modules, academic structures, and settings.',
     permissionsCount: 125,
