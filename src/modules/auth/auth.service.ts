@@ -431,28 +431,72 @@ export class AuthService {
     }
 
     return users.map((u, idx) => {
-      let roleLower = u.role.toLowerCase();
-      if (u.role === 'CAMPUS_ADMIN') roleLower = 'admin';
-
       let code =
         u.employeeCode ||
         u.staffProfile?.employeeCode ||
         u.rollNumber ||
         u.studentProfile?.rollNumber;
-      if (!code) {
-        if (roleLower === 'admin') code = 'ADM001';
-        else if (roleLower === 'parent') code = 'PAR001';
-        else code = `USR-${idx + 1}`;
-      }
+
+      const des = (u.designation || u.staffProfile?.designation || '').toLowerCase();
+      const emailLower = (u.email || '').toLowerCase();
 
       let groups = groupsMap.get(u.id);
       if (!groups || groups.length === 0) {
-        if (roleLower === 'admin') groups = ['Admin / College Administrator'];
-        else if (roleLower === 'faculty') groups = ['Faculty / Teaching Staff'];
-        else if (roleLower === 'staff') groups = ['Front Office / Reception Desk'];
-        else if (roleLower === 'student') groups = ['Student Council'];
-        else if (roleLower === 'parent') groups = ['Parent Portal Access'];
-        else groups = ['General Access'];
+        if (emailLower.startsWith('vorg@') || des.includes('admin') || des.includes('it system')) {
+          groups = ['Admin / College Administrator'];
+        } else if (u.role === Role.FACULTY) {
+          groups = ['Faculty / Teaching Staff'];
+        } else if (des.includes('hr')) {
+          groups = ['HR Operations Executive'];
+        } else if (des.includes('account') || des.includes('fee')) {
+          groups = ['Accounts Officer / Fee Cashier'];
+        } else if (des.includes('admiss')) {
+          groups = ['Admissions Counselor'];
+        } else if (des.includes('exam')) {
+          groups = ['Examinations Assistant'];
+        } else if (des.includes('hostel') || des.includes('warden')) {
+          groups = ['Hostel Warden'];
+        } else if (des.includes('transport')) {
+          groups = ['Transport Supervisor'];
+        } else if (des.includes('librar')) {
+          groups = ['Librarian / Library Assistant'];
+        } else if (des.includes('placement')) {
+          groups = ['Training & Placement Officer (TPO)'];
+        } else if (u.role === Role.STUDENT) {
+          groups = ['Student Council'];
+        } else if (u.role === Role.PARENT) {
+          groups = ['Parent Portal Access'];
+        } else if (u.role === Role.CAMPUS_ADMIN) {
+          groups = ['Front Office / Reception Desk'];
+        } else {
+          groups = ['General Access'];
+        }
+      }
+
+      const hasAdminGroup = groups.some((g: any) => {
+        const str = (typeof g === 'string' ? g : g?.name || '').toLowerCase();
+        return str.includes('admin') || str.includes('administrator');
+      });
+      const isPrimaryAdmin = emailLower.startsWith('vorg@');
+      const isFullAdmin = isPrimaryAdmin || hasAdminGroup;
+
+      let computedRole = 'staff';
+      if (isFullAdmin) {
+        computedRole = 'admin';
+      } else if (u.role === Role.FACULTY) {
+        computedRole = 'faculty';
+      } else if (u.role === Role.STUDENT) {
+        computedRole = 'student';
+      } else if (u.role === Role.PARENT) {
+        computedRole = 'parent';
+      } else {
+        computedRole = 'staff';
+      }
+
+      if (!code) {
+        if (isFullAdmin) code = 'ADM001';
+        else if (computedRole === 'parent') code = 'PAR001';
+        else code = `USR-${idx + 1}`;
       }
 
       return {
@@ -464,13 +508,15 @@ export class AuthService {
         designation:
           u.designation ||
           u.staffProfile?.designation ||
-          (roleLower === 'student'
+          (computedRole === 'student'
             ? (u.studentProfile?.program?.name || 'B.Tech CSE')
-            : roleLower === 'parent'
+            : computedRole === 'parent'
             ? 'Parent / Guardian'
+            : isFullAdmin
+            ? 'System Administrator'
             : 'Staff Member'),
-        role: roleLower,
-        is_org_admin: roleLower === 'admin' ? 1 : 0,
+        role: computedRole,
+        is_org_admin: isFullAdmin ? 1 : 0,
         access_groups: groups,
         status: (u.passwordHash === 'PENDING_IT_PROVISIONING' || u.status === 'pending_provisioning') ? 'pending_provisioning' : (u.status || 'active'),
         created_at: u.createdAt,

@@ -153,6 +153,7 @@ export class StaffService {
         let defaultGroup = 'Faculty / Teaching Staff';
         const des = (designation || '').toLowerCase();
         if (des.includes('hr')) defaultGroup = 'HR Operations Executive';
+        else if (des.includes('it') || des.includes('system') || des.includes('administrator')) defaultGroup = 'Admin / College Administrator';
         else if (des.includes('account') || des.includes('fee')) defaultGroup = 'Accounts Officer / Fee Cashier';
         else if (des.includes('admiss')) defaultGroup = 'Admissions Counselor';
         else if (des.includes('exam')) defaultGroup = 'Examinations Assistant';
