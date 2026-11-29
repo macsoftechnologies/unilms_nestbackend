@@ -171,6 +171,7 @@ model Tenant {
   studentFeedbacks           StudentFeedback[]
   academicNotices            AcademicNotice[]
   studentExamRegistrations   StudentExamRegistration[]
+  auditLogs                  AuditLog[]
 
   @@index([code])
   @@index([domain])
@@ -2415,6 +2416,32 @@ model PlatformSetting {
   updatedAt DateTime @updatedAt
 
   @@map("platform_settings")
+}
+
+model AuditLog {
+  id           BigInt   @id @default(autoincrement())
+  tenantId     String?  @db.Uuid
+  module       String   @db.VarChar(100)
+  subModule    String?  @db.VarChar(100)
+  action       String   @db.VarChar(50)
+  recordId     String?  @db.VarChar(255)
+  recordLabel  String?  @db.VarChar(500)
+  fieldChanged String?  @db.VarChar(255)
+  oldValue     String?  @db.Text
+  newValue     String?  @db.Text
+  performedBy  String   @db.VarChar(255)
+  performedAt  DateTime @default(now())
+  ipAddress    String?  @db.VarChar(50)
+  userAgent    String?  @db.VarChar(500)
+
+  tenant       Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([module])
+  @@index([recordId])
+  @@index([performedBy])
+  @@index([performedAt])
+  @@map("audit_logs")
 }
 
 

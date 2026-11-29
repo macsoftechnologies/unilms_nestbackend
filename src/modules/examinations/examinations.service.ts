@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class ExaminationsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   // --- EXAM CYCLES ---
   async findAllExams(tenantId: string) {
@@ -33,7 +37,7 @@ export class ExaminationsService {
       throw new BadRequestException('Exam title is required.');
     }
 
-    return this.prisma.exam.create({
+    const created = await this.prisma.exam.create({
       data: {
         tenantId,
         title,
@@ -48,13 +52,22 @@ export class ExaminationsService {
         _count: { select: { schedules: true } },
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Cycles',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Exam: ${created.title} (${created.examType}, Sem ${created.semester})`,
+    });
+    return created;
   }
 
   async updateExam(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.exam.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Exam cycle not found.');
 
-    return this.prisma.exam.update({
+    const updated = await this.prisma.exam.update({
       where: { id },
       data: {
         title: dto.title || dto.name || existing.title,
@@ -66,6 +79,18 @@ export class ExaminationsService {
         status: dto.status || existing.status,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Cycles',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Exam: ${updated.title}`,
+      before: existing,
+      after: updated,
+      fields: ['title', 'examType', 'academicYear', 'semester', 'status'],
+    });
+    return updated;
   }
 
   async deleteExam(tenantId: string, id: string) {
@@ -73,6 +98,15 @@ export class ExaminationsService {
     if (!existing) throw new NotFoundException('Exam cycle not found.');
 
     await this.prisma.exam.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Cycles',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Exam deleted: ${existing.title}`,
+      oldValue: existing.title,
+    });
     return { success: true, message: `Exam cycle "${existing.title}" deleted.` };
   }
 
@@ -134,6 +168,15 @@ export class ExaminationsService {
       },
     });
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Schedules',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Schedule: ${created.subject?.code || dto.subjectId} (${created.exam?.title || ''}) on ${dto.date}`,
+    });
+
     return {
       ...created,
       hallRoomNo: created.venue,
@@ -158,6 +201,18 @@ export class ExaminationsService {
       include: { exam: true, subject: true },
     });
 
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Schedules',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Schedule: ${updated.subject?.code || id} (${updated.exam?.title || ''})`,
+      before: existing,
+      after: updated,
+      fields: ['date', 'startTime', 'endTime', 'venue', 'maxMarks', 'passMarks'],
+    });
+
     return {
       ...updated,
       hallRoomNo: updated.venue,
@@ -170,6 +225,14 @@ export class ExaminationsService {
     if (!existing) throw new NotFoundException('Exam schedule slot not found.');
 
     await this.prisma.examSchedule.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Schedules',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Schedule slot deleted (${existing.venue})`,
+    });
     return { success: true, message: 'Exam schedule slot deleted.' };
   }
 
@@ -203,6 +266,12 @@ export class ExaminationsService {
     if (!Array.isArray(marks)) {
       throw new BadRequestException('Marks array is required.');
     }
+
+    const existingMarks = await this.prisma.examMark.findMany({
+      where: { tenantId, scheduleId },
+      include: { student: { select: { rollNumber: true, firstName: true, lastName: true } } },
+    });
+    const prevMap = new Map(existingMarks.map((em) => [em.studentId, em]));
 
     const operations = marks.map((m) => {
       const marksVal = Number(m.marksObtained) || 0;
@@ -244,6 +313,41 @@ export class ExaminationsService {
     });
 
     await this.prisma.$transaction(operations);
+
+    let modifiedCount = 0;
+    for (const m of marks) {
+      const prev = prevMap.get(m.studentId);
+      const nextScore = m.isAbsent ? 'AB' : String(Number(m.marksObtained) || 0);
+      if (prev) {
+        const prevScore = prev.isAbsent ? 'AB' : String(Number(prev.marksObtained));
+        if (prevScore !== nextScore) {
+          modifiedCount++;
+          await this.auditService?.log({
+            tenantId,
+            module: 'Examinations & Marks',
+            subModule: 'Marks Entry',
+            action: 'UPDATE',
+            recordId: m.studentId,
+            recordLabel: `Marks changed: ${prev.student?.rollNumber || m.studentId} (${prev.student?.firstName || ''})`.trim(),
+            fieldChanged: 'marksObtained',
+            oldValue: prevScore,
+            newValue: nextScore,
+          });
+        }
+      }
+    }
+    if (modifiedCount === 0 && marks.length > 0) {
+      await this.auditService?.log({
+        tenantId,
+        module: 'Examinations & Marks',
+        subModule: 'Marks Entry',
+        action: 'CREATE',
+        recordId: scheduleId,
+        recordLabel: `Marks batch recorded for ${marks.length} student(s)`,
+        newValue: `${marks.length} records`,
+      });
+    }
+
     return { success: true, count: marks.length };
   }
 
@@ -393,7 +497,7 @@ export class ExaminationsService {
       throw new BadRequestException('Student ID and Subject ID are required');
     }
 
-    return this.prisma.examBacklog.create({
+    const created = await this.prisma.examBacklog.create({
       data: {
         tenantId,
         studentId: dto.studentId,
@@ -410,13 +514,22 @@ export class ExaminationsService {
         exam: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Backlogs',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Backlog: ${created.subject?.code || dto.subjectId} for ${created.student?.rollNumber || dto.studentId}`,
+    });
+    return created;
   }
 
   async updateBacklog(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.examBacklog.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Backlog record not found.');
 
-    return this.prisma.examBacklog.update({
+    const updated = await this.prisma.examBacklog.update({
       where: { id },
       data: {
         status: dto.status || existing.status,
@@ -430,12 +543,33 @@ export class ExaminationsService {
         exam: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Backlogs',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Backlog: ${updated.subject?.code || id} (${updated.student?.rollNumber || ''})`,
+      before: existing,
+      after: updated,
+      fields: ['status', 'attempt', 'remarks'],
+    });
+    return updated;
   }
 
   async deleteBacklog(tenantId: string, id: string) {
     const existing = await this.prisma.examBacklog.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Backlog record not found.');
 
-    return this.prisma.examBacklog.delete({ where: { id } });
+    const deleted = await this.prisma.examBacklog.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Backlogs',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Backlog record deleted (#${id})`,
+    });
+    return deleted;
   }
 }

@@ -1,10 +1,14 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class AccountsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   async ensureSeedAccounts(tenantId: string) {
     return;
@@ -356,6 +360,14 @@ export class AccountsService {
         isActive: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Accounts & Finance',
+      subModule: 'Chart of Accounts',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Account Head: ${created.code} - ${created.name} (${created.type})`,
+    });
 
     return {
       id: created.id,
@@ -384,6 +396,17 @@ export class AccountsService {
         isActive: dto.isActive !== undefined ? dto.isActive : head.isActive,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Accounts & Finance',
+      subModule: 'Chart of Accounts',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Account Head: ${updated.code} - ${updated.name}`,
+      before: head,
+      after: updated,
+      fields: ['code', 'name', 'type', 'isActive'],
+    });
 
     return {
       id: updated.id,
@@ -402,6 +425,15 @@ export class AccountsService {
     if (!head) throw new NotFoundException('Account head not found.');
 
     await this.prisma.accountHead.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Accounts & Finance',
+      subModule: 'Chart of Accounts',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Account Head deleted: ${head.code} - ${head.name}`,
+      oldValue: head.name,
+    });
     return { success: true, message: `Account head ${head.name} deleted successfully.` };
   }
 
@@ -467,6 +499,14 @@ export class AccountsService {
         isActive: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Accounts & Finance',
+      subModule: 'Bank & Cash Accounts',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Bank Account: ${created.accountName} (${created.accountNumber})`,
+    });
 
     return {
       id: created.id,
@@ -499,6 +539,17 @@ export class AccountsService {
         isActive: dto.isActive !== undefined ? dto.isActive : bank.isActive,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Accounts & Finance',
+      subModule: 'Bank & Cash Accounts',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Bank Account: ${updated.accountName}`,
+      before: bank,
+      after: updated,
+      fields: ['accountName', 'accountType', 'accountNumber', 'ifscCode', 'branch', 'isActive'],
+    });
 
     return {
       id: updated.id,
@@ -518,6 +569,15 @@ export class AccountsService {
     if (!bank) throw new NotFoundException('Bank/Cash account not found.');
 
     await this.prisma.bankAccount.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Accounts & Finance',
+      subModule: 'Bank & Cash Accounts',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Bank Account deleted: ${bank.accountName} (${bank.accountNumber})`,
+      oldValue: bank.accountName,
+    });
     return { success: true, message: `Account ${bank.accountName} deleted successfully.` };
   }
 
@@ -654,6 +714,15 @@ export class AccountsService {
       return newTx;
     });
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Accounts & Finance',
+      subModule: 'Vouchers',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Voucher ${created.voucherNumber}: ${created.voucherType} ₹${amount} (${created.accountHead?.name || 'General'})`,
+    });
+
     return {
       id: created.id,
       voucher_number: created.voucherNumber,
@@ -700,6 +769,17 @@ export class AccountsService {
         bankAccount: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Accounts & Finance',
+      subModule: 'Vouchers',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Voucher ${updated.voucherNumber}`,
+      before: existing,
+      after: updated,
+      fields: ['partyName', 'referenceNo', 'description', 'status'],
+    });
 
     return {
       id: updated.id,
@@ -728,6 +808,16 @@ export class AccountsService {
       }
 
       await tx.financialTransaction.delete({ where: { id } });
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Accounts & Finance',
+      subModule: 'Vouchers',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Voucher deleted: ${existing.voucherNumber} (₹${existing.amount})`,
+      oldValue: String(existing.amount),
     });
 
     return { success: true, message: `Voucher ${existing.voucherNumber} deleted and balance reverted.` };

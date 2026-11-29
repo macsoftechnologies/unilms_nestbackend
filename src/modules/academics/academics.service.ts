@@ -1,11 +1,15 @@
-import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { seedStandardAccessGroups } from '../../common/constants/standard-access-groups';
 import { STANDARD_PROGRAM_OUTCOMES, getStandardOutcomesForProgram } from '../obe/obe.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class AcademicsService {
-  constructor(private readonly prisma: PrismaService) { }
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) { }
 
   // --- DEPARTMENTS ---
   async getDepartments(tenantId: string) {
@@ -29,7 +33,7 @@ export class AcademicsService {
       throw new ConflictException(`Department with code "${code}" already exists in this institution.`);
     }
 
-    return this.prisma.department.create({
+    const created = await this.prisma.department.create({
       data: {
         tenantId,
         code,
@@ -38,12 +42,21 @@ export class AcademicsService {
         status: dto.status || 'active',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Departments',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Department: ${created.code} - ${created.name}`,
+    });
+    return created;
   }
 
   async updateDepartment(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.department.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Department not found in this institution');
-    return this.prisma.department.update({
+    const updated = await this.prisma.department.update({
       where: { id },
       data: {
         name: dto.name,
@@ -52,14 +65,36 @@ export class AcademicsService {
         status: dto.status,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Departments',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Department: ${updated.code} - ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['code', 'name', 'headOfDepartment', 'status'],
+    });
+    return updated;
   }
 
   async deleteDepartment(tenantId: string, id: string) {
     const existing = await this.prisma.department.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Department not found in this institution');
-    return this.prisma.department.delete({
+    const deleted = await this.prisma.department.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Departments',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Department deleted: ${existing.code} - ${existing.name}`,
+      oldValue: existing.name,
+    });
+    return deleted;
   }
 
   // --- PROGRAMS ---
@@ -149,13 +184,22 @@ export class AcademicsService {
       console.warn('Program standard PO auto-seed note:', seedErr);
     }
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Programs',
+      action: 'CREATE',
+      recordId: program.id,
+      recordLabel: `Program: ${program.code} - ${program.name}`,
+    });
+
     return program;
   }
 
   async updateProgram(tenantId: string, id: string, dto: any) {
     const program = await this.prisma.program.findFirst({ where: { id, tenantId } });
     if (!program) throw new NotFoundException(`Program not found.`);
-    return this.prisma.program.update({
+    const updated = await this.prisma.program.update({
       where: { id },
       data: {
         departmentId: dto.departmentId || program.departmentId,
@@ -166,12 +210,33 @@ export class AcademicsService {
       },
       include: { department: true },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Programs',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Program: ${updated.code} - ${updated.name}`,
+      before: program,
+      after: updated,
+      fields: ['departmentId', 'code', 'name', 'type', 'durationYears'],
+    });
+    return updated;
   }
 
   async deleteProgram(tenantId: string, id: string) {
     const program = await this.prisma.program.findFirst({ where: { id, tenantId } });
     if (!program) throw new NotFoundException(`Program not found.`);
     await this.prisma.program.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Programs',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Program deleted: ${program.code} - ${program.name}`,
+      oldValue: program.name,
+    });
     return { success: true, message: `Program "${program.name}" deleted successfully.` };
   }
 
@@ -191,7 +256,7 @@ export class AcademicsService {
       throw new ConflictException(`Academic year "${dto.name}" already exists.`);
     }
 
-    return this.prisma.academicYear.create({
+    const created = await this.prisma.academicYear.create({
       data: {
         tenantId,
         name: dto.name.trim(),
@@ -200,12 +265,21 @@ export class AcademicsService {
         status: dto.status || 'active',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Academic Years',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Academic Year: ${created.name}`,
+    });
+    return created;
   }
 
   async updateAcademicYear(tenantId: string, id: string, dto: any) {
     const year = await this.prisma.academicYear.findFirst({ where: { id, tenantId } });
     if (!year) throw new NotFoundException(`Academic Year not found.`);
-    return this.prisma.academicYear.update({
+    const updated = await this.prisma.academicYear.update({
       where: { id },
       data: {
         name: dto.name ? dto.name.trim() : year.name,
@@ -214,12 +288,33 @@ export class AcademicsService {
         status: dto.status || year.status,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Academic Years',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Academic Year: ${updated.name}`,
+      before: year,
+      after: updated,
+      fields: ['name', 'startDate', 'endDate', 'status'],
+    });
+    return updated;
   }
 
   async deleteAcademicYear(tenantId: string, id: string) {
     const year = await this.prisma.academicYear.findFirst({ where: { id, tenantId } });
     if (!year) throw new NotFoundException(`Academic Year not found.`);
     await this.prisma.academicYear.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Academic Years',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Academic Year deleted: ${year.name}`,
+      oldValue: year.name,
+    });
     return { success: true, message: `Academic Year "${year.name}" deleted successfully.` };
   }
 
@@ -256,7 +351,7 @@ export class AcademicsService {
       throw new ConflictException(`Semester with sequence ${sequence} already exists.`);
     }
 
-    return this.prisma.semester.create({
+    const created = await this.prisma.semester.create({
       data: {
         tenantId,
         sequence,
@@ -264,12 +359,21 @@ export class AcademicsService {
         status: 'active',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Semesters',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Semester: ${created.name} (Seq ${created.sequence})`,
+    });
+    return created;
   }
 
   async updateSemester(tenantId: string, id: string, dto: any) {
     const sem = await this.prisma.semester.findFirst({ where: { id, tenantId } });
     if (!sem) throw new NotFoundException(`Semester not found.`);
-    return this.prisma.semester.update({
+    const updated = await this.prisma.semester.update({
       where: { id },
       data: {
         name: dto.name || sem.name,
@@ -277,12 +381,33 @@ export class AcademicsService {
         status: dto.status || sem.status,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Semesters',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Semester: ${updated.name}`,
+      before: sem,
+      after: updated,
+      fields: ['name', 'sequence', 'status'],
+    });
+    return updated;
   }
 
   async deleteSemester(tenantId: string, id: string) {
     const sem = await this.prisma.semester.findFirst({ where: { id, tenantId } });
     if (!sem) throw new NotFoundException(`Semester not found.`);
     await this.prisma.semester.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Semesters',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Semester deleted: ${sem.name}`,
+      oldValue: sem.name,
+    });
     return { success: true, message: `Semester "${sem.name}" deleted successfully.` };
   }
 
@@ -330,7 +455,7 @@ export class AcademicsService {
       }
     }
 
-    return this.prisma.cohort.create({
+    const cohort = await this.prisma.cohort.create({
       data: {
         tenantId,
         programId: dto.programId,
@@ -354,12 +479,21 @@ export class AcademicsService {
       },
       include: { sections: true, program: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Cohorts',
+      action: 'CREATE',
+      recordId: cohort.id,
+      recordLabel: `Cohort: ${cohort.name}`,
+    });
+    return cohort;
   }
 
   async updateCohort(tenantId: string, id: string, dto: any) {
     const cohort = await this.prisma.cohort.findFirst({ where: { id, tenantId } });
     if (!cohort) throw new NotFoundException(`Cohort not found.`);
-    return this.prisma.cohort.update({
+    const updated = await this.prisma.cohort.update({
       where: { id },
       data: {
         name: dto.name !== undefined ? dto.name : cohort.name,
@@ -370,12 +504,33 @@ export class AcademicsService {
       },
       include: { sections: true, program: true, academicYear: true },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Cohorts',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Cohort: ${updated.name}`,
+      before: cohort,
+      after: updated,
+      fields: ['name', 'programId', 'academicYearId', 'semesterName', 'status'],
+    });
+    return updated;
   }
 
   async deleteCohort(tenantId: string, id: string) {
     const cohort = await this.prisma.cohort.findFirst({ where: { id, tenantId } });
     if (!cohort) throw new NotFoundException(`Cohort not found.`);
     await this.prisma.cohort.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Cohorts',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Cohort deleted: ${cohort.name}`,
+      oldValue: cohort.name,
+    });
     return { success: true, message: `Cohort "${cohort.name}" deleted successfully.` };
   }
 
@@ -458,7 +613,7 @@ export class AcademicsService {
       throw new ConflictException(`A section named "${sectionName}" already exists for this Cohort.`);
     }
 
-    return this.prisma.section.create({
+    const created = await this.prisma.section.create({
       data: {
         tenantId,
         cohortId,
@@ -474,6 +629,15 @@ export class AcademicsService {
         },
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Sections',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Section: ${created.name} (${created.cohort?.name || cohortId})`,
+    });
+    return created;
   }
 
   async updateSection(tenantId: string, id: string, dto: any) {
@@ -497,7 +661,7 @@ export class AcademicsService {
       }
     }
 
-    return this.prisma.section.update({
+    const updated = await this.prisma.section.update({
       where: { id },
       data: {
         cohortId: targetCohortId,
@@ -507,12 +671,33 @@ export class AcademicsService {
       },
       include: { cohort: true },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Sections',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Section: ${updated.name}`,
+      before: sec,
+      after: updated,
+      fields: ['cohortId', 'name', 'maxStudents', 'status'],
+    });
+    return updated;
   }
 
   async deleteSection(tenantId: string, id: string) {
     const sec = await this.prisma.section.findFirst({ where: { id, tenantId } });
     if (!sec) throw new NotFoundException(`Section not found.`);
     await this.prisma.section.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Sections',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Section deleted: ${sec.name}`,
+      oldValue: sec.name,
+    });
     return { success: true, message: `Section "${sec.name}" deleted successfully.` };
   }
 
@@ -598,6 +783,15 @@ export class AcademicsService {
       });
     }
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Subjects',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Subject: ${created.code} - ${created.name}`,
+    });
+
     return created;
   }
 
@@ -630,7 +824,7 @@ export class AcademicsService {
       update: { value: advMap },
     });
 
-    return this.prisma.subject.update({
+    const updated = await this.prisma.subject.update({
       where: { id },
       data: {
         departmentId: dto.departmentId || sub.departmentId,
@@ -643,12 +837,33 @@ export class AcademicsService {
       },
       include: { department: true },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Subjects',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Subject: ${updated.code} - ${updated.name}`,
+      before: sub,
+      after: updated,
+      fields: ['departmentId', 'code', 'name', 'shortName', 'credits', 'type', 'sessions'],
+    });
+    return updated;
   }
 
   async deleteSubject(tenantId: string, id: string) {
     const sub = await this.prisma.subject.findFirst({ where: { id, tenantId } });
     if (!sub) throw new NotFoundException(`Subject not found.`);
     await this.prisma.subject.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Subjects',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Subject deleted: ${sub.code} - ${sub.name}`,
+      oldValue: sub.name,
+    });
     return { success: true, message: `Subject "${sub.name}" deleted successfully.` };
   }
 
@@ -662,7 +877,7 @@ export class AcademicsService {
   }
 
   async createAccessGroup(tenantId: string, dto: any) {
-    return this.prisma.accessGroup.create({
+    const created = await this.prisma.accessGroup.create({
       data: {
         tenantId,
         name: dto.name,
@@ -671,12 +886,22 @@ export class AcademicsService {
         createdBy: dto.createdBy || 'Campus Admin',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Access Groups',
+      subModule: 'RBAC Roles',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Access Group: ${created.name} (${created.permissionsCount} permissions)`,
+      newValue: String(created.permissionsCount),
+    });
+    return created;
   }
 
   async updateAccessGroup(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.accessGroup.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Access group not found');
-    return this.prisma.accessGroup.update({
+    const updated = await this.prisma.accessGroup.update({
       where: { id },
       data: {
         name: dto.name !== undefined ? dto.name : existing.name,
@@ -684,12 +909,33 @@ export class AcademicsService {
         permissionsCount: dto.permissionsCount !== undefined ? Number(dto.permissionsCount) : (dto.permissions_count !== undefined ? Number(dto.permissions_count) : existing.permissionsCount),
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Access Groups',
+      subModule: 'RBAC Roles',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Access Group: ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'permissionsCount'],
+    });
+    return updated;
   }
 
   async deleteAccessGroup(tenantId: string, id: string) {
     const existing = await this.prisma.accessGroup.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Access group not found');
     await this.prisma.accessGroup.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Access Groups',
+      subModule: 'RBAC Roles',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Access Group deleted: ${existing.name}`,
+      oldValue: existing.name,
+    });
     return { success: true, message: 'Access group deleted successfully' };
   }
 
@@ -712,7 +958,7 @@ export class AcademicsService {
       throw new ConflictException(`Regulation with code "${code}" already exists.`);
     }
 
-    return this.prisma.regulation.create({
+    const created = await this.prisma.regulation.create({
       data: {
         tenantId,
         code,
@@ -724,6 +970,15 @@ export class AcademicsService {
         status: dto.status || 'active',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Regulations',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Regulation: ${created.code} - ${created.name}`,
+    });
+    return created;
   }
 
   async updateRegulation(tenantId: string, id: string, dto: any) {
@@ -738,7 +993,7 @@ export class AcademicsService {
       if (duplicate) throw new ConflictException(`Regulation with code "${code}" already exists.`);
     }
 
-    return this.prisma.regulation.update({
+    const updated = await this.prisma.regulation.update({
       where: { id },
       data: {
         code,
@@ -750,12 +1005,33 @@ export class AcademicsService {
         status: dto.status || reg.status,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Regulations',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Regulation: ${updated.code} - ${updated.name}`,
+      before: reg,
+      after: updated,
+      fields: ['code', 'name', 'startYear', 'totalCredits', 'passPercentage', 'status'],
+    });
+    return updated;
   }
 
   async deleteRegulation(tenantId: string, id: string) {
     const reg = await this.prisma.regulation.findFirst({ where: { id, tenantId } });
     if (!reg) throw new NotFoundException('Regulation not found.');
     await this.prisma.regulation.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Regulations',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Regulation deleted: ${reg.code} - ${reg.name}`,
+      oldValue: reg.name,
+    });
     return { success: true, message: `Regulation "${reg.name}" deleted successfully.` };
   }
 
@@ -786,7 +1062,7 @@ export class AcademicsService {
   }
 
   async createTimetablePeriod(tenantId: string, dto: any) {
-    return this.prisma.timetablePeriod.create({
+    const created = await this.prisma.timetablePeriod.create({
       data: {
         tenantId,
         name: dto.name || dto.period_name || 'Period',
@@ -796,12 +1072,30 @@ export class AcademicsService {
         isBreak: Boolean(dto.isBreak ?? dto.is_break),
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Timetable',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Timetable Period: ${created.name} (${created.startTime} - ${created.endTime})`,
+    });
+    return created;
   }
 
   async deleteTimetablePeriod(tenantId: string, id: string) {
     const p = await this.prisma.timetablePeriod.findFirst({ where: { id, tenantId } });
     if (!p) throw new NotFoundException('Period not found.');
     await this.prisma.timetablePeriod.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Timetable',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Timetable Period deleted: ${p.name}`,
+      oldValue: p.name,
+    });
     return { success: true, message: `Period "${p.name}" deleted.` };
   }
 
@@ -872,7 +1166,7 @@ export class AcademicsService {
 
   async saveTimetableSlot(tenantId: string, dto: any) {
     if (dto.id) {
-      return this.prisma.timetableSlot.update({
+      const updated = await this.prisma.timetableSlot.update({
         where: { id: dto.id },
         data: {
           day: dto.day,
@@ -885,9 +1179,18 @@ export class AcademicsService {
         },
         include: { period: true, subject: true, staff: true, section: true },
       });
+      await this.auditService?.log({
+        tenantId,
+        module: 'Academics',
+        subModule: 'Timetable',
+        action: 'UPDATE',
+        recordId: updated.id,
+        recordLabel: `Timetable Slot: ${updated.day} ${updated.period?.name || ''} ${updated.subject?.code || ''}`.trim(),
+      });
+      return updated;
     }
 
-    return this.prisma.timetableSlot.create({
+    const created = await this.prisma.timetableSlot.create({
       data: {
         tenantId,
         day: dto.day,
@@ -900,12 +1203,29 @@ export class AcademicsService {
       },
       include: { period: true, subject: true, staff: true, section: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Timetable',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Timetable Slot: ${created.day} ${created.period?.name || ''} ${created.subject?.code || ''}`.trim(),
+    });
+    return created;
   }
 
   async deleteTimetableSlot(tenantId: string, id: string) {
     const slot = await this.prisma.timetableSlot.findFirst({ where: { id, tenantId } });
     if (!slot) throw new NotFoundException('Timetable slot not found.');
     await this.prisma.timetableSlot.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Timetable',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Timetable Slot deleted: ${slot.day}`,
+    });
     return { success: true };
   }
 
@@ -921,7 +1241,7 @@ export class AcademicsService {
   }
 
   async createStudyMaterial(tenantId: string, dto: any) {
-    return this.prisma.studyMaterial.create({
+    const created = await this.prisma.studyMaterial.create({
       data: {
         tenantId,
         subjectId: dto.subjectId,
@@ -936,19 +1256,37 @@ export class AcademicsService {
       },
       include: { subject: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Study Materials',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Study Material: ${created.title} (${created.subject?.code || ''})`,
+    });
+    return created;
   }
 
   async deleteStudyMaterial(tenantId: string, id: string) {
     const mat = await this.prisma.studyMaterial.findFirst({ where: { id, tenantId } });
     if (!mat) throw new NotFoundException('Material not found.');
     await this.prisma.studyMaterial.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Study Materials',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Study Material deleted: ${mat.title}`,
+      oldValue: mat.title,
+    });
     return { success: true };
   }
 
   async updateStudyMaterial(tenantId: string, id: string, dto: any) {
     const mat = await this.prisma.studyMaterial.findFirst({ where: { id, tenantId } });
     if (!mat) throw new NotFoundException('Material not found.');
-    return this.prisma.studyMaterial.update({
+    const updated = await this.prisma.studyMaterial.update({
       where: { id },
       data: {
         ...(dto.subjectId && { subjectId: dto.subjectId }),
@@ -962,6 +1300,18 @@ export class AcademicsService {
       },
       include: { subject: true },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Study Materials',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Study Material: ${updated.title}`,
+      before: mat,
+      after: updated,
+      fields: ['title', 'type', 'fileName', 'status'],
+    });
+    return updated;
   }
 
   // --- CONTINUOUS ASSESSMENTS & ASSIGNMENTS ---
@@ -981,7 +1331,7 @@ export class AcademicsService {
   }
 
   async createAssessment(tenantId: string, dto: any) {
-    return this.prisma.continuousAssessment.create({
+    const created = await this.prisma.continuousAssessment.create({
       data: {
         tenantId,
         subjectId: dto.subjectId,
@@ -995,13 +1345,22 @@ export class AcademicsService {
       },
       include: { subject: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Assessments',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Assessment: ${created.name} (${created.subject?.code || ''})`,
+    });
+    return created;
   }
 
   async updateAssessment(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.continuousAssessment.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Assessment not found.');
 
-    return this.prisma.continuousAssessment.update({
+    const updated = await this.prisma.continuousAssessment.update({
       where: { id },
       data: {
         name: dto.name || dto.title || existing.name,
@@ -1014,12 +1373,33 @@ export class AcademicsService {
       },
       include: { subject: true },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Assessments',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Assessment: ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'cohortName', 'examType', 'maxMarks', 'weightage', 'status'],
+    });
+    return updated;
   }
 
   async deleteAssessment(tenantId: string, id: string) {
     const existing = await this.prisma.continuousAssessment.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Assessment not found.');
     await this.prisma.continuousAssessment.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Assessments',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Assessment deleted: ${existing.name}`,
+      oldValue: existing.name,
+    });
     return { success: true, message: `Assessment "${existing.name}" deleted.` };
   }
 
@@ -1075,6 +1455,16 @@ export class AcademicsService {
     });
 
     await this.prisma.$transaction(ops);
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Assessments',
+      action: 'UPDATE',
+      recordId: assessmentId,
+      recordLabel: `Saved assessment marks for ${marks.length} student(s)`,
+      fieldChanged: 'marks',
+      newValue: `${marks.length} records updated`,
+    });
     return { success: true, count: marks.length };
   }
 

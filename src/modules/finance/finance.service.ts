@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class FinanceService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   // --- FEE STRUCTURES ---
   async findFeeStructures(tenantId: string) {
@@ -28,7 +32,7 @@ export class FinanceService {
       throw new BadRequestException('Program, structure name, academic year, and total amount are required.');
     }
 
-    return this.prisma.feeStructure.create({
+    const created = await this.prisma.feeStructure.create({
       data: {
         tenantId,
         programId: dto.programId,
@@ -47,6 +51,15 @@ export class FinanceService {
       },
       include: { heads: true, program: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Fee Structures',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Fee Structure: ${created.name} (₹${created.totalAmount})`,
+    });
+    return created;
   }
 
   async updateFeeStructure(tenantId: string, id: string, dto: any) {
@@ -65,7 +78,7 @@ export class FinanceService {
       });
     }
 
-    return this.prisma.feeStructure.update({
+    const updated = await this.prisma.feeStructure.update({
       where: { id },
       data: {
         name: dto.name || existing.name,
@@ -75,6 +88,18 @@ export class FinanceService {
       },
       include: { heads: true, program: true },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Fee Structures',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Fee Structure: ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'academicYear', 'totalAmount', 'status'],
+    });
+    return updated;
   }
 
   async deleteFeeStructure(tenantId: string, id: string) {
@@ -82,6 +107,16 @@ export class FinanceService {
     if (!existing) throw new NotFoundException('Fee structure not found.');
 
     await this.prisma.feeStructure.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Fee Structures',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Fee Structure deleted: ${existing.name}`,
+      oldValue: existing.name,
+    });
+
     return { success: true, message: `Fee structure "${existing.name}" deleted.` };
   }
 
@@ -118,7 +153,7 @@ export class FinanceService {
   async createFeeType(tenantId: string, dto: any) {
     if (!dto.name) throw new BadRequestException('Fee type name is required.');
 
-    return this.prisma.feeType.create({
+    const created = await this.prisma.feeType.create({
       data: {
         tenantId,
         name: dto.name,
@@ -129,13 +164,22 @@ export class FinanceService {
         status: dto.status || 'ACTIVE',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Fee Types',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Fee Type: ${created.code} - ${created.name}`,
+    });
+    return created;
   }
 
   async updateFeeType(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.feeType.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Fee type not found.');
 
-    return this.prisma.feeType.update({
+    const updated = await this.prisma.feeType.update({
       where: { id },
       data: {
         name: dto.name || existing.name,
@@ -146,6 +190,18 @@ export class FinanceService {
         status: dto.status || existing.status,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Fee Types',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Fee Type: ${updated.code} - ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'code', 'applicableTo', 'glHead', 'status'],
+    });
+    return updated;
   }
 
   async deleteFeeType(tenantId: string, id: string) {
@@ -153,6 +209,16 @@ export class FinanceService {
     if (!existing) throw new NotFoundException('Fee type not found.');
 
     await this.prisma.feeType.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Fee Types',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Fee Type deleted: ${existing.name}`,
+      oldValue: existing.name,
+    });
+
     return { success: true, message: `Fee type "${existing.name}" deleted.` };
   }
 
@@ -212,7 +278,7 @@ export class FinanceService {
     const invNum = dto.invoiceNumber || `INV-${Date.now().toString().slice(-6)}`;
     const total = Number(dto.totalAmount);
 
-    return this.prisma.studentInvoice.create({
+    const created = await this.prisma.studentInvoice.create({
       data: {
         tenantId,
         studentId: dto.studentId,
@@ -237,6 +303,15 @@ export class FinanceService {
         },
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Invoices',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Invoice ${created.invoiceNumber}: ₹${total} for ${created.student?.rollNumber || dto.studentId}`,
+    });
+    return created;
   }
 
   async createBulkInvoices(tenantId: string, dto: {
@@ -296,6 +371,15 @@ export class FinanceService {
       });
       created.push(inv);
     }
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Invoices',
+      action: 'CREATE',
+      recordId: `bulk-inv-${Date.now()}`,
+      recordLabel: `Bulk invoices: ${created.length} invoice(s) issued (₹${dto.totalAmount} each, ${dto.semester || 'Semester 1'})`,
+    });
 
     return { count: created.length, message: `Successfully issued ${created.length} invoices.` };
   }
@@ -369,6 +453,18 @@ export class FinanceService {
         },
       }),
     ]);
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Payments',
+      action: 'CREATE',
+      recordId: payment.id,
+      recordLabel: `Receipt ${rcptNum}: ₹${amount} via ${pMode} for Inv ${invoice.invoiceNumber} (${invoice.student?.rollNumber || ''})`,
+      fieldChanged: 'invoiceStatus',
+      oldValue: invoice.status,
+      newValue: newStatus,
+    });
 
     return {
       ...payment,
@@ -497,7 +593,7 @@ export class FinanceService {
       throw new BadRequestException('Entry type, category, and amount are required.');
     }
 
-    return this.prisma.daybookEntry.create({
+    const created = await this.prisma.daybookEntry.create({
       data: {
         tenantId,
         entryType: dto.entryType.toUpperCase(),
@@ -508,5 +604,14 @@ export class FinanceService {
         date: dto.date ? new Date(dto.date) : new Date(),
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Daybook',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Daybook ${created.entryType}: ₹${created.amount} (${created.category})`,
+    });
+    return created;
   }
 }

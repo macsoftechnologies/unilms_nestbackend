@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class LeavesService {
-  constructor(private readonly prisma: PrismaService) { }
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) { }
 
   async findAll(tenantId: string, query?: { staffId?: string; status?: string; leaveType?: string }, currentUser?: any) {
     const count = await this.prisma.leaveApplication.count({ where: { tenantId } });
@@ -73,7 +77,7 @@ export class LeavesService {
     const diffTime = Math.abs(end.getTime() - start.getTime());
     const days = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
 
-    return this.prisma.leaveApplication.create({
+    const created = await this.prisma.leaveApplication.create({
       data: {
         tenantId,
         staffId: resolvedStaffId,
@@ -88,6 +92,16 @@ export class LeavesService {
         staff: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Leave Management',
+      subModule: 'Leave Applications',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Leave applied: ${created.staff?.firstName || resolvedStaffId} ${created.staff?.lastName || ''} (${created.leaveType}, ${created.daysCount} days)`.trim(),
+      performedBy: currentUser?.email,
+    });
+    return created;
   }
 
   async updateStatus(tenantId: string, id: string, status: string, approvedBy?: string, currentUser?: any) {
@@ -102,7 +116,7 @@ export class LeavesService {
       throw new NotFoundException(`Leave application #${id} not found.`);
     }
 
-    return this.prisma.leaveApplication.update({
+    const updated = await this.prisma.leaveApplication.update({
       where: { id },
       data: {
         status: status.toLowerCase(),
@@ -112,6 +126,20 @@ export class LeavesService {
         staff: true,
       },
     });
+    const normStatus = status.toLowerCase();
+    await this.auditService?.log({
+      tenantId,
+      module: 'Leave Management',
+      subModule: 'Leave Approvals',
+      action: normStatus === 'approved' ? 'APPROVE' : (normStatus === 'rejected' ? 'REJECT' : 'UPDATE'),
+      recordId: id,
+      recordLabel: `Leave ${normStatus.toUpperCase()}: ${existing.staff?.firstName || existing.staffId} ${existing.staff?.lastName || ''} (${existing.leaveType})`.trim(),
+      fieldChanged: 'status',
+      oldValue: existing.status,
+      newValue: updated.status,
+      performedBy: currentUser?.email || approvedBy,
+    });
+    return updated;
   }
 
   async delete(tenantId: string, id: string) {
@@ -123,9 +151,19 @@ export class LeavesService {
       throw new NotFoundException(`Leave application #${id} not found.`);
     }
 
-    return this.prisma.leaveApplication.delete({
+    const deleted = await this.prisma.leaveApplication.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Leave Management',
+      subModule: 'Leave Applications',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Leave deleted: ${existing.leaveType} (${existing.daysCount} days)`,
+      oldValue: existing.status,
+    });
+    return deleted;
   }
 
   private async seedInitialLeaves(tenantId: string) {

@@ -1,9 +1,13 @@
-import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
+import { Injectable, BadRequestException, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class LibraryService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   // ==========================================
   // DASHBOARD TELEMETRY
@@ -44,32 +48,62 @@ export class LibraryService {
   }
 
   async createCategory(tenantId: string, dto: any) {
-    return this.prisma.libraryCategory.create({
+    const created = await this.prisma.libraryCategory.create({
       data: {
         tenantId,
         name: dto.name,
         description: dto.description || null,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Categories',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Library Category: ${created.name}`,
+    });
+    return created;
   }
 
   async updateCategory(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.libraryCategory.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Category not found in this institution');
 
-    return this.prisma.libraryCategory.update({
+    const updated = await this.prisma.libraryCategory.update({
       where: { id },
       data: {
         name: dto.name,
         description: dto.description,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Library',
+      subModule: 'Categories',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Library Category: ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'description'],
+    });
+    return updated;
   }
 
   async deleteCategory(tenantId: string, id: string) {
     const existing = await this.prisma.libraryCategory.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Category not found in this institution');
-    return this.prisma.libraryCategory.delete({ where: { id } });
+    const deleted = await this.prisma.libraryCategory.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Categories',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Library Category deleted: ${existing.name}`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -102,7 +136,7 @@ export class LibraryService {
 
   async createBook(tenantId: string, dto: any) {
     const total = Number(dto.totalCopies || dto.total_copies || 1);
-    return this.prisma.libraryBook.create({
+    const created = await this.prisma.libraryBook.create({
       data: {
         tenantId,
         categoryId: dto.categoryId || dto.category_id || null,
@@ -118,6 +152,15 @@ export class LibraryService {
       },
       include: { category: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Books Catalog',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Book: ${created.title} (${created.accessionNo})`,
+    });
+    return created;
   }
 
   async updateBook(tenantId: string, id: string, dto: any) {
@@ -127,7 +170,7 @@ export class LibraryService {
     const total = dto.totalCopies !== undefined ? Number(dto.totalCopies) : (dto.total_copies !== undefined ? Number(dto.total_copies) : undefined);
     const avail = dto.availableCopies !== undefined ? Number(dto.availableCopies) : (dto.available_copies !== undefined ? Number(dto.available_copies) : undefined);
 
-    return this.prisma.libraryBook.update({
+    const updated = await this.prisma.libraryBook.update({
       where: { id },
       data: {
         ...(dto.title ? { title: dto.title } : {}),
@@ -143,12 +186,34 @@ export class LibraryService {
       },
       include: { category: true },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Library',
+      subModule: 'Books Catalog',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Book: ${updated.title} (${updated.accessionNo})`,
+      before: existing,
+      after: updated,
+      fields: ['title', 'author', 'accessionNo', 'totalCopies', 'availableCopies', 'rackNo'],
+    });
+    return updated;
   }
 
   async deleteBook(tenantId: string, id: string) {
     const existing = await this.prisma.libraryBook.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Book not found in this institution');
-    return this.prisma.libraryBook.delete({ where: { id } });
+    const deleted = await this.prisma.libraryBook.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Books Catalog',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Book deleted: ${existing.title} (${existing.accessionNo})`,
+      oldValue: existing.title,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -217,6 +282,15 @@ export class LibraryService {
       data: { availableCopies: { decrement: 1 } },
     });
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Circulation',
+      action: 'CREATE',
+      recordId: issue.id,
+      recordLabel: `Book issued: "${book.title}" → ${issue.student?.rollNumber || issue.staff?.employeeCode || 'Member'}`,
+    });
+
     return issue;
   }
 
@@ -248,6 +322,18 @@ export class LibraryService {
       data: { availableCopies: { increment: 1 } },
     });
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Circulation',
+      action: 'UPDATE',
+      recordId: issueId,
+      recordLabel: `Book returned: "${updated.book?.title || issue.bookId}"${fineAmount ? ` (Fine ₹${fineAmount})` : ''}`,
+      fieldChanged: 'status',
+      oldValue: issue.status,
+      newValue: 'RETURNED',
+    });
+
     return updated;
   }
 
@@ -258,7 +344,7 @@ export class LibraryService {
     const newDueDate = new Date(issue.dueDate);
     newDueDate.setDate(newDueDate.getDate() + extensionDays);
 
-    return this.prisma.libraryIssue.update({
+    const updated = await this.prisma.libraryIssue.update({
       where: { id },
       data: {
         dueDate: newDueDate,
@@ -271,6 +357,18 @@ export class LibraryService {
         staff: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Circulation',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Book renewed (+${extensionDays}d): "${updated.book?.title || issue.bookId}"`,
+      fieldChanged: 'dueDate',
+      oldValue: issue.dueDate?.toISOString().split('T')[0],
+      newValue: newDueDate.toISOString().split('T')[0],
+    });
+    return updated;
   }
 
   async deleteIssue(tenantId: string, id: string) {
@@ -283,7 +381,16 @@ export class LibraryService {
         data: { availableCopies: { increment: 1 } },
       });
     }
-    return this.prisma.libraryIssue.delete({ where: { id } });
+    const deleted = await this.prisma.libraryIssue.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Circulation',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Circulation issue deleted (#${id})`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -321,7 +428,7 @@ export class LibraryService {
     const memberType = (dto.memberType || dto.member_type || 'student').toLowerCase();
     const cardNo = dto.cardNo || dto.card_no || `LIB-CARD-${Date.now().toString().slice(-6)}`;
 
-    return this.prisma.libraryMember.create({
+    const created = await this.prisma.libraryMember.create({
       data: {
         tenantId,
         memberType,
@@ -334,13 +441,22 @@ export class LibraryService {
       },
       include: { student: true, staff: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Members',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Library Member: ${created.cardNo} (${memberType})`,
+    });
+    return created;
   }
 
   async updateMember(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.libraryMember.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Member record not found in this institution');
 
-    return this.prisma.libraryMember.update({
+    const updated = await this.prisma.libraryMember.update({
       where: { id },
       data: {
         ...(dto.maxBooksAllowed || dto.max_books_allowed ? { maxBooksAllowed: Number(dto.maxBooksAllowed || dto.max_books_allowed) } : {}),
@@ -349,12 +465,33 @@ export class LibraryService {
       },
       include: { student: true, staff: true },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Library',
+      subModule: 'Members',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Library Member: ${updated.cardNo}`,
+      before: existing,
+      after: updated,
+      fields: ['maxBooksAllowed', 'validTill', 'status'],
+    });
+    return updated;
   }
 
   async deleteMember(tenantId: string, id: string) {
     const existing = await this.prisma.libraryMember.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Member record not found in this institution');
-    return this.prisma.libraryMember.delete({ where: { id } });
+    const deleted = await this.prisma.libraryMember.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Members',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Library Member removed: ${existing.cardNo}`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -368,7 +505,7 @@ export class LibraryService {
   }
 
   async createPeriodical(tenantId: string, dto: any) {
-    return this.prisma.libraryPeriodical.create({
+    const created = await this.prisma.libraryPeriodical.create({
       data: {
         tenantId,
         title: dto.title,
@@ -382,13 +519,22 @@ export class LibraryService {
         status: dto.status || 'Active',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Periodicals',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Periodical: ${created.title} (${created.type})`,
+    });
+    return created;
   }
 
   async updatePeriodical(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.libraryPeriodical.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Periodical not found in this institution');
 
-    return this.prisma.libraryPeriodical.update({
+    const updated = await this.prisma.libraryPeriodical.update({
       where: { id },
       data: {
         ...(dto.title ? { title: dto.title } : {}),
@@ -400,12 +546,33 @@ export class LibraryService {
         ...(dto.status ? { status: dto.status } : {}),
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Library',
+      subModule: 'Periodicals',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Periodical: ${updated.title}`,
+      before: existing,
+      after: updated,
+      fields: ['title', 'type', 'frequency', 'annualCost', 'status'],
+    });
+    return updated;
   }
 
   async deletePeriodical(tenantId: string, id: string) {
     const existing = await this.prisma.libraryPeriodical.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Periodical not found in this institution');
-    return this.prisma.libraryPeriodical.delete({ where: { id } });
+    const deleted = await this.prisma.libraryPeriodical.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Periodicals',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Periodical deleted: ${existing.title}`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -419,7 +586,7 @@ export class LibraryService {
   }
 
   async createSupplier(tenantId: string, dto: any) {
-    return this.prisma.librarySupplier.create({
+    const created = await this.prisma.librarySupplier.create({
       data: {
         tenantId,
         name: dto.name,
@@ -431,13 +598,22 @@ export class LibraryService {
         status: dto.status || 'Active',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Suppliers',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Supplier: ${created.name}`,
+    });
+    return created;
   }
 
   async updateSupplier(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.librarySupplier.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Supplier not found in this institution');
 
-    return this.prisma.librarySupplier.update({
+    const updated = await this.prisma.librarySupplier.update({
       where: { id },
       data: {
         ...(dto.name ? { name: dto.name } : {}),
@@ -449,12 +625,33 @@ export class LibraryService {
         ...(dto.status ? { status: dto.status } : {}),
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Library',
+      subModule: 'Suppliers',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Supplier: ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'contactPerson', 'phone', 'email', 'status'],
+    });
+    return updated;
   }
 
   async deleteSupplier(tenantId: string, id: string) {
     const existing = await this.prisma.librarySupplier.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Supplier not found in this institution');
-    return this.prisma.librarySupplier.delete({ where: { id } });
+    const deleted = await this.prisma.librarySupplier.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Suppliers',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Supplier deleted: ${existing.name}`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -468,7 +665,7 @@ export class LibraryService {
   }
 
   async createStockAudit(tenantId: string, dto: any) {
-    return this.prisma.libraryStockAudit.create({
+    const created = await this.prisma.libraryStockAudit.create({
       data: {
         tenantId,
         auditDate: dto.auditDate || dto.audit_date ? new Date(dto.auditDate || dto.audit_date) : new Date(),
@@ -481,13 +678,22 @@ export class LibraryService {
         remarks: dto.remarks || null,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Stock Audits',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Stock Audit (${created.auditorName}): ${created.verifiedCount} verified, ${created.missingCount} missing`,
+    });
+    return created;
   }
 
   async updateStockAudit(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.libraryStockAudit.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Stock audit not found in this institution');
 
-    return this.prisma.libraryStockAudit.update({
+    const updated = await this.prisma.libraryStockAudit.update({
       where: { id },
       data: {
         ...(dto.auditorName || dto.auditor_name ? { auditorName: dto.auditorName || dto.auditor_name } : {}),
@@ -499,11 +705,32 @@ export class LibraryService {
         ...(dto.remarks !== undefined ? { remarks: dto.remarks } : {}),
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Library',
+      subModule: 'Stock Audits',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Stock Audit (${updated.auditorName})`,
+      before: existing,
+      after: updated,
+      fields: ['verifiedCount', 'missingCount', 'damagedCount', 'status'],
+    });
+    return updated;
   }
 
   async deleteStockAudit(tenantId: string, id: string) {
     const existing = await this.prisma.libraryStockAudit.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Stock audit not found in this institution');
-    return this.prisma.libraryStockAudit.delete({ where: { id } });
+    const deleted = await this.prisma.libraryStockAudit.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Library',
+      subModule: 'Stock Audits',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Stock Audit deleted (#${id})`,
+    });
+    return deleted;
   }
 }

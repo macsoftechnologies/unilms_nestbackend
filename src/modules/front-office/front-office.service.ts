@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class FrontOfficeService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   // ==========================================
   // DASHBOARD TELEMETRY STATS
@@ -71,7 +75,7 @@ export class FrontOfficeService {
     const count = await this.prisma.visitorPass.count({ where: { tenantId } });
     const passNumber = dto.passNumber || `GP-${new Date().getFullYear()}-${String(count + 101).padStart(3, '0')}`;
 
-    return this.prisma.visitorPass.create({
+    const created = await this.prisma.visitorPass.create({
       data: {
         tenantId,
         passNumber,
@@ -86,11 +90,20 @@ export class FrontOfficeService {
         status: 'inside'
       }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Visitors',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Visitor Pass ${created.passNumber}: ${created.visitorName} (Meet: ${created.personToMeet})`,
+    });
+    return created;
   }
 
   async updateVisitor(tenantId: string, id: string, dto: any) {
     const existing = await this.findVisitorById(tenantId, id);
-    return this.prisma.visitorPass.update({
+    const updated = await this.prisma.visitorPass.update({
       where: { id: existing.id },
       data: {
         ...(dto.visitorName || dto.visitor_name ? { visitorName: dto.visitorName || dto.visitor_name } : {}),
@@ -103,24 +116,57 @@ export class FrontOfficeService {
         ...(dto.status ? { status: dto.status } : {})
       }
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Visitors',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Visitor Pass ${updated.passNumber}: ${updated.visitorName}`,
+      before: existing,
+      after: updated,
+      fields: ['visitorName', 'purpose', 'personToMeet', 'status'],
+    });
+    return updated;
   }
 
   async checkoutVisitor(tenantId: string, id: string) {
     const existing = await this.findVisitorById(tenantId, id);
-    return this.prisma.visitorPass.update({
+    const updated = await this.prisma.visitorPass.update({
       where: { id: existing.id },
       data: {
         status: 'out',
         outTime: new Date()
       }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Visitors',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Visitor checked out: ${existing.visitorName} (${existing.passNumber})`,
+      fieldChanged: 'status',
+      oldValue: existing.status,
+      newValue: 'out',
+    });
+    return updated;
   }
 
   async deleteVisitor(tenantId: string, id: string) {
     const existing = await this.findVisitorById(tenantId, id);
-    return this.prisma.visitorPass.delete({
+    const deleted = await this.prisma.visitorPass.delete({
       where: { id: existing.id }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Visitors',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Visitor Pass deleted: ${existing.passNumber} (${existing.visitorName})`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -137,7 +183,7 @@ export class FrontOfficeService {
   }
 
   async createPostal(tenantId: string, dto: any) {
-    return this.prisma.postalRecord.create({
+    const created = await this.prisma.postalRecord.create({
       data: {
         tenantId,
         type: dto.type || 'INWARD',
@@ -150,6 +196,15 @@ export class FrontOfficeService {
         status: dto.status || 'RECEIVED'
       }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Postal',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Postal ${created.type}: ${created.sender} → ${created.recipient}`,
+    });
+    return created;
   }
 
   async updatePostal(tenantId: string, id: string, dto: any) {
@@ -158,7 +213,7 @@ export class FrontOfficeService {
     });
     if (!existing) throw new NotFoundException('Postal record not found');
 
-    return this.prisma.postalRecord.update({
+    const updated = await this.prisma.postalRecord.update({
       where: { id: existing.id },
       data: {
         ...(dto.type ? { type: dto.type } : {}),
@@ -170,6 +225,18 @@ export class FrontOfficeService {
         ...(dto.status ? { status: dto.status } : {})
       }
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Postal',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Postal ${updated.type}: ${updated.sender} → ${updated.recipient}`,
+      before: existing,
+      after: updated,
+      fields: ['type', 'trackingNumber', 'sender', 'recipient', 'status'],
+    });
+    return updated;
   }
 
   async deletePostal(tenantId: string, id: string) {
@@ -178,9 +245,18 @@ export class FrontOfficeService {
     });
     if (!existing) throw new NotFoundException('Postal record not found');
 
-    return this.prisma.postalRecord.delete({
+    const deleted = await this.prisma.postalRecord.delete({
       where: { id: existing.id }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Postal',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Postal deleted: ${existing.sender} → ${existing.recipient}`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -194,7 +270,7 @@ export class FrontOfficeService {
   }
 
   async createCall(tenantId: string, dto: any) {
-    return this.prisma.frontOfficeCallLog.create({
+    const created = await this.prisma.frontOfficeCallLog.create({
       data: {
         tenantId,
         callerName: dto.callerName || dto.caller_name,
@@ -206,6 +282,15 @@ export class FrontOfficeService {
         callDate: dto.callDate ? new Date(dto.callDate) : new Date()
       }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Call Logs',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Call ${created.callType}: ${created.callerName} (${created.phone})`,
+    });
+    return created;
   }
 
   async updateCall(tenantId: string, id: string, dto: any) {
@@ -214,7 +299,7 @@ export class FrontOfficeService {
     });
     if (!existing) throw new NotFoundException('Call log record not found');
 
-    return this.prisma.frontOfficeCallLog.update({
+    const updated = await this.prisma.frontOfficeCallLog.update({
       where: { id: existing.id },
       data: {
         ...(dto.callerName || dto.caller_name ? { callerName: dto.callerName || dto.caller_name } : {}),
@@ -225,6 +310,18 @@ export class FrontOfficeService {
         ...(dto.notes !== undefined ? { notes: dto.notes } : {})
       }
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Call Logs',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Call Log: ${updated.callerName}`,
+      before: existing,
+      after: updated,
+      fields: ['callerName', 'phone', 'callType', 'purpose'],
+    });
+    return updated;
   }
 
   async deleteCall(tenantId: string, id: string) {
@@ -233,9 +330,18 @@ export class FrontOfficeService {
     });
     if (!existing) throw new NotFoundException('Call log record not found');
 
-    return this.prisma.frontOfficeCallLog.delete({
+    const deleted = await this.prisma.frontOfficeCallLog.delete({
       where: { id: existing.id }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Call Logs',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Call Log deleted: ${existing.callerName}`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -256,7 +362,7 @@ export class FrontOfficeService {
     const count = await this.prisma.frontOfficeEnquiry.count({ where: { tenantId } });
     const enquiryNumber = dto.enquiryNumber || `ENQ-${new Date().getFullYear()}-${String(count + 201).padStart(3, '0')}`;
 
-    return this.prisma.frontOfficeEnquiry.create({
+    const created = await this.prisma.frontOfficeEnquiry.create({
       data: {
         tenantId,
         enquiryNumber,
@@ -272,6 +378,15 @@ export class FrontOfficeService {
         followups: dto.followups || []
       }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Enquiries',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Enquiry ${created.enquiryNumber}: ${created.studentName} (${created.program})`,
+    });
+    return created;
   }
 
   async updateEnquiry(tenantId: string, id: string, dto: any) {
@@ -280,7 +395,7 @@ export class FrontOfficeService {
     });
     if (!existing) throw new NotFoundException('Enquiry record not found');
 
-    return this.prisma.frontOfficeEnquiry.update({
+    const updated = await this.prisma.frontOfficeEnquiry.update({
       where: { id: existing.id },
       data: {
         ...(dto.studentName || dto.student_name ? { studentName: dto.studentName || dto.student_name } : {}),
@@ -295,6 +410,18 @@ export class FrontOfficeService {
         ...(dto.followups !== undefined ? { followups: dto.followups } : {})
       }
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Enquiries',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Enquiry ${updated.enquiryNumber}: ${updated.studentName}`,
+      before: existing,
+      after: updated,
+      fields: ['studentName', 'program', 'assignedCounsellor', 'status'],
+    });
+    return updated;
   }
 
   async addFollowup(tenantId: string, id: string, dto: { notes: string; counsellor?: string }) {
@@ -310,13 +437,23 @@ export class FrontOfficeService {
       counsellor: dto.counsellor || enquiry.assignedCounsellor || 'Staff'
     };
 
-    return this.prisma.frontOfficeEnquiry.update({
+    const updated = await this.prisma.frontOfficeEnquiry.update({
       where: { id: enquiry.id },
       data: {
         followups: [newFollowup, ...existingFollowups],
         status: enquiry.status === 'New' ? 'Contacted' : enquiry.status
       }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Enquiries',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Follow-up added to ${enquiry.enquiryNumber}: ${enquiry.studentName}`,
+      newValue: dto.notes,
+    });
+    return updated;
   }
 
   async convertToLead(tenantId: string, id: string) {
@@ -346,6 +483,18 @@ export class FrontOfficeService {
       data: { status: 'Converted' }
     });
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Enquiries',
+      action: 'APPROVE',
+      recordId: id,
+      recordLabel: `Enquiry ${enquiry.enquiryNumber} converted to Admission Lead (${lead.fullName})`,
+      fieldChanged: 'status',
+      oldValue: enquiry.status,
+      newValue: 'Converted',
+    });
+
     return { enquiry: updated, lead };
   }
 
@@ -355,8 +504,17 @@ export class FrontOfficeService {
     });
     if (!existing) throw new NotFoundException('Enquiry record not found');
 
-    return this.prisma.frontOfficeEnquiry.delete({
+    const deleted = await this.prisma.frontOfficeEnquiry.delete({
       where: { id: existing.id }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Front Office',
+      subModule: 'Enquiries',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Enquiry deleted: ${existing.enquiryNumber} (${existing.studentName})`,
+    });
+    return deleted;
   }
 }

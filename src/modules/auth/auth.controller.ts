@@ -6,6 +6,7 @@ import {
   Delete,
   Body,
   Param,
+  Query,
   HttpCode,
   HttpStatus,
   UnauthorizedException,
@@ -19,6 +20,7 @@ import { CurrentTenant } from '../../common/decorators/current-tenant.decorator'
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Tenant } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @ApiTags('Authentication & User Management')
 @Controller('auth')
@@ -26,6 +28,7 @@ export class AuthController {
   constructor(
     private readonly authService: AuthService,
     private readonly prisma: PrismaService,
+    private readonly auditService: AuditService,
   ) {}
 
   private getTenantId(tenant?: Tenant, user?: any): string {
@@ -106,5 +109,29 @@ export class AuthController {
   async getAccessGroups(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
     const tenantId = tenant?.id || user?.tenantId;
     return this.authService.getAccessGroups(tenantId);
+  }
+
+  @Get('audit-logs/summary')
+  @ApiOperation({ summary: 'Module-wise audit log summary for Organization Admin or sys_audit_logs role' })
+  async getAuditLogSummary(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    await this.auditService.assertCanViewAuditLogs(tenantId, user);
+    return this.auditService.getModuleSummary(tenantId, query);
+  }
+
+  @Get('audit-logs')
+  @ApiOperation({ summary: 'Paginated security audit trail logs' })
+  async getAuditLogs(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    await this.auditService.assertCanViewAuditLogs(tenantId, user);
+    return this.auditService.queryLogs(tenantId, query);
   }
 }

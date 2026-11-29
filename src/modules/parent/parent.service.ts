@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class ParentService {
-  constructor(private readonly prisma: PrismaService) { }
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) { }
 
   async getChildren(tenantId: string, query?: { email?: string; phone?: string }, currentUser?: any) {
     const where: any = { tenantId };
@@ -201,7 +205,7 @@ export class ParentService {
   }
 
   async createRemark(tenantId: string, dto: any) {
-    return this.prisma.parentRemark.create({
+    const created = await this.prisma.parentRemark.create({
       data: {
         tenant: { connect: { id: tenantId } },
         student: { connect: { id: dto.studentId } },
@@ -210,6 +214,15 @@ export class ParentService {
         remark: dto.remark,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Parent Portal',
+      subModule: 'Faculty Remarks',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Parent Remark (${created.category}) for student ${dto.studentId}`,
+    });
+    return created;
   }
 
   async getAttendance(tenantId: string, studentId: string, month?: string, currentUser?: any) {
@@ -372,6 +385,19 @@ export class ParentService {
         },
       }),
     ]);
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Parent Fee Payments',
+      action: 'CREATE',
+      recordId: payment.id,
+      recordLabel: `Parent Receipt ${rcptNum}: ₹${paymentAmount} for Inv ${invoice.invoiceNumber}`,
+      fieldChanged: 'status',
+      oldValue: invoice.status,
+      newValue: updatedInv.status,
+      performedBy: effectiveUser?.email,
+    });
 
     return {
       success: true,

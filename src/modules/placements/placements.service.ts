@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class PlacementsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   // Helper to resolve student (prefer Aditya Sharma 2026-UG-53)
   private async getAnchorStudent(tenantId: string) {
@@ -39,7 +43,7 @@ export class PlacementsService {
 
   async createCompany(tenantId: string, dto: any) {
     if (!dto.name) throw new BadRequestException('Company name is required');
-    return this.prisma.placementCompany.create({
+    const created = await this.prisma.placementCompany.create({
       data: {
         tenantId,
         name: dto.name,
@@ -54,13 +58,22 @@ export class PlacementsService {
         status: dto.status || 'Active'
       }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Companies',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Company: ${created.name} (${created.tier})`,
+    });
+    return created;
   }
 
   async updateCompany(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.placementCompany.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Partner company not found.');
 
-    return this.prisma.placementCompany.update({
+    const updated = await this.prisma.placementCompany.update({
       where: { id },
       data: {
         name: dto.name !== undefined ? dto.name : existing.name,
@@ -75,13 +88,34 @@ export class PlacementsService {
         status: dto.status !== undefined ? dto.status : existing.status
       }
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Companies',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Company: ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'industry', 'tier', 'hrName', 'hrEmail', 'mouSigned', 'status'],
+    });
+    return updated;
   }
 
   async deleteCompany(tenantId: string, id: string) {
     const existing = await this.prisma.placementCompany.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Partner company not found.');
 
-    return this.prisma.placementCompany.delete({ where: { id } });
+    const deleted = await this.prisma.placementCompany.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Companies',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Company deleted: ${existing.name}`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -107,7 +141,7 @@ export class PlacementsService {
 
     const ctcNumeric = dto.ctcNumeric ? parseFloat(String(dto.ctcNumeric)) : (dto.ctc ? parseFloat(String(dto.ctc)) : 0);
 
-    return this.prisma.placementDrive.create({
+    const created = await this.prisma.placementDrive.create({
       data: {
         tenantId,
         companyId: dto.companyId,
@@ -125,13 +159,22 @@ export class PlacementsService {
       },
       include: { company: true }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Drives',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Drive: ${created.title} (${created.company?.name || ''})`,
+    });
+    return created;
   }
 
   async updateDrive(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.placementDrive.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Placement drive not found.');
 
-    return this.prisma.placementDrive.update({
+    const updated = await this.prisma.placementDrive.update({
       where: { id },
       data: {
         companyId: dto.companyId || existing.companyId,
@@ -149,13 +192,34 @@ export class PlacementsService {
       },
       include: { company: true }
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Drives',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Drive: ${updated.title}`,
+      before: existing,
+      after: updated,
+      fields: ['title', 'jobRole', 'ctcDetails', 'status'],
+    });
+    return updated;
   }
 
   async deleteDrive(tenantId: string, id: string) {
     const existing = await this.prisma.placementDrive.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Placement drive not found.');
 
-    return this.prisma.placementDrive.delete({ where: { id } });
+    const deleted = await this.prisma.placementDrive.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Drives',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Drive deleted: ${existing.title}`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -185,7 +249,7 @@ export class PlacementsService {
       throw new BadRequestException('Drive ID and Student ID are required');
     }
 
-    return this.prisma.placementApplication.create({
+    const created = await this.prisma.placementApplication.create({
       data: {
         tenantId,
         driveId: dto.driveId,
@@ -200,13 +264,22 @@ export class PlacementsService {
         student: { include: { program: true } }
       }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Drive Applications',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Applied: ${created.student?.rollNumber || dto.studentId} → ${created.drive?.title || dto.driveId}`,
+    });
+    return created;
   }
 
   async updateApplicationStage(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.placementApplication.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Placement application not found.');
 
-    return this.prisma.placementApplication.update({
+    const updated = await this.prisma.placementApplication.update({
       where: { id },
       data: {
         currentRound: dto.currentRound || dto.current_round || existing.currentRound,
@@ -218,6 +291,18 @@ export class PlacementsService {
         student: { include: { program: true } }
       }
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Drive Applications',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Application Stage: ${updated.student?.rollNumber || ''} (${updated.drive?.title || ''})`,
+      before: existing,
+      after: updated,
+      fields: ['currentRound', 'status', 'remarks'],
+    });
+    return updated;
   }
 
   async deleteApplication(tenantId: string, id: string, studentId?: string) {
@@ -230,7 +315,16 @@ export class PlacementsService {
     });
     if (!existing) throw new NotFoundException('Placement application not found or unauthorized.');
 
-    return this.prisma.placementApplication.delete({ where: { id } });
+    const deleted = await this.prisma.placementApplication.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Drive Applications',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Placement Application deleted (#${id})`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -259,7 +353,7 @@ export class PlacementsService {
 
     const ctc = dto.ctc ? parseFloat(String(dto.ctc)) : 10.0;
 
-    return this.prisma.placementOffer.create({
+    const created = await this.prisma.placementOffer.create({
       data: {
         tenantId,
         studentId: dto.studentId,
@@ -276,13 +370,22 @@ export class PlacementsService {
         student: { include: { program: true } }
       }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Job Offers',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Offer ${created.offerLetterRef}: ${created.company?.name || ''} ₹${ctc}LPA → ${created.student?.rollNumber || dto.studentId}`,
+    });
+    return created;
   }
 
   async updateOffer(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.placementOffer.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Placement offer not found.');
 
-    return this.prisma.placementOffer.update({
+    const updated = await this.prisma.placementOffer.update({
       where: { id },
       data: {
         companyId: dto.companyId || existing.companyId,
@@ -299,13 +402,34 @@ export class PlacementsService {
         student: { include: { program: true } }
       }
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Job Offers',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Offer ${updated.offerLetterRef}`,
+      before: existing,
+      after: updated,
+      fields: ['jobRole', 'ctc', 'status'],
+    });
+    return updated;
   }
 
   async deleteOffer(tenantId: string, id: string) {
     const existing = await this.prisma.placementOffer.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Placement offer not found.');
 
-    return this.prisma.placementOffer.delete({ where: { id } });
+    const deleted = await this.prisma.placementOffer.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Job Offers',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Offer deleted: ${existing.offerLetterRef}`,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -328,7 +452,7 @@ export class PlacementsService {
       dto.milestone_2 || dto.milestone2 || 'Final Production PR Merge & Review'
     ];
 
-    return this.prisma.internshipPosting.create({
+    const created = await this.prisma.internshipPosting.create({
       data: {
         tenantId,
         companyName: dto.companyName || dto.company_name,
@@ -344,6 +468,15 @@ export class PlacementsService {
         status: dto.status || 'Published'
       }
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Internships',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Internship: ${created.companyName} - ${created.roleTitle}`,
+    });
+    return created;
   }
 
   async updateInternship(tenantId: string, id: string, dto: any) {
@@ -360,7 +493,7 @@ export class PlacementsService {
       milestonesJson = JSON.stringify([m1, m2]);
     }
 
-    return this.prisma.internshipPosting.update({
+    const updated = await this.prisma.internshipPosting.update({
       where: { id },
       data: {
         companyName: dto.companyName || dto.company_name || existing.companyName,
@@ -376,12 +509,33 @@ export class PlacementsService {
         status: dto.status || existing.status
       }
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Internships',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Internship: ${updated.companyName} - ${updated.roleTitle}`,
+      before: existing,
+      after: updated,
+      fields: ['companyName', 'roleTitle', 'stipendAmount', 'availableSeats', 'status'],
+    });
+    return updated;
   }
 
   async deleteInternship(tenantId: string, id: string) {
     const existing = await this.prisma.internshipPosting.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Internship posting not found.');
 
-    return this.prisma.internshipPosting.delete({ where: { id } });
+    const deleted = await this.prisma.internshipPosting.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Internships',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Internship deleted: ${existing.companyName} - ${existing.roleTitle}`,
+    });
+    return deleted;
   }
 }

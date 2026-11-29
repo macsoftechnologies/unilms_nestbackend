@@ -1,11 +1,15 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
 import { Role } from '@prisma/client';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class AdmissionsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   // ================= LEADS CRM =================
   async findAllLeads(tenantId: string, query?: { search?: string; status?: string }) {
@@ -41,7 +45,7 @@ export class AdmissionsService {
       throw new BadRequestException('Full name and phone number are required.');
     }
 
-    return this.prisma.lead.create({
+    const created = await this.prisma.lead.create({
       data: {
         tenantId,
         fullName: dto.fullName || dto.full_name,
@@ -57,6 +61,15 @@ export class AdmissionsService {
         notes: dto.notes || null,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Leads',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Lead: ${created.fullName} (${created.phone})`,
+    });
+    return created;
   }
 
   async updateLead(tenantId: string, id: string, dto: any) {
@@ -67,7 +80,7 @@ export class AdmissionsService {
       throw new NotFoundException(`Lead #${id} not found.`);
     }
 
-    return this.prisma.lead.update({
+    const updated = await this.prisma.lead.update({
       where: { id },
       data: {
         fullName: dto.fullName ?? dto.full_name ?? existing.fullName,
@@ -85,6 +98,18 @@ export class AdmissionsService {
         notes: dto.notes !== undefined ? dto.notes : existing.notes,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Leads',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Lead: ${updated.fullName}`,
+      before: existing,
+      after: updated,
+      fields: ['fullName', 'phone', 'email', 'status', 'assignedTo', 'programName'],
+    });
+    return updated;
   }
 
   async deleteLead(tenantId: string, id: string) {
@@ -95,9 +120,19 @@ export class AdmissionsService {
       throw new NotFoundException(`Lead #${id} not found.`);
     }
 
-    return this.prisma.lead.delete({
+    const deleted = await this.prisma.lead.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Leads',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Lead deleted: ${existing.fullName} (${existing.phone})`,
+      oldValue: existing.fullName,
+    });
+    return deleted;
   }
 
   // ================= APPLICATIONS =================
@@ -142,7 +177,7 @@ export class AdmissionsService {
     const year = new Date().getFullYear();
     const appNum = dto.applicationNumber || dto.adm_number || `APP-${year}-${String(count + 1).padStart(4, '0')}`;
 
-    return this.prisma.application.create({
+    const created = await this.prisma.application.create({
       data: {
         tenantId,
         applicationNumber: appNum,
@@ -159,6 +194,15 @@ export class AdmissionsService {
         status: dto.status || 'Submitted',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Applications',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Application ${created.applicationNumber}: ${created.fullName}`,
+    });
+    return created;
   }
 
   async updateApplicationStatus(tenantId: string, id: string, status: string) {
@@ -169,10 +213,22 @@ export class AdmissionsService {
       throw new NotFoundException(`Application #${id} not found.`);
     }
 
-    return this.prisma.application.update({
+    const updated = await this.prisma.application.update({
       where: { id },
       data: { status },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Applications',
+      action: status.toLowerCase().includes('approv') ? 'APPROVE' : (status.toLowerCase().includes('reject') ? 'REJECT' : 'UPDATE'),
+      recordId: id,
+      recordLabel: `Application ${existing.applicationNumber}: ${existing.fullName}`,
+      fieldChanged: 'status',
+      oldValue: existing.status,
+      newValue: status,
+    });
+    return updated;
   }
 
   async issueOfferLetter(tenantId: string, id: string, dto?: any) {
@@ -186,7 +242,7 @@ export class AdmissionsService {
 
     const offerUrl = `/api/v1/admissions/offers/${existing.applicationNumber}.pdf`;
 
-    return this.prisma.application.update({
+    const updated = await this.prisma.application.update({
       where: { id },
       data: {
         status: 'Offer Issued',
@@ -194,6 +250,18 @@ export class AdmissionsService {
         offerLetterUrl: offerUrl,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Offer Letters',
+      action: 'APPROVE',
+      recordId: id,
+      recordLabel: `Offer letter issued: ${existing.applicationNumber} (${existing.fullName})`,
+      fieldChanged: 'status',
+      oldValue: existing.status,
+      newValue: 'Offer Issued',
+    });
+    return updated;
   }
 
   async deleteApplication(tenantId: string, id: string) {
@@ -203,9 +271,19 @@ export class AdmissionsService {
     if (!existing) {
       throw new NotFoundException(`Application #${id} not found.`);
     }
-    return this.prisma.application.delete({
+    const deleted = await this.prisma.application.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Applications',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Application deleted: ${existing.applicationNumber} (${existing.fullName})`,
+      oldValue: existing.applicationNumber,
+    });
+    return deleted;
   }
 
   async enrollApplication(tenantId: string, id: string, dto?: any) {
@@ -274,6 +352,18 @@ export class AdmissionsService {
     await this.prisma.application.update({
       where: { id },
       data: { status: 'Enrolled' },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Enrollment',
+      action: 'CREATE',
+      recordId: student.id,
+      recordLabel: `Enrolled ${app.fullName} (${app.applicationNumber}) → Roll No ${rollNumber}`,
+      fieldChanged: 'status',
+      oldValue: app.status,
+      newValue: 'Enrolled',
     });
 
     return {
@@ -416,7 +506,7 @@ export class AdmissionsService {
     });
 
     if (existingDoc) {
-      return this.prisma.admissionDocument.update({
+      const updated = await this.prisma.admissionDocument.update({
         where: { id: existingDoc.id },
         data: {
           documentName: dto.documentName || existingDoc.documentName,
@@ -424,9 +514,21 @@ export class AdmissionsService {
           remarks: dto.remarks || null,
         },
       });
+      await this.auditService?.log({
+        tenantId,
+        module: 'Admissions & CRM',
+        subModule: 'Document Verification',
+        action: 'UPDATE',
+        recordId: updated.id,
+        recordLabel: `Document updated for ${app.applicationNumber}: ${dto.documentType}`,
+        fieldChanged: 'status',
+        oldValue: existingDoc.status,
+        newValue: updated.status,
+      });
+      return updated;
     }
 
-    return this.prisma.admissionDocument.create({
+    const created = await this.prisma.admissionDocument.create({
       data: {
         tenantId,
         applicationId,
@@ -436,6 +538,15 @@ export class AdmissionsService {
         remarks: dto.remarks || null,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Document Verification',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Document uploaded for ${app.applicationNumber}: ${dto.documentType}`,
+    });
+    return created;
   }
 
   async updateDocumentVerification(
@@ -523,6 +634,17 @@ export class AdmissionsService {
       });
     }
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Document Verification',
+      action: dto.status === 'Verified' ? 'APPROVE' : (dto.status === 'Rejected' ? 'REJECT' : 'UPDATE'),
+      recordId: applicationId,
+      recordLabel: `Document check (${dto.documentType || 'All Standard Docs'}) for ${app.applicationNumber}: ${dto.status}`,
+      fieldChanged: 'verificationStatus',
+      newValue: dto.status,
+    });
+
     return { success: true, message: `Document verification updated to ${dto.status}` };
   }
 
@@ -587,7 +709,7 @@ export class AdmissionsService {
     if (!dto.name || !dto.code) {
       throw new BadRequestException('Name and Code are required for category.');
     }
-    return this.prisma.admissionCategory.create({
+    const created = await this.prisma.admissionCategory.create({
       data: {
         tenantId,
         name: dto.name,
@@ -597,12 +719,21 @@ export class AdmissionsService {
         status: dto.status || 'active',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Quota Categories',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Category: ${created.code} - ${created.name} (${created.quotaPercentage}%)`,
+    });
+    return created;
   }
 
   async updateCategory(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.admissionCategory.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Admission category not found in this institution');
-    return this.prisma.admissionCategory.update({
+    const updated = await this.prisma.admissionCategory.update({
       where: { id },
       data: {
         name: dto.name,
@@ -612,12 +743,34 @@ export class AdmissionsService {
         status: dto.status,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Quota Categories',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Category: ${updated.code} - ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'code', 'quotaPercentage', 'status'],
+    });
+    return updated;
   }
 
   async deleteCategory(tenantId: string, id: string) {
     const existing = await this.prisma.admissionCategory.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Admission category not found in this institution');
-    return this.prisma.admissionCategory.delete({ where: { id } });
+    const deleted = await this.prisma.admissionCategory.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Quota Categories',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Category deleted: ${existing.code} - ${existing.name}`,
+      oldValue: existing.name,
+    });
+    return deleted;
   }
 
   // ================= SCHOLARSHIPS =================
@@ -650,7 +803,7 @@ export class AdmissionsService {
     if (!dto.student_name && !dto.studentName) {
       throw new BadRequestException('Student name is required.');
     }
-    return this.prisma.admissionScholarship.create({
+    const created = await this.prisma.admissionScholarship.create({
       data: {
         tenantId,
         studentProfileId: dto.student_id || dto.studentProfileId || null,
@@ -665,12 +818,21 @@ export class AdmissionsService {
         remarks: dto.remarks || null,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Scholarships',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Scholarship: ${created.scholarshipName} for ${created.studentName} (₹${created.amount})`,
+    });
+    return created;
   }
 
   async updateScholarship(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.admissionScholarship.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Scholarship not found in this institution');
-    return this.prisma.admissionScholarship.update({
+    const updated = await this.prisma.admissionScholarship.update({
       where: { id },
       data: {
         status: dto.status,
@@ -680,12 +842,34 @@ export class AdmissionsService {
         remarks: dto.remarks,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Scholarships',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Scholarship: ${updated.scholarshipName} (${updated.studentName})`,
+      before: existing,
+      after: updated,
+      fields: ['status', 'amount', 'scholarshipName', 'donorName', 'remarks'],
+    });
+    return updated;
   }
 
   async deleteScholarship(tenantId: string, id: string) {
     const existing = await this.prisma.admissionScholarship.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Scholarship not found in this institution');
-    return this.prisma.admissionScholarship.delete({ where: { id } });
+    const deleted = await this.prisma.admissionScholarship.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Scholarships',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Scholarship deleted: ${existing.scholarshipName} (${existing.studentName})`,
+      oldValue: existing.scholarshipName,
+    });
+    return deleted;
   }
 
   // ================= PAYMENTS =================
@@ -719,7 +903,7 @@ export class AdmissionsService {
     const count = await this.prisma.admissionPayment.count({ where: { tenantId } });
     const receiptNumber = dto.receipt_number || dto.receiptNumber || `RCP-2026-${String(count + 101).padStart(3, '0')}`;
 
-    return this.prisma.admissionPayment.create({
+    const created = await this.prisma.admissionPayment.create({
       data: {
         tenantId,
         applicationId: dto.application_id || dto.applicationId || null,
@@ -732,6 +916,15 @@ export class AdmissionsService {
         remarks: dto.remarks || null,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Admission Payments',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Payment ${created.receiptNumber}: ₹${created.amount} from ${created.applicantName} (${created.paymentMode})`,
+    });
+    return created;
   }
 
   // ================= COLLEGE STRENGTH CENSUS =================
@@ -819,12 +1012,24 @@ export class AdmissionsService {
       throw new NotFoundException(`Student #${studentId} not found.`);
     }
 
-    return this.prisma.studentProfile.update({
+    const updated = await this.prisma.studentProfile.update({
       where: { id: studentId },
       data: {
         status: 'Active',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Readmission',
+      action: 'APPROVE',
+      recordId: studentId,
+      recordLabel: `Student readmitted: ${student.firstName} ${student.lastName || ''} (${student.rollNumber})`.trim(),
+      fieldChanged: 'status',
+      oldValue: student.status,
+      newValue: 'Active',
+    });
+    return updated;
   }
 
   // ================= ADMISSION CONVERSION FUNNEL =================

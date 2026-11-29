@@ -1,12 +1,14 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RedisService } from '../../common/redis/redis.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class TenantsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
+    @Optional() private readonly auditService?: AuditService,
   ) {}
 
   async resolveByDomain(domain: string) {
@@ -179,6 +181,14 @@ export class TenantsService {
     await this.saveTenantSetting(tenant.id, 'org_contact_details', collegeDetails);
 
     await this.invalidateTenantCache(updated.code, updated.domain || undefined);
+    await this.auditService?.log({
+      tenantId: tenant.id,
+      module: 'Administration & Settings',
+      subModule: 'College Profile',
+      action: 'UPDATE',
+      recordId: tenant.id,
+      recordLabel: `Organization Profile updated: ${updated.name}`,
+    });
     return {
       ...updated,
       ...collegeDetails,
@@ -198,6 +208,16 @@ export class TenantsService {
       create: { key: tenantKey, value },
       update: { value },
     });
+    if (!key.startsWith('user_access_group:')) {
+      await this.auditService?.log({
+        tenantId,
+        module: 'Administration & Settings',
+        subModule: key,
+        action: 'UPDATE',
+        recordId: key,
+        recordLabel: `Institution setting updated: ${key}`,
+      });
+    }
     return upserted.value;
   }
 }

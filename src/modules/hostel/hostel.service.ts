@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class HostelService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   // --- HOSTEL BLOCKS ---
   async findHostels(tenantId: string) {
@@ -25,7 +29,7 @@ export class HostelService {
   }
 
   async createHostel(tenantId: string, dto: any) {
-    return this.prisma.hostel.create({
+    const created = await this.prisma.hostel.create({
       data: {
         tenantId,
         name: dto.name,
@@ -36,13 +40,22 @@ export class HostelService {
         capacity: Number(dto.capacity || 0),
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Hostel Blocks',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Hostel Block: ${created.name} (${created.type})`,
+    });
+    return created;
   }
 
   async updateHostel(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.hostel.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Hostel block not found in this institution');
 
-    return this.prisma.hostel.update({
+    const updated = await this.prisma.hostel.update({
       where: { id },
       data: {
         ...(dto.name ? { name: dto.name } : {}),
@@ -53,12 +66,34 @@ export class HostelService {
         ...(dto.capacity ? { capacity: Number(dto.capacity) } : {}),
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Hostel Blocks',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Hostel Block: ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'type', 'location', 'wardenName', 'wardenContact', 'capacity'],
+    });
+    return updated;
   }
 
   async deleteHostel(tenantId: string, id: string) {
     const existing = await this.prisma.hostel.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Hostel block not found in this institution');
-    return this.prisma.hostel.delete({ where: { id } });
+    const deleted = await this.prisma.hostel.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Hostel Blocks',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Hostel Block deleted: ${existing.name}`,
+      oldValue: existing.name,
+    });
+    return deleted;
   }
 
   // --- ROOMS ---
@@ -99,6 +134,15 @@ export class HostelService {
       data: { capacity: { increment: room.capacity } },
     });
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Rooms',
+      action: 'CREATE',
+      recordId: room.id,
+      recordLabel: `Room ${room.roomNumber} added to ${room.hostel?.name || room.hostelId} (Cap ${room.capacity})`,
+    });
+
     return room;
   }
 
@@ -106,7 +150,7 @@ export class HostelService {
     const existing = await this.prisma.hostelRoom.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Hostel room not found in this institution');
 
-    return this.prisma.hostelRoom.update({
+    const updated = await this.prisma.hostelRoom.update({
       where: { id },
       data: {
         ...(dto.roomNumber || dto.room_number ? { roomNumber: dto.roomNumber || dto.room_number } : {}),
@@ -116,12 +160,34 @@ export class HostelService {
         ...(dto.status ? { status: dto.status } : {}),
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Rooms',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Room ${updated.roomNumber}`,
+      before: existing,
+      after: updated,
+      fields: ['roomNumber', 'floor', 'roomType', 'capacity', 'status'],
+    });
+    return updated;
   }
 
   async deleteRoom(tenantId: string, id: string) {
     const existing = await this.prisma.hostelRoom.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Hostel room not found in this institution');
-    return this.prisma.hostelRoom.delete({ where: { id } });
+    const deleted = await this.prisma.hostelRoom.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Rooms',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Room deleted: ${existing.roomNumber}`,
+      oldValue: existing.roomNumber,
+    });
+    return deleted;
   }
 
   // --- ALLOCATIONS ---
@@ -202,6 +268,15 @@ export class HostelService {
       },
     });
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Room Allocations',
+      action: 'CREATE',
+      recordId: allocation.id,
+      recordLabel: `Room ${room.roomNumber} allocated to ${allocation.student?.rollNumber || studentId} (${allocation.student?.firstName || ''})`.trim(),
+    });
+
     return allocation;
   }
 
@@ -222,6 +297,18 @@ export class HostelService {
           occupied: { decrement: 1 },
           status: 'AVAILABLE',
         },
+      });
+
+      await this.auditService?.log({
+        tenantId,
+        module: 'Hostel',
+        subModule: 'Room Allocations',
+        action: 'DELETE',
+        recordId: id,
+        recordLabel: `Hostel bed vacated for student ${allocation.studentId}`,
+        fieldChanged: 'status',
+        oldValue: allocation.status,
+        newValue: 'VACATED',
       });
     }
 
@@ -246,7 +333,7 @@ export class HostelService {
   async createOuting(tenantId: string, dto: any) {
     const studentId = dto.studentId || dto.student_id;
 
-    return this.prisma.hostelOuting.create({
+    const created = await this.prisma.hostelOuting.create({
       data: {
         tenantId,
         studentId,
@@ -257,13 +344,25 @@ export class HostelService {
       },
       include: { student: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Outing Passes',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Outing Pass: ${created.student?.rollNumber || studentId} (${created.purpose})`,
+    });
+    return created;
   }
 
   async updateOutingStatus(tenantId: string, id: string, status: string) {
-    const existing = await this.prisma.hostelOuting.findFirst({ where: { id, tenantId } });
+    const existing = await this.prisma.hostelOuting.findFirst({
+      where: { id, tenantId },
+      include: { student: true },
+    });
     if (!existing) throw new NotFoundException('Outing record not found in this institution');
 
-    return this.prisma.hostelOuting.update({
+    const updated = await this.prisma.hostelOuting.update({
       where: { id },
       data: {
         status,
@@ -271,11 +370,33 @@ export class HostelService {
       },
       include: { student: true },
     });
+    const norm = status.toUpperCase();
+    await this.auditService?.log({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Outing Passes',
+      action: norm === 'APPROVED' ? 'APPROVE' : (norm === 'REJECTED' ? 'REJECT' : 'UPDATE'),
+      recordId: id,
+      recordLabel: `Outing Pass ${norm}: ${existing.student?.rollNumber || existing.studentId}`,
+      fieldChanged: 'status',
+      oldValue: existing.status,
+      newValue: updated.status,
+    });
+    return updated;
   }
 
   async deleteOuting(tenantId: string, id: string) {
     const existing = await this.prisma.hostelOuting.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Outing record not found in this institution');
-    return this.prisma.hostelOuting.delete({ where: { id } });
+    const deleted = await this.prisma.hostelOuting.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Outing Passes',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Outing Pass deleted (#${id})`,
+    });
+    return deleted;
   }
 }

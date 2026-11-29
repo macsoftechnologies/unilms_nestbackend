@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class PayrollService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   async findAllRuns(tenantId: string) {
     const count = await this.prisma.payrollRun.count({ where: { tenantId } });
@@ -100,7 +104,7 @@ export class PayrollService {
       };
     });
 
-    return this.prisma.$transaction(async (tx) => {
+    const createdRun = await this.prisma.$transaction(async (tx) => {
       const run = await tx.payrollRun.create({
         data: {
           tenantId,
@@ -127,6 +131,17 @@ export class PayrollService {
 
       return run;
     });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Payroll',
+      subModule: 'Payroll Runs',
+      action: 'CREATE',
+      recordId: createdRun.id,
+      recordLabel: `Payroll run generated: ${createdRun.title} (${staffList.length} staff, Net ₹${totalNet})`,
+    });
+
+    return createdRun;
   }
 
   async findAllPayslips(tenantId: string, query?: { payrollRunId?: string; staffId?: string }) {
@@ -194,6 +209,18 @@ export class PayrollService {
       }),
     ]);
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Payroll',
+      subModule: 'Disbursement',
+      action: 'APPROVE',
+      recordId: runId,
+      recordLabel: `Payroll disbursed: ${run.title} (${run.staffCount} payslips paid)`,
+      fieldChanged: 'status',
+      oldValue: run.status,
+      newValue: 'disbursed',
+    });
+
     return { success: true, message: 'Payroll disbursed and all payslips marked as paid.' };
   }
 
@@ -219,7 +246,7 @@ export class PayrollService {
       throw new BadRequestException('Component name and code are required.');
     }
 
-    return this.prisma.payrollComponent.create({
+    const created = await this.prisma.payrollComponent.create({
       data: {
         tenantId,
         name,
@@ -231,6 +258,15 @@ export class PayrollService {
         isTaxable: dto.isTaxable !== undefined ? Boolean(dto.isTaxable) : (dto.is_taxable !== undefined ? Boolean(dto.is_taxable) : true),
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Payroll',
+      subModule: 'Salary Components',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Payroll Component: ${created.code} - ${created.name} (${created.type})`,
+    });
+    return created;
   }
 
   async updateComponent(tenantId: string, id: string, dto: any) {
@@ -241,7 +277,7 @@ export class PayrollService {
       throw new NotFoundException(`Component #${id} not found.`);
     }
 
-    return this.prisma.payrollComponent.update({
+    const updated = await this.prisma.payrollComponent.update({
       where: { id },
       data: {
         name: dto.name ? dto.name.trim() : existing.name,
@@ -255,6 +291,18 @@ export class PayrollService {
         isTaxable: dto.isTaxable !== undefined ? Boolean(dto.isTaxable) : (dto.is_taxable !== undefined ? Boolean(dto.is_taxable) : existing.isTaxable),
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Payroll',
+      subModule: 'Salary Components',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Payroll Component: ${updated.code} - ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'code', 'type', 'calculationType', 'defaultAmount', 'isTaxable'],
+    });
+    return updated;
   }
 
   async deleteComponent(tenantId: string, id: string) {
@@ -265,9 +313,19 @@ export class PayrollService {
       throw new NotFoundException(`Component #${id} not found.`);
     }
 
-    return this.prisma.payrollComponent.delete({
+    const deleted = await this.prisma.payrollComponent.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Payroll',
+      subModule: 'Salary Components',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Payroll Component deleted: ${existing.code} - ${existing.name}`,
+      oldValue: existing.name,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -291,7 +349,7 @@ export class PayrollService {
       throw new BadRequestException('Structure name is required.');
     }
 
-    return this.prisma.salaryStructure.create({
+    const created = await this.prisma.salaryStructure.create({
       data: {
         tenantId,
         name,
@@ -304,6 +362,15 @@ export class PayrollService {
         status: dto.status || 'Active',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Payroll',
+      subModule: 'Salary Structures',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Salary Structure: ${created.name} (Net ₹${created.netSalary})`,
+    });
+    return created;
   }
 
   async updateStructure(tenantId: string, id: string, dto: any) {
@@ -314,7 +381,7 @@ export class PayrollService {
       throw new NotFoundException(`Structure #${id} not found.`);
     }
 
-    return this.prisma.salaryStructure.update({
+    const updated = await this.prisma.salaryStructure.update({
       where: { id },
       data: {
         name: dto.name ? dto.name.trim() : existing.name,
@@ -327,6 +394,18 @@ export class PayrollService {
         status: dto.status ?? existing.status,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Payroll',
+      subModule: 'Salary Structures',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Salary Structure: ${updated.name}`,
+      before: existing,
+      after: updated,
+      fields: ['name', 'designationName', 'basicSalary', 'totalEarnings', 'totalDeductions', 'netSalary', 'status'],
+    });
+    return updated;
   }
 
   async deleteStructure(tenantId: string, id: string) {
@@ -337,9 +416,19 @@ export class PayrollService {
       throw new NotFoundException(`Structure #${id} not found.`);
     }
 
-    return this.prisma.salaryStructure.delete({
+    const deleted = await this.prisma.salaryStructure.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Payroll',
+      subModule: 'Salary Structures',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Salary Structure deleted: ${existing.name}`,
+      oldValue: existing.name,
+    });
+    return deleted;
   }
 
   // ==========================================

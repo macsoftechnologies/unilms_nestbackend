@@ -1,7 +1,10 @@
 import { Module, MiddlewareConsumer, NestModule } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
-import { APP_GUARD } from '@nestjs/core';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { TenantMiddleware } from './common/middleware/tenant.middleware';
+import { AuditContextMiddleware } from './common/audit/audit-context.middleware';
+import { AuditContextInterceptor } from './common/audit/audit-context.interceptor';
+import { AuditModule } from './common/audit/audit.module';
 import { PrismaService } from './prisma/prisma.service';
 import { RedisModule } from './common/redis/redis.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
@@ -38,6 +41,7 @@ import { PlacementsModule } from './modules/placements/placements.module';
       envFilePath: '.env',
     }),
     RedisModule,
+    AuditModule,
     AuthModule,
     TenantsModule,
     SuperAdminModule,
@@ -80,11 +84,16 @@ import { PlacementsModule } from './modules/placements/placements.module';
       provide: APP_GUARD,
       useClass: RolesGuard,
     },
+    // 4. Fourth: Populate Audit Request Context after Auth/Tenant Guards
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: AuditContextInterceptor,
+    },
   ],
   exports: [PrismaService],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer) {
-    consumer.apply(TenantMiddleware).forRoutes('*');
+    consumer.apply(AuditContextMiddleware, TenantMiddleware).forRoutes('*');
   }
 }

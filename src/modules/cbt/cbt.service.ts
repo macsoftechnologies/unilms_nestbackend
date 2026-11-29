@@ -1,5 +1,6 @@
-import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 const defaultSeedQuestions = [
   {
@@ -66,7 +67,10 @@ const defaultSeedQuestions = [
 
 @Injectable()
 export class CbtService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   // ==========================================
   // CBT EXAM SESSION (PHASE 8 PLAYER)
@@ -212,7 +216,7 @@ export class CbtService {
       score = totalQuestions > 0 ? Math.round((correctCount / totalQuestions) * 100) : 0;
     }
 
-    return this.prisma.cbtExamSession.update({
+    const submitted = await this.prisma.cbtExamSession.update({
       where: { id },
       data: {
         status: 'SUBMITTED',
@@ -222,6 +226,17 @@ export class CbtService {
         remainingSeconds: 0,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'CBT',
+      subModule: 'Exam Submissions',
+      action: 'CREATE',
+      recordId: id,
+      recordLabel: `CBT Exam submitted: "${session.title}" (Score: ${score}%)`,
+      newValue: `${score}%`,
+      performedBy: user?.email,
+    });
+    return submitted;
   }
 
   // ==========================================
@@ -304,7 +319,7 @@ export class CbtService {
         }))
       : [];
 
-    return this.prisma.cbtQuiz.create({
+    const created = await this.prisma.cbtQuiz.create({
       data: {
         tenantId,
         subjectId: dto.subjectId || null,
@@ -323,6 +338,15 @@ export class CbtService {
         questions: { orderBy: { order: 'asc' } },
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'CBT',
+      subModule: 'Quizzes',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Quiz: ${created.title} (${questionsData.length} questions)`,
+    });
+    return created;
   }
 
   async updateQuiz(tenantId: string, id: string, dto: any) {
@@ -344,7 +368,7 @@ export class CbtService {
       await this.prisma.cbtQuizQuestion.createMany({ data: questionsData });
     }
 
-    return this.prisma.cbtQuiz.update({
+    const updated = await this.prisma.cbtQuiz.update({
       where: { id },
       data: {
         title: dto.title || existing.title,
@@ -360,13 +384,35 @@ export class CbtService {
         questions: { orderBy: { order: 'asc' } },
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'CBT',
+      subModule: 'Quizzes',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Quiz: ${updated.title}`,
+      before: existing,
+      after: updated,
+      fields: ['title', 'durationMinutes', 'totalMarks', 'passMarks', 'isPublished'],
+    });
+    return updated;
   }
 
   async deleteQuiz(tenantId: string, id: string) {
     const existing = await this.prisma.cbtQuiz.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Quiz not found.');
 
-    return this.prisma.cbtQuiz.delete({ where: { id } });
+    const deleted = await this.prisma.cbtQuiz.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'CBT',
+      subModule: 'Quizzes',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Quiz deleted: ${existing.title}`,
+      oldValue: existing.title,
+    });
+    return deleted;
   }
 
   // Save questions directly (e.g. from CBT Question Builder)
@@ -386,6 +432,16 @@ export class CbtService {
     }));
 
     await this.prisma.cbtQuizQuestion.createMany({ data: questionsData });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'CBT',
+      subModule: 'Question Bank',
+      action: 'UPDATE',
+      recordId: quizId,
+      recordLabel: `Questions synced for "${quiz.title}": ${questionsData.length} question(s)`,
+      newValue: `${questionsData.length} questions`,
+    });
 
     return this.findQuizById(tenantId, quizId);
   }

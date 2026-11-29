@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class TransportService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   // ==========================================
   // 1. FLEET VEHICLES
@@ -20,7 +24,7 @@ export class TransportService {
   }
 
   async createVehicle(tenantId: string, dto: any) {
-    return this.prisma.transportVehicle.create({
+    const created = await this.prisma.transportVehicle.create({
       data: {
         tenantId,
         vehicleNo: dto.vehicleNo || dto.vehicle_no,
@@ -34,13 +38,22 @@ export class TransportService {
         status: dto.status || 'In Service',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Vehicles',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Vehicle: ${created.vehicleNo} (${created.type})`,
+    });
+    return created;
   }
 
   async updateVehicle(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.transportVehicle.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Vehicle not found in this institution');
 
-    return this.prisma.transportVehicle.update({
+    const updated = await this.prisma.transportVehicle.update({
       where: { id },
       data: {
         ...(dto.vehicleNo || dto.vehicle_no ? { vehicleNo: dto.vehicleNo || dto.vehicle_no } : {}),
@@ -54,12 +67,34 @@ export class TransportService {
         ...(dto.status ? { status: dto.status } : {}),
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Vehicles',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Vehicle: ${updated.vehicleNo}`,
+      before: existing,
+      after: updated,
+      fields: ['vehicleNo', 'type', 'capacity', 'driverName', 'driverPhone', 'status'],
+    });
+    return updated;
   }
 
   async deleteVehicle(tenantId: string, id: string) {
     const existing = await this.prisma.transportVehicle.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Vehicle not found in this institution');
-    return this.prisma.transportVehicle.delete({ where: { id } });
+    const deleted = await this.prisma.transportVehicle.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Vehicles',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Vehicle deleted: ${existing.vehicleNo}`,
+      oldValue: existing.vehicleNo,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -78,7 +113,7 @@ export class TransportService {
   }
 
   async createRoute(tenantId: string, dto: any) {
-    return this.prisma.transportRoute.create({
+    const created = await this.prisma.transportRoute.create({
       data: {
         tenantId,
         vehicleId: dto.vehicleId || dto.vehicle_id || null,
@@ -96,13 +131,22 @@ export class TransportService {
         stops: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Routes',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Route ${created.routeNumber}: ${created.routeName}`,
+    });
+    return created;
   }
 
   async updateRoute(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.transportRoute.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Route not found in this institution');
 
-    return this.prisma.transportRoute.update({
+    const updated = await this.prisma.transportRoute.update({
       where: { id },
       data: {
         ...(dto.vehicleId || dto.vehicle_id ? { vehicleId: dto.vehicleId || dto.vehicle_id } : {}),
@@ -120,12 +164,34 @@ export class TransportService {
         stops: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Routes',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Route ${updated.routeNumber}: ${updated.routeName}`,
+      before: existing,
+      after: updated,
+      fields: ['routeNumber', 'routeName', 'startPoint', 'endPoint', 'vehicleId', 'status'],
+    });
+    return updated;
   }
 
   async deleteRoute(tenantId: string, id: string) {
     const existing = await this.prisma.transportRoute.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Route not found in this institution');
-    return this.prisma.transportRoute.delete({ where: { id } });
+    const deleted = await this.prisma.transportRoute.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Routes',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Route deleted: ${existing.routeNumber} (${existing.routeName})`,
+      oldValue: existing.routeName,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -146,7 +212,7 @@ export class TransportService {
   }
 
   async createStop(tenantId: string, dto: any) {
-    return this.prisma.transportStop.create({
+    const created = await this.prisma.transportStop.create({
       data: {
         tenantId,
         routeId: dto.routeId || dto.route_id,
@@ -161,13 +227,22 @@ export class TransportService {
         route: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Bus Stops',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Stop: ${created.stopName} (Route ${created.route?.routeNumber || created.routeId})`,
+    });
+    return created;
   }
 
   async updateStop(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.transportStop.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Stop not found in this institution');
 
-    return this.prisma.transportStop.update({
+    const updated = await this.prisma.transportStop.update({
       where: { id },
       data: {
         ...(dto.routeId || dto.route_id ? { routeId: dto.routeId || dto.route_id } : {}),
@@ -182,12 +257,34 @@ export class TransportService {
         route: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Bus Stops',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Stop: ${updated.stopName}`,
+      before: existing,
+      after: updated,
+      fields: ['stopName', 'pickupTime', 'dropTime', 'stopFee', 'sequence'],
+    });
+    return updated;
   }
 
   async deleteStop(tenantId: string, id: string) {
     const existing = await this.prisma.transportStop.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Stop not found in this institution');
-    return this.prisma.transportStop.delete({ where: { id } });
+    const deleted = await this.prisma.transportStop.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Bus Stops',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Stop deleted: ${existing.stopName}`,
+      oldValue: existing.stopName,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -221,7 +318,7 @@ export class TransportService {
 
   async createSubscription(tenantId: string, dto: any) {
     const passNumber = dto.passNumber || dto.id || `BUS-PASS-${Date.now().toString().slice(-6)}`;
-    return this.prisma.transportSubscription.create({
+    const created = await this.prisma.transportSubscription.create({
       data: {
         tenant: { connect: { id: tenantId } },
         student: { connect: { id: dto.studentId || dto.student_id } },
@@ -241,13 +338,22 @@ export class TransportService {
         stop: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Bus Subscriptions',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Bus Pass ${created.passNumber}: ${created.student?.rollNumber || ''} on ${created.route?.routeNumber || ''}`,
+    });
+    return created;
   }
 
   async updateSubscription(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.transportSubscription.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Subscription not found in this institution');
 
-    return this.prisma.transportSubscription.update({
+    const updated = await this.prisma.transportSubscription.update({
       where: { id },
       data: {
         ...(dto.routeId || dto.route_id ? { routeId: dto.routeId || dto.route_id } : {}),
@@ -263,12 +369,34 @@ export class TransportService {
         stop: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Bus Subscriptions',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Bus Pass ${updated.passNumber}`,
+      before: existing,
+      after: updated,
+      fields: ['routeId', 'stopId', 'feeStatus', 'annualFee', 'status'],
+    });
+    return updated;
   }
 
   async deleteSubscription(tenantId: string, id: string) {
     const existing = await this.prisma.transportSubscription.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Subscription not found in this institution');
-    return this.prisma.transportSubscription.delete({ where: { id } });
+    const deleted = await this.prisma.transportSubscription.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Bus Subscriptions',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Bus Pass deleted: ${existing.passNumber}`,
+      oldValue: existing.passNumber,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -288,7 +416,7 @@ export class TransportService {
   }
 
   async createLog(tenantId: string, dto: any) {
-    return this.prisma.transportLog.create({
+    const created = await this.prisma.transportLog.create({
       data: {
         tenantId,
         vehicleId: dto.vehicleId || dto.vehicle_id,
@@ -302,13 +430,22 @@ export class TransportService {
         vehicle: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Logbook & Fuel',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Vehicle Log: ${created.vehicle?.vehicleNo || created.vehicleId} (${created.expenseHead}, ₹${created.amount})`,
+    });
+    return created;
   }
 
   async updateLog(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.transportLog.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Log not found in this institution');
 
-    return this.prisma.transportLog.update({
+    const updated = await this.prisma.transportLog.update({
       where: { id },
       data: {
         ...(dto.vehicleId || dto.vehicle_id ? { vehicleId: dto.vehicleId || dto.vehicle_id } : {}),
@@ -322,11 +459,32 @@ export class TransportService {
         vehicle: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Logbook & Fuel',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Vehicle Log: ${updated.expenseHead} (₹${updated.amount})`,
+      before: existing,
+      after: updated,
+      fields: ['expenseHead', 'amount', 'odometerKm', 'description'],
+    });
+    return updated;
   }
 
   async deleteLog(tenantId: string, id: string) {
     const existing = await this.prisma.transportLog.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Log not found in this institution');
-    return this.prisma.transportLog.delete({ where: { id } });
+    const deleted = await this.prisma.transportLog.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Logbook & Fuel',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Vehicle Log deleted: ${existing.expenseHead} (₹${existing.amount})`,
+    });
+    return deleted;
   }
 }

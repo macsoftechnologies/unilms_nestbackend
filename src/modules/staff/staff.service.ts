@@ -1,11 +1,15 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
 import { Role } from '@prisma/client';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class StaffService {
-  constructor(private readonly prisma: PrismaService) { }
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) { }
 
   async findAll(tenantId: string, query?: { search?: string; departmentId?: string; staffType?: string; status?: string }) {
     // Auto-seed if empty
@@ -174,7 +178,7 @@ export class StaffService {
       // Continue profile creation even if auth shell creation hit conflict
     }
 
-    return this.prisma.staffProfile.create({
+    const created = await this.prisma.staffProfile.create({
       data: {
         tenantId,
         userId,
@@ -199,6 +203,17 @@ export class StaffService {
         department: true,
       },
     });
+    if (!dto._bulkImport) {
+      await this.auditService?.log({
+        tenantId,
+        module: 'HR & Staff',
+        subModule: 'Staff Directory',
+        action: 'CREATE',
+        recordId: created.id,
+        recordLabel: `Staff: ${created.firstName} ${created.lastName || ''} (${created.employeeCode})`.trim(),
+      });
+    }
+    return created;
   }
 
   async bulkImport(tenantId: string, items: any[]) {
@@ -315,6 +330,7 @@ export class StaffService {
           departmentName: rawDept,
           basicSalary,
           joiningDate,
+          _bulkImport: true,
         });
         results.push(created);
       } catch (err: any) {
@@ -325,6 +341,18 @@ export class StaffService {
           reason: err.message || 'Failed to save staff record.',
         });
       }
+    }
+
+    if (results.length > 0) {
+      await this.auditService?.log({
+        tenantId,
+        module: 'HR & Staff',
+        subModule: 'Bulk Import',
+        action: 'CREATE',
+        recordId: `bulk-${Date.now()}`,
+        recordLabel: `Bulk import: ${results.length} staff member(s) added (${errors.length} skipped)`,
+        newValue: `${results.length} imported`,
+      });
     }
 
     return {
@@ -358,7 +386,7 @@ export class StaffService {
       }
     }
 
-    return this.prisma.staffProfile.update({
+    const updated = await this.prisma.staffProfile.update({
       where: { id },
       data: {
         firstName: dto.firstName ?? dto.first_name ?? existing.firstName,
@@ -381,6 +409,18 @@ export class StaffService {
         department: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Staff Directory',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Staff: ${updated.firstName} ${updated.lastName || ''} (${updated.employeeCode})`.trim(),
+      before: existing,
+      after: updated,
+      fields: ['firstName', 'lastName', 'email', 'phone', 'departmentId', 'designation', 'staffType', 'basicSalary', 'status'],
+    });
+    return updated;
   }
 
   async delete(tenantId: string, id: string) {
@@ -392,9 +432,19 @@ export class StaffService {
       throw new NotFoundException(`Staff member #${id} not found.`);
     }
 
-    return this.prisma.staffProfile.delete({
+    const deleted = await this.prisma.staffProfile.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Staff Directory',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Staff removed: ${existing.firstName} ${existing.lastName || ''} (${existing.employeeCode})`.trim(),
+      oldValue: existing.employeeCode,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -447,7 +497,7 @@ export class StaffService {
     const status = dto.status || 'Pending';
     const remarks = dto.remarks || null;
 
-    return this.prisma.staffDuty.create({
+    const created = await this.prisma.staffDuty.create({
       data: {
         tenantId,
         staffId,
@@ -461,6 +511,15 @@ export class StaffService {
         staff: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Staff Duties',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Duty: ${created.taskName} → ${created.staff?.firstName || staffId}`,
+    });
+    return created;
   }
 
   async updateDuty(tenantId: string, id: string, dto: any) {
@@ -471,7 +530,7 @@ export class StaffService {
       throw new NotFoundException(`Duty #${id} not found.`);
     }
 
-    return this.prisma.staffDuty.update({
+    const updated = await this.prisma.staffDuty.update({
       where: { id },
       data: {
         staffId: dto.staffId ?? dto.staff_id ?? existing.staffId,
@@ -485,6 +544,18 @@ export class StaffService {
         staff: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Staff Duties',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Duty: ${updated.taskName}`,
+      before: existing,
+      after: updated,
+      fields: ['taskName', 'status', 'dueDate', 'remarks'],
+    });
+    return updated;
   }
 
   async deleteDuty(tenantId: string, id: string) {
@@ -495,9 +566,19 @@ export class StaffService {
       throw new NotFoundException(`Duty #${id} not found.`);
     }
 
-    return this.prisma.staffDuty.delete({
+    const deleted = await this.prisma.staffDuty.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Staff Duties',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Duty deleted: ${existing.taskName}`,
+      oldValue: existing.taskName,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -545,7 +626,7 @@ export class StaffService {
     const signatory = dto.signatory || 'Registrar & Authorized Signatory';
     const remarks = dto.remarks || null;
 
-    return this.prisma.staffCertificate.create({
+    const created = await this.prisma.staffCertificate.create({
       data: {
         tenantId,
         staffId,
@@ -559,6 +640,15 @@ export class StaffService {
         staff: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Certificates',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Certificate: ${created.certificateType} for ${created.staff?.firstName || staffId}`,
+    });
+    return created;
   }
 
   async deleteCertificate(tenantId: string, id: string) {
@@ -569,9 +659,19 @@ export class StaffService {
       throw new NotFoundException(`Certificate #${id} not found.`);
     }
 
-    return this.prisma.staffCertificate.delete({
+    const deleted = await this.prisma.staffCertificate.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Certificates',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Certificate deleted: ${existing.certificateType}`,
+      oldValue: existing.certificateType,
+    });
+    return deleted;
   }
 
   // ==========================================
@@ -616,7 +716,7 @@ export class StaffService {
       throw new BadRequestException('Staff ID and Item description are required.');
     }
 
-    return this.prisma.staffChecklist.create({
+    const created = await this.prisma.staffChecklist.create({
       data: {
         tenantId,
         staffId,
@@ -629,6 +729,15 @@ export class StaffService {
         staff: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Checklists',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Checklist: ${created.itemName} (${created.staff?.firstName || staffId})`,
+    });
+    return created;
   }
 
   async updateChecklist(tenantId: string, id: string, dto: any) {
@@ -641,7 +750,7 @@ export class StaffService {
 
     const isCompleted = dto.isCompleted !== undefined ? Boolean(dto.isCompleted) : (dto.is_completed !== undefined ? Boolean(dto.is_completed) : existing.isCompleted);
 
-    return this.prisma.staffChecklist.update({
+    const updated = await this.prisma.staffChecklist.update({
       where: { id },
       data: {
         staffId: dto.staffId ?? dto.staff_id ?? existing.staffId,
@@ -654,6 +763,18 @@ export class StaffService {
         staff: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Checklists',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Checklist: ${updated.itemName}`,
+      before: existing,
+      after: updated,
+      fields: ['itemName', 'checklistType', 'isCompleted'],
+    });
+    return updated;
   }
 
   async deleteChecklist(tenantId: string, id: string) {
@@ -664,9 +785,19 @@ export class StaffService {
       throw new NotFoundException(`Checklist item #${id} not found.`);
     }
 
-    return this.prisma.staffChecklist.delete({
+    const deleted = await this.prisma.staffChecklist.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Checklists',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Checklist deleted: ${existing.itemName}`,
+      oldValue: existing.itemName,
+    });
+    return deleted;
   }
 
   // ==========================================

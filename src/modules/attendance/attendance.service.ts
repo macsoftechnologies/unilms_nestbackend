@@ -1,9 +1,13 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
+import { Injectable, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class AttendanceService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   async ensureSeedData(tenantId: string) {
     return;
@@ -236,6 +240,19 @@ export class AttendanceService {
     });
 
     await this.prisma.$transaction(operations);
+
+    const present = dto.records.filter((r) => (r.status || 'PRESENT').toUpperCase() === 'PRESENT').length;
+    const absent = dto.records.length - present;
+    await this.auditService?.log({
+      tenantId,
+      module: 'Attendance',
+      subModule: entityType === 'staff' ? 'Staff Attendance' : 'Student Roll Call',
+      action: 'CREATE',
+      recordId: `${entityType}-${rawDate}`,
+      recordLabel: `Attendance marked (${entityType}) on ${rawDate}: ${present} present, ${absent} absent/other`,
+      newValue: `${dto.records.length} records`,
+      performedBy: dto.markedBy,
+    });
 
     return {
       success: true,

@@ -1,5 +1,6 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 export const STANDARD_ENGINEERING_OUTCOMES = [
   { code: 'PO1', title: 'Engineering Knowledge', description: 'Apply mathematics, natural sciences, and engineering fundamentals to solve complex engineering problems.' },
@@ -83,7 +84,10 @@ export function getStandardOutcomesForProgram(program?: {
 
 @Injectable()
 export class ObeService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   async findCos(tenantId: string, subjectId?: string) {
     const where: any = { tenantId };
@@ -109,7 +113,7 @@ export class ObeService {
       throw new BadRequestException('Subject, CO code, and description are required.');
     }
 
-    return this.prisma.courseOutcome.create({
+    const created = await this.prisma.courseOutcome.create({
       data: {
         tenantId,
         subjectId: dto.subjectId,
@@ -119,6 +123,15 @@ export class ObeService {
       },
       include: { subject: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'OBE',
+      subModule: 'Course Outcomes',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `${created.code} (${created.subject?.code || dto.subjectId})`,
+    });
+    return created;
   }
 
   async seedStandardPosForProgram(tenantId: string, programId: string, force: boolean = false) {
@@ -221,7 +234,7 @@ export class ObeService {
       throw new BadRequestException('Program and PO code are required.');
     }
 
-    return this.prisma.programOutcome.create({
+    const created = await this.prisma.programOutcome.create({
       data: {
         tenantId,
         programId: dto.programId,
@@ -231,6 +244,15 @@ export class ObeService {
       },
       include: { program: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'OBE',
+      subModule: 'Program Outcomes',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `${created.code}: ${created.title} (${created.program?.code || ''})`,
+    });
+    return created;
   }
 
   async updatePo(tenantId: string, id: string, dto: {
@@ -243,7 +265,7 @@ export class ObeService {
     });
     if (!existing) throw new NotFoundException('Program outcome not found in this institution.');
 
-    return this.prisma.programOutcome.update({
+    const updated = await this.prisma.programOutcome.update({
       where: { id },
       data: {
         code: dto.code ? dto.code.toUpperCase().trim() : undefined,
@@ -252,6 +274,18 @@ export class ObeService {
       },
       include: { program: true },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'OBE',
+      subModule: 'Program Outcomes',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `${updated.code}: ${updated.title}`,
+      before: existing,
+      after: updated,
+      fields: ['code', 'title', 'description'],
+    });
+    return updated;
   }
 
   async deletePo(tenantId: string, id: string) {
@@ -261,6 +295,15 @@ export class ObeService {
     if (!existing) throw new NotFoundException('Program outcome not found in this institution.');
 
     await this.prisma.programOutcome.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'OBE',
+      subModule: 'Program Outcomes',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Program Outcome deleted: ${existing.code}`,
+      oldValue: existing.title,
+    });
     return { success: true, message: `Program outcome ${existing.code} deleted successfully.` };
   }
 
@@ -292,7 +335,7 @@ export class ObeService {
   }) {
     const level = Math.max(1, Math.min(3, parseInt(String(dto.correlationLevel), 10) || 2));
 
-    return this.prisma.coPoMapping.upsert({
+    const saved = await this.prisma.coPoMapping.upsert({
       where: {
         coId_poId: { coId: dto.coId, poId: dto.poId },
       },
@@ -305,6 +348,17 @@ export class ObeService {
       },
       include: { courseOutcome: true, programOutcome: true },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'OBE',
+      subModule: 'CO-PO Matrix',
+      action: 'UPDATE',
+      recordId: saved.id,
+      recordLabel: `CO-PO Mapping: ${saved.courseOutcome?.code || dto.coId} ↔ ${saved.programOutcome?.code || dto.poId} (Level ${level})`,
+      fieldChanged: 'correlationLevel',
+      newValue: String(level),
+    });
+    return saved;
   }
 
   async calculateAttainmentReport(tenantId: string, subjectId: string, academicYear: string) {

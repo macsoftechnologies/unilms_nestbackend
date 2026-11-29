@@ -1,11 +1,15 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
 import { Role } from '@prisma/client';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class StudentsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   async findAll(tenantId: string, query?: { search?: string; programId?: string; cohortId?: string; sectionId?: string; status?: string }) {
     const where: any = { tenantId };
@@ -111,7 +115,7 @@ export class StudentsService {
       }
     }
 
-    return this.prisma.studentProfile.create({
+    const created = await this.prisma.studentProfile.create({
       data: {
         tenantId,
         userId,
@@ -139,6 +143,17 @@ export class StudentsService {
         section: true,
       },
     });
+    if (!dto._bulkImport) {
+      await this.auditService?.log({
+        tenantId,
+        module: 'Student Self-Service',
+        subModule: 'Student Directory',
+        action: 'CREATE',
+        recordId: created.id,
+        recordLabel: `Student: ${created.firstName} ${created.lastName || ''} (${created.rollNumber})`.trim(),
+      });
+    }
+    return created;
   }
 
   async bulkImport(tenantId: string, students: any[]) {
@@ -159,15 +174,26 @@ export class StudentsService {
           continue;
         }
 
-        const created = await this.create(tenantId, s);
+        const created = await this.create(tenantId, { ...s, _bulkImport: true });
         results.push({ rollNumber, success: true, id: created.id, status: 'created' });
       } catch (err: any) {
         results.push({ rollNumber: s.rollNumber || s.roll_number, success: false, error: err.message });
       }
     }
+    const importedCount = results.filter(r => r.success && r.status === 'created').length;
+    if (importedCount > 0) {
+      await this.auditService?.log({
+        tenantId,
+        module: 'Student Self-Service',
+        subModule: 'Bulk Student Import',
+        action: 'CREATE',
+        recordId: `bulk-stu-${Date.now()}`,
+        recordLabel: `Bulk student import: ${importedCount} student(s) added`,
+      });
+    }
     return {
       total: students.length,
-      imported: results.filter(r => r.success && r.status === 'created').length,
+      imported: importedCount,
       existing: results.filter(r => r.success && r.status === 'existing').length,
       failed: results.filter(r => !r.success).length,
       details: results
@@ -183,7 +209,7 @@ export class StudentsService {
       throw new NotFoundException(`Student #${id} not found.`);
     }
 
-    return this.prisma.studentProfile.update({
+    const updated = await this.prisma.studentProfile.update({
       where: { id },
       data: {
         firstName: dto.firstName ?? dto.first_name ?? existing.firstName,
@@ -209,6 +235,18 @@ export class StudentsService {
         section: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Student Directory',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Student: ${updated.firstName} ${updated.lastName || ''} (${updated.rollNumber})`.trim(),
+      before: existing,
+      after: updated,
+      fields: ['firstName', 'lastName', 'email', 'phone', 'programId', 'cohortId', 'sectionId', 'currentSemester', 'status'],
+    });
+    return updated;
   }
 
   async delete(tenantId: string, id: string) {
@@ -220,9 +258,19 @@ export class StudentsService {
       throw new NotFoundException(`Student #${id} not found.`);
     }
 
-    return this.prisma.studentProfile.delete({
+    const deleted = await this.prisma.studentProfile.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Student Directory',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Student removed: ${existing.firstName} ${existing.lastName || ''} (${existing.rollNumber})`.trim(),
+      oldValue: existing.rollNumber,
+    });
+    return deleted;
   }
 
   async bulkPromote(tenantId: string, dto: { studentIds: string[]; targetCohortId?: string; targetSemester?: number }) {
@@ -244,6 +292,16 @@ export class StudentsService {
         id: { in: dto.studentIds },
       },
       data: updateData,
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Bulk Promotion',
+      action: 'UPDATE',
+      recordId: `promote-${Date.now()}`,
+      recordLabel: `Bulk promoted ${result.count} student(s) to Sem ${dto.targetSemester || 'next'}`,
+      newValue: `${result.count} students`,
     });
 
     return {
@@ -289,7 +347,7 @@ export class StudentsService {
       throw new BadRequestException('Certificate type is required.');
     }
 
-    return this.prisma.studentCertificateRequest.create({
+    const created = await this.prisma.studentCertificateRequest.create({
       data: {
         tenantId,
         studentId: student.id,
@@ -300,6 +358,15 @@ export class StudentsService {
         downloadUrl: null,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Certificate Requests',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Certificate Request: ${created.certificateType} (${student.rollNumber})`,
+    });
+    return created;
   }
 
   async getComplaints(tenantId: string, studentId?: string) {
@@ -322,7 +389,7 @@ export class StudentsService {
       throw new BadRequestException('Subject and Description are required.');
     }
 
-    return this.prisma.studentComplaint.create({
+    const created = await this.prisma.studentComplaint.create({
       data: {
         tenantId,
         studentId: student.id,
@@ -333,18 +400,39 @@ export class StudentsService {
         resolutionRemarks: null,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Complaints',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Complaint (${created.category}): ${created.subject} by ${student.rollNumber}`,
+    });
+    return created;
   }
 
   async updateComplaint(tenantId: string, id: string, dto: any) {
     const complaint = await this.prisma.studentComplaint.findFirst({ where: { id, tenantId } });
     if (!complaint) throw new NotFoundException('Complaint not found.');
-    return this.prisma.studentComplaint.update({
+    const updated = await this.prisma.studentComplaint.update({
       where: { id },
       data: {
         ...(dto.status && { status: dto.status }),
         ...(dto.resolutionRemarks !== undefined && { resolutionRemarks: dto.resolutionRemarks }),
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Complaints',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Complaint: ${updated.subject}`,
+      before: complaint,
+      after: updated,
+      fields: ['status', 'resolutionRemarks'],
+    });
+    return updated;
   }
 
   async getFeedbacks(tenantId: string, studentId?: string) {
@@ -363,7 +451,7 @@ export class StudentsService {
       throw new BadRequestException('Student ID is required to submit feedback.');
     }
 
-    return this.prisma.studentFeedback.create({
+    const created = await this.prisma.studentFeedback.create({
       data: {
         tenantId,
         studentId: targetStudentId,
@@ -375,6 +463,15 @@ export class StudentsService {
         isAnonymous: dto.isAnonymous !== undefined ? Boolean(dto.isAnonymous) : true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Feedback',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Feedback submitted: ${created.subjectName} (Rating ${created.rating}/5)`,
+    });
+    return created;
   }
 
   async getAcademicNotices(tenantId: string) {
@@ -385,7 +482,7 @@ export class StudentsService {
   }
 
   async createAcademicNotice(tenantId: string, dto: any) {
-    return this.prisma.academicNotice.create({
+    const created = await this.prisma.academicNotice.create({
       data: {
         tenantId,
         title: dto.title,
@@ -395,6 +492,15 @@ export class StudentsService {
         description: dto.description || '',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Academic Notices',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Notice: ${created.title} (${created.category})`,
+    });
+    return created;
   }
 
   async getExamRegistrations(tenantId: string, studentId?: string) {
@@ -416,7 +522,7 @@ export class StudentsService {
     const randomSuffix = Math.floor(1000 + Math.random() * 9000);
     const hallTicketNumber = dto.hallTicketNumber || `HT-2026-REG-${randomSuffix}`;
 
-    return this.prisma.studentExamRegistration.create({
+    const created = await this.prisma.studentExamRegistration.create({
       data: {
         tenantId,
         studentId: targetStudentId,
@@ -428,6 +534,15 @@ export class StudentsService {
         status: 'Approved',
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Exam Registration',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Exam Registration: ${created.examName} (${created.hallTicketNumber})`,
+    });
+    return created;
   }
 
   async getSelfServiceSummary(tenantId: string, studentId?: string) {

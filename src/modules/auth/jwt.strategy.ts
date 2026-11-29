@@ -8,6 +8,8 @@ export interface JwtPayload {
   tenantId?: string;
   tenantCode?: string;
   role: string;
+  isOrgAdmin?: boolean;
+  accessGroups?: string[];
   name?: string;
   email?: string;
   studentId?: string;
@@ -42,6 +44,8 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
       tenantId: payload.tenantId,
       tenantCode: payload.tenantCode,
       role: payload.role,
+      isOrgAdmin: payload.isOrgAdmin,
+      accessGroups: payload.accessGroups,
       name: payload.name,
       email: payload.email,
       studentId: payload.studentId,

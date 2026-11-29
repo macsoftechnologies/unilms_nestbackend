@@ -1,12 +1,14 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RedisService } from '../../common/redis/redis.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class LmsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
+    @Optional() private readonly auditService?: AuditService,
   ) {}
 
   // 1. COURSES & CREATOR STUDIO
@@ -106,6 +108,14 @@ export class LmsService {
 
     // Invalidate course list caches for this tenant
     await this.redis.delByPattern(`lms:courses:${tenantId}:*`);
+    await this.auditService?.log({
+      tenantId,
+      module: 'LMS',
+      subModule: 'Courses',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `LMS Course: ${created.title} (${created.category})`,
+    });
     return created;
   }
 
@@ -130,6 +140,17 @@ export class LmsService {
     // Invalidate single course and list caches
     await this.redis.del(`lms:course:${tenantId}:${id}`);
     await this.redis.delByPattern(`lms:courses:${tenantId}:*`);
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'LMS',
+      subModule: 'Courses',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `LMS Course: ${updated.title}`,
+      before: existing,
+      after: updated,
+      fields: ['title', 'category', 'level', 'isPublished'],
+    });
     return updated;
   }
 
@@ -155,6 +176,14 @@ export class LmsService {
     // Invalidate course cache
     await this.redis.del(`lms:course:${tenantId}:${courseId}`);
     await this.redis.delByPattern(`lms:courses:${tenantId}:*`);
+    await this.auditService?.log({
+      tenantId,
+      module: 'LMS',
+      subModule: 'Course Modules',
+      action: 'CREATE',
+      recordId: moduleRecord.id,
+      recordLabel: `Module "${moduleRecord.title}" added to "${course.title}"`,
+    });
     return moduleRecord;
   }
 
@@ -184,12 +213,20 @@ export class LmsService {
     // Invalidate caches
     await this.redis.del(`lms:course:${tenantId}:${mod.courseId}`);
     await this.redis.delByPattern(`lms:courses:${tenantId}:*`);
+    await this.auditService?.log({
+      tenantId,
+      module: 'LMS',
+      subModule: 'Lessons',
+      action: 'CREATE',
+      recordId: lesson.id,
+      recordLabel: `Lesson "${lesson.title}" (${lesson.contentType}) added to "${mod.title}"`,
+    });
     return lesson;
   }
 
   // 2. ENROLLMENTS & STUDENT PROGRESS
   async enrollCourse(tenantId: string, courseId: string, studentId: string) {
-    return this.prisma.lmsCourseEnrollment.upsert({
+    const enrollment = await this.prisma.lmsCourseEnrollment.upsert({
       where: {
         tenantId_courseId_studentId: {
           tenantId,
@@ -209,6 +246,15 @@ export class LmsService {
         course: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'LMS',
+      subModule: 'Enrollments',
+      action: 'CREATE',
+      recordId: enrollment.id,
+      recordLabel: `Student ${studentId} enrolled in "${enrollment.course?.title || courseId}"`,
+    });
+    return enrollment;
   }
 
   async getMyCourses(tenantId: string, studentId: string) {

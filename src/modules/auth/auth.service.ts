@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException, NotFoundException } from '@nestjs/common';
+import { Injectable, UnauthorizedException, NotFoundException, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -6,6 +6,7 @@ import { LoginDto, SuperAdminLoginDto, RefreshTokenDto } from './dto/login.dto';
 import { Role } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { seedStandardAccessGroups, STANDARD_ACCESS_GROUPS } from '../../common/constants/standard-access-groups';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class AuthService {
@@ -13,6 +14,7 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    @Optional() private readonly auditService?: AuditService,
   ) {}
 
   async login(dto: LoginDto) {
@@ -165,6 +167,16 @@ export class AuthService {
     const refreshToken = this.jwtService.sign(payload, {
       secret: this.configService.get('JWT_REFRESH_SECRET'),
       expiresIn: this.configService.get('JWT_REFRESH_EXPIRES_IN', '90d'),
+    });
+
+    await this.auditService?.log({
+      tenantId: tenant.id,
+      module: 'Users & Security',
+      subModule: 'Authentication',
+      action: 'LOGIN',
+      recordId: user.id,
+      recordLabel: `${user.name} (${user.email || user.rollNumber || user.employeeCode}) logged in`,
+      performedBy: user.email || user.name || dto.identifier,
     });
 
     return {
@@ -562,6 +574,17 @@ export class AuthService {
       });
     }
 
+    await this.auditService?.log({
+      tenantId,
+      module: 'Users & Security',
+      subModule: 'User Directory',
+      action: 'CREATE',
+      recordId: user.id,
+      recordLabel: `User: ${user.name} (${user.email || user.employeeCode || user.id})`,
+      fieldChanged: 'access_groups',
+      newValue: Array.isArray(data.access_groups) ? data.access_groups.join(', ') : user.role,
+    });
+
     return user;
   }
 
@@ -572,6 +595,13 @@ export class AuthService {
     if (!existing) {
       throw new NotFoundException('User not found within your institution.');
     }
+    const prevGroupsSetting = await this.prisma.platformSetting
+      .findUnique({ where: { key: `${tenantId}:user_access_group:${id}` } })
+      .catch(() => null);
+    const prevGroups = Array.isArray(prevGroupsSetting?.value)
+      ? (prevGroupsSetting.value as string[]).join(', ')
+      : '';
+
     const updateData: any = {};
     if (data.full_name) updateData.name = data.full_name;
     if (data.email) updateData.email = data.email.toLowerCase();
@@ -590,7 +620,8 @@ export class AuthService {
       else if (roleStr === 'parent') r = Role.PARENT;
       updateData.role = r;
     }
-    if (data.password && data.password.trim().length > 0) {
+    const passwordChanged = Boolean(data.password && data.password.trim().length > 0);
+    if (passwordChanged) {
       updateData.passwordHash = await bcrypt.hash(data.password, 10);
       updateData.status = 'active';
     }
@@ -607,10 +638,54 @@ export class AuthService {
       });
     }
 
-    return this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id },
       data: updateData,
     });
+
+    const label = `User: ${updated.name} (${updated.email || updated.employeeCode || id})`;
+    if (passwordChanged) {
+      await this.auditService?.log({
+        tenantId,
+        module: 'Users & Security',
+        subModule: 'Credentials',
+        action: existing.status === 'pending_provisioning' ? 'PROVISION' : 'RESET',
+        recordId: id,
+        recordLabel: label,
+        fieldChanged: 'password',
+        oldValue: existing.status === 'pending_provisioning' ? 'PENDING_IT_PROVISIONING' : '[REDACTED]',
+        newValue: '[REDACTED]',
+      });
+    }
+    if (data.access_groups && Array.isArray(data.access_groups)) {
+      const nextGroups = data.access_groups.join(', ');
+      if (nextGroups !== prevGroups) {
+        await this.auditService?.log({
+          tenantId,
+          module: 'Users & Security',
+          subModule: 'Role Assignment',
+          action: 'UPDATE',
+          recordId: id,
+          recordLabel: label,
+          fieldChanged: 'access_groups',
+          oldValue: prevGroups || '(default)',
+          newValue: nextGroups || '(none)',
+        });
+      }
+    }
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Users & Security',
+      subModule: 'User Directory',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: label,
+      before: existing,
+      after: updated,
+      fields: ['name', 'email', 'phone', 'designation', 'employeeCode', 'role', 'status'],
+    });
+
+    return updated;
   }
 
   async deleteUser(tenantId: string, id: string) {
@@ -629,9 +704,21 @@ export class AuthService {
       where: { userId: id },
     });
 
-    return this.prisma.user.delete({
+    const deleted = await this.prisma.user.delete({
       where: { id },
     });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Users & Security',
+      subModule: 'User Directory',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `User deleted: ${existing.name} (${existing.email || existing.employeeCode || id})`,
+      oldValue: existing.email || existing.name,
+    });
+
+    return deleted;
   }
 
   async getAccessGroups(tenantId?: string) {

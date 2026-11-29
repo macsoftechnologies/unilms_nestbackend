@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
 export class FacultyService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditService?: AuditService,
+  ) {}
 
   // ========================================================
   // 0. AUTO-SEEDING & DATA RESILIENCE
@@ -477,7 +481,7 @@ export class FacultyService {
   }
 
   async createAllocation(tenantId: string, data: any) {
-    return this.prisma.facultySubjectAllocation.create({
+    const created = await this.prisma.facultySubjectAllocation.create({
       data: {
         tenantId,
         staffId: data.staffId,
@@ -496,17 +500,36 @@ export class FacultyService {
         subject: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Course Allocations',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Allocation: ${created.staff?.firstName || data.staffId} ${created.staff?.lastName || ''} → ${created.subject?.code || data.subjectId} (${created.cohortName})`.trim(),
+    });
+    return created;
   }
 
   async deleteAllocation(tenantId: string, id: string) {
     const item = await this.prisma.facultySubjectAllocation.findFirst({
       where: { id, tenantId },
+      include: { staff: true, subject: true },
     });
     if (!item) throw new NotFoundException('Allocation not found.');
 
-    return this.prisma.facultySubjectAllocation.delete({
+    const deleted = await this.prisma.facultySubjectAllocation.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Course Allocations',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Allocation removed: ${item.staff?.firstName || item.staffId} from ${item.subject?.code || item.subjectId}`,
+    });
+    return deleted;
   }
 
   // ========================================================
@@ -555,7 +578,7 @@ export class FacultyService {
     const presentCount = attendances.filter((a: any) => a.status === 'PRESENT' || a.status === 'Present').length;
     const totalCount = attendances.length;
 
-    return this.prisma.$transaction(async (tx) => {
+    const createdSession = await this.prisma.$transaction(async (tx) => {
       const session = await tx.classSession.create({
         data: {
           tenantId,
@@ -599,6 +622,18 @@ export class FacultyService {
         },
       });
     });
+
+    if (createdSession) {
+      await this.auditService?.log({
+        tenantId,
+        module: 'Faculty Workspace',
+        subModule: 'Class Sessions',
+        action: 'CREATE',
+        recordId: createdSession.id,
+        recordLabel: `Session: ${createdSession.subject?.code || data.subjectId} (${createdSession.topicTaught}) - ${presentCount}/${totalCount} present`,
+      });
+    }
+    return createdSession;
   }
 
   // ========================================================
@@ -622,7 +657,7 @@ export class FacultyService {
   }
 
   async createAssessment(tenantId: string, data: any) {
-    return this.prisma.continuousAssessment.create({
+    const created = await this.prisma.continuousAssessment.create({
       data: {
         tenantId,
         subjectId: data.subjectId,
@@ -638,6 +673,15 @@ export class FacultyService {
         subject: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Assessments',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Assessment: ${created.name} (${created.subject?.code || ''})`,
+    });
+    return created;
   }
 
   async getAssessmentMarks(tenantId: string, assessmentId: string, studentId?: string) {
@@ -687,6 +731,15 @@ export class FacultyService {
     );
 
     await this.prisma.$transaction(operations);
+    await this.auditService?.log({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Assessment Marks',
+      action: 'UPDATE',
+      recordId: assessmentId,
+      recordLabel: `Assessment marks saved for "${assessment.name}" (${marks.length} student(s))`,
+      newValue: `${marks.length} records`,
+    });
     return this.getAssessmentMarks(tenantId, assessmentId);
   }
 
@@ -699,6 +752,15 @@ export class FacultyService {
       where: { assessmentId: id, tenantId },
     });
     await this.prisma.continuousAssessment.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Assessments',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Assessment deleted: ${assessment.name}`,
+      oldValue: assessment.name,
+    });
     return { success: true, message: 'Assessment deleted successfully.' };
   }
 
@@ -723,7 +785,7 @@ export class FacultyService {
   }
 
   async createLessonPlan(tenantId: string, data: any) {
-    return this.prisma.lessonPlan.create({
+    const created = await this.prisma.lessonPlan.create({
       data: {
         tenantId,
         subjectId: data.subjectId,
@@ -740,6 +802,15 @@ export class FacultyService {
         staff: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Lesson Plans',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Lesson Plan Unit ${created.unitNumber}: ${created.topicTitle} (${created.subject?.code || ''})`,
+    });
+    return created;
   }
 
   async updateLessonPlan(tenantId: string, id: string, data: any) {
@@ -748,7 +819,7 @@ export class FacultyService {
     });
     if (!existing) throw new NotFoundException('Lesson plan not found.');
 
-    return this.prisma.lessonPlan.update({
+    const updated = await this.prisma.lessonPlan.update({
       where: { id },
       data: {
         completedSessions: data.completedSessions !== undefined ? Number(data.completedSessions) : existing.completedSessions,
@@ -760,6 +831,18 @@ export class FacultyService {
         staff: true,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Lesson Plans',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Lesson Plan: ${updated.topicTitle}`,
+      before: existing,
+      after: updated,
+      fields: ['completedSessions', 'status'],
+    });
+    return updated;
   }
 
   async deleteLessonPlan(tenantId: string, id: string) {
@@ -768,9 +851,19 @@ export class FacultyService {
     });
     if (!existing) throw new NotFoundException('Lesson plan not found.');
 
-    return this.prisma.lessonPlan.delete({
+    const deleted = await this.prisma.lessonPlan.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Lesson Plans',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Lesson Plan deleted: ${existing.topicTitle}`,
+      oldValue: existing.topicTitle,
+    });
+    return deleted;
   }
 
   // ========================================================
@@ -910,7 +1003,7 @@ export class FacultyService {
     const timeDiff = Math.abs(end.getTime() - start.getTime());
     const daysCount = Number(data.days) || Math.max(1, Math.ceil(timeDiff / (1000 * 3600 * 24)) + 1);
 
-    return this.prisma.leaveApplication.create({
+    const created = await this.prisma.leaveApplication.create({
       data: {
         tenantId,
         staffId,
@@ -926,15 +1019,25 @@ export class FacultyService {
         staff: true,
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Leave Management',
+      subModule: 'Faculty Leaves',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Faculty leave applied: ${created.staff?.firstName || staffId} (${created.leaveType}, ${daysCount} days)`,
+    });
+    return created;
   }
 
   async updateLeaveStatus(tenantId: string, id: string, status: string, approvedBy?: string) {
     const leave = await this.prisma.leaveApplication.findFirst({
       where: { id, tenantId },
+      include: { staff: true },
     });
     if (!leave) throw new NotFoundException('Leave application not found.');
 
-    return this.prisma.leaveApplication.update({
+    const updated = await this.prisma.leaveApplication.update({
       where: { id },
       data: {
         status: status.toLowerCase(),
@@ -944,6 +1047,19 @@ export class FacultyService {
         staff: true,
       },
     });
+    const norm = status.toLowerCase();
+    await this.auditService?.log({
+      tenantId,
+      module: 'Leave Management',
+      subModule: 'Faculty Leaves',
+      action: norm === 'approved' ? 'APPROVE' : (norm === 'rejected' ? 'REJECT' : 'UPDATE'),
+      recordId: id,
+      recordLabel: `Faculty leave ${norm.toUpperCase()}: ${leave.staff?.firstName || leave.staffId}`,
+      fieldChanged: 'status',
+      oldValue: leave.status,
+      newValue: updated.status,
+    });
+    return updated;
   }
 
   async deleteLeave(tenantId: string, id: string) {
@@ -952,9 +1068,18 @@ export class FacultyService {
     });
     if (!leave) throw new NotFoundException('Leave application not found.');
 
-    return this.prisma.leaveApplication.delete({
+    const deleted = await this.prisma.leaveApplication.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Leave Management',
+      subModule: 'Faculty Leaves',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Faculty leave deleted: ${leave.leaveType}`,
+    });
+    return deleted;
   }
 
   // ========================================================
@@ -1019,7 +1144,7 @@ export class FacultyService {
     const firstName = nameParts[0] || 'Prof.';
     const lastName = nameParts.slice(1).join(' ') || '';
 
-    return this.prisma.staffProfile.create({
+    const created = await this.prisma.staffProfile.create({
       data: {
         tenantId,
         employeeCode: data.code || `EMP-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -1035,6 +1160,15 @@ export class FacultyService {
         status: (data.status || 'Active').toLowerCase(),
       },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Faculty Directory',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Faculty Profile: ${created.firstName} ${created.lastName || ''} (${created.employeeCode})`.trim(),
+    });
+    return created;
   }
 
   async updateProfile(tenantId: string, id: string, data: any) {
@@ -1045,7 +1179,7 @@ export class FacultyService {
 
     const nameParts = data.name ? data.name.trim().split(' ') : null;
 
-    return this.prisma.staffProfile.update({
+    const updated = await this.prisma.staffProfile.update({
       where: { id },
       data: {
         firstName: nameParts ? nameParts[0] : profile.firstName,
@@ -1058,6 +1192,18 @@ export class FacultyService {
         status: data.status ? data.status.toLowerCase() : profile.status,
       },
     });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Faculty Directory',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Faculty Profile: ${updated.firstName} ${updated.lastName || ''} (${updated.employeeCode})`.trim(),
+      before: profile,
+      after: updated,
+      fields: ['firstName', 'lastName', 'email', 'phone', 'designation', 'qualification', 'status'],
+    });
+    return updated;
   }
 
   async deleteProfile(tenantId: string, id: string) {
@@ -1066,8 +1212,17 @@ export class FacultyService {
     });
     if (!profile) throw new NotFoundException('Profile not found.');
 
-    return this.prisma.staffProfile.delete({
+    const deleted = await this.prisma.staffProfile.delete({
       where: { id },
     });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Faculty Workspace',
+      subModule: 'Faculty Directory',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Faculty Profile deleted: ${profile.firstName} ${profile.lastName || ''} (${profile.employeeCode})`.trim(),
+    });
+    return deleted;
   }
 }
