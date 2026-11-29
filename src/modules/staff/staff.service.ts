@@ -11,6 +11,16 @@ export class StaffService {
     @Optional() private readonly auditService?: AuditService,
   ) { }
 
+  private normalizePhone(rawPhone?: any): string | null {
+    if (rawPhone === undefined || rawPhone === null) return null;
+    const trimmed = String(rawPhone).trim();
+    if (!trimmed) return null;
+    if (!/^\d{10}$/.test(trimmed)) {
+      throw new BadRequestException('Phone number must be exactly 10 digits (numbers only).');
+    }
+    return trimmed;
+  }
+
   async findAll(tenantId: string, query?: { search?: string; departmentId?: string; staffType?: string; status?: string }) {
     // Auto-seed if empty
     const count = await this.prisma.staffProfile.count({ where: { tenantId } });
@@ -118,10 +128,24 @@ export class StaffService {
       throw new ConflictException(`Staff member with Official Email '${email}' already exists in your organization (${existingEmail.firstName} ${existingEmail.lastName || ''} - ${existingEmail.employeeCode}).`);
     }
 
+    const normalizedPhone = this.normalizePhone(dto.phone);
+    const departmentId = dto.departmentId || dto.department_id || null;
+    let resolvedDeptName: string | null = dto.departmentName || null;
+    if (departmentId && !resolvedDeptName) {
+      try {
+        const dept = await this.prisma.department.findFirst({
+          where: { id: departmentId, tenantId },
+          select: { name: true },
+        });
+        if (dept?.name) resolvedDeptName = dept.name;
+      } catch {}
+    }
+
     // Create an unprovisioned user shell so IT Governance can view and provision credentials
     let userId: string | null = null;
     try {
-      const isTeaching = dto.staffType === 'Teaching' || dto.staffType === 'Faculty';
+      const staffTypeLower = (dto.staffType || dto.staff_type || 'Teaching').toString().toLowerCase();
+      const isTeaching = staffTypeLower === 'teaching' || staffTypeLower === 'faculty';
       let userRole: Role = isTeaching ? Role.FACULTY : Role.CAMPUS_ADMIN;
 
       const existingUser = await this.prisma.user.findFirst({
@@ -136,6 +160,14 @@ export class StaffService {
 
       if (existingUser) {
         userId = existingUser.id;
+        await this.prisma.user.update({
+          where: { id: existingUser.id },
+          data: {
+            phone: normalizedPhone ?? existingUser.phone,
+            department: resolvedDeptName ?? existingUser.department,
+            designation: designation || existingUser.designation,
+          },
+        }).catch(() => {});
       } else {
         const user = await this.prisma.user.create({
           data: {
@@ -144,28 +176,30 @@ export class StaffService {
             name: `${firstName} ${lastName || ''}`.trim(),
             email: email.toLowerCase(),
             passwordHash: dto.createAuthAccount && dto.password ? await bcrypt.hash(dto.password, 10) : 'PENDING_IT_PROVISIONING',
-            phone: dto.phone || null,
+            phone: normalizedPhone,
             employeeCode,
-            department: dto.departmentName || null,
+            department: resolvedDeptName,
             designation,
             status: dto.createAuthAccount && dto.password ? 'active' : 'pending_provisioning',
           },
         });
         userId = user.id;
 
-        // Automatically assign standard default Access Group based on Staff Type & Designation
+        // Teaching faculty always start with Faculty / Teaching Staff; extra roles (HOD / Class Teacher) are added later in Users
         let defaultGroup = 'Faculty / Teaching Staff';
-        const des = (designation || '').toLowerCase();
-        if (des.includes('hr')) defaultGroup = 'HR Operations Executive';
-        else if (des.includes('it') || des.includes('system') || des.includes('administrator')) defaultGroup = 'Admin / College Administrator';
-        else if (des.includes('account') || des.includes('fee')) defaultGroup = 'Accounts Officer / Fee Cashier';
-        else if (des.includes('admiss')) defaultGroup = 'Admissions Counselor';
-        else if (des.includes('exam')) defaultGroup = 'Examinations Assistant';
-        else if (des.includes('hostel') || des.includes('warden')) defaultGroup = 'Hostel Warden';
-        else if (des.includes('transport')) defaultGroup = 'Transport Supervisor';
-        else if (des.includes('librar')) defaultGroup = 'Librarian / Library Assistant';
-        else if (des.includes('placement')) defaultGroup = 'Training & Placement Officer (TPO)';
-        else if (!isTeaching) defaultGroup = 'Front Office / Reception Desk';
+        if (!isTeaching) {
+          const des = (designation || '').toLowerCase();
+          if (des.includes('hr')) defaultGroup = 'HR Operations Executive';
+          else if (/\bit\b/.test(des) || des.includes('system') || des.includes('administrator') || des.includes('network')) defaultGroup = 'IT Systems & User Security Desk';
+          else if (des.includes('account') || des.includes('fee')) defaultGroup = 'Accounts Officer / Fee Cashier';
+          else if (des.includes('admiss')) defaultGroup = 'Admissions Counselor';
+          else if (des.includes('exam')) defaultGroup = 'Examinations Assistant';
+          else if (des.includes('hostel') || des.includes('warden')) defaultGroup = 'Hostel Warden';
+          else if (des.includes('transport')) defaultGroup = 'Transport Supervisor';
+          else if (des.includes('librar')) defaultGroup = 'Librarian / Library Assistant';
+          else if (des.includes('placement')) defaultGroup = 'Training & Placement Officer (TPO)';
+          else defaultGroup = 'Front Office / Reception Desk';
+        }
 
         const settingKey = `${tenantId}:user_access_group:${user.id}`;
         await this.prisma.platformSetting.upsert({
@@ -182,12 +216,12 @@ export class StaffService {
       data: {
         tenantId,
         userId,
-        departmentId: dto.departmentId || dto.department_id || null,
+        departmentId,
         employeeCode,
         firstName,
         lastName,
         email: email.toLowerCase(),
-        phone: dto.phone || null,
+        phone: normalizedPhone,
         designation,
         staffType: dto.staffType || dto.staff_type || 'Teaching',
         joiningDate: dto.joiningDate || dto.joining_date ? new Date(dto.joiningDate || dto.joining_date) : null,
@@ -386,14 +420,19 @@ export class StaffService {
       }
     }
 
+    const normalizedPhone = dto.phone !== undefined ? this.normalizePhone(dto.phone) : existing.phone;
+    const nextDepartmentId = dto.departmentId !== undefined
+      ? (dto.departmentId || null)
+      : (dto.department_id !== undefined ? (dto.department_id || null) : existing.departmentId);
+
     const updated = await this.prisma.staffProfile.update({
       where: { id },
       data: {
         firstName: dto.firstName ?? dto.first_name ?? existing.firstName,
         lastName: dto.lastName ?? dto.last_name ?? existing.lastName,
         email: dto.email ? dto.email.toLowerCase() : existing.email,
-        phone: dto.phone !== undefined ? dto.phone : existing.phone,
-        departmentId: dto.departmentId !== undefined ? dto.departmentId : existing.departmentId,
+        phone: normalizedPhone,
+        departmentId: nextDepartmentId,
         designation: dto.designation ?? existing.designation,
         staffType: dto.staffType ?? dto.staff_type ?? existing.staffType,
         joiningDate: dto.joiningDate !== undefined ? (dto.joiningDate ? new Date(dto.joiningDate) : null) : existing.joiningDate,
@@ -409,6 +448,18 @@ export class StaffService {
         department: true,
       },
     });
+    if (existing.userId) {
+      await this.prisma.user.update({
+        where: { id: existing.userId },
+        data: {
+          name: `${updated.firstName} ${updated.lastName || ''}`.trim(),
+          email: updated.email,
+          phone: updated.phone,
+          designation: updated.designation,
+          department: updated.department?.name || null,
+        },
+      }).catch(() => {});
+    }
     await this.auditService?.logDiff({
       tenantId,
       module: 'HR & Staff',

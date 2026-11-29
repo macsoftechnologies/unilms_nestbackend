@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException, NotFoundException, Optional } from '@nestjs/common';
+import { Injectable, UnauthorizedException, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -16,6 +16,16 @@ export class AuthService {
     private readonly configService: ConfigService,
     @Optional() private readonly auditService?: AuditService,
   ) {}
+
+  private normalizePhone(rawPhone?: any): string | null {
+    if (rawPhone === undefined || rawPhone === null) return null;
+    const trimmed = String(rawPhone).trim();
+    if (!trimmed) return null;
+    if (!/^\d{10}$/.test(trimmed)) {
+      throw new BadRequestException('Phone number must be exactly 10 digits (numbers only).');
+    }
+    return trimmed;
+  }
 
   async login(dto: LoginDto) {
     const orgCode = dto.orgCode.toUpperCase().trim();
@@ -391,16 +401,19 @@ export class AuthService {
             },
           });
           let defaultGroup = 'Faculty / Teaching Staff';
-          const des = (staff.designation || '').toLowerCase();
-          if (des.includes('hr')) defaultGroup = 'HR Operations Executive';
-          else if (des.includes('account') || des.includes('fee')) defaultGroup = 'Accounts Officer / Fee Cashier';
-          else if (des.includes('admiss')) defaultGroup = 'Admissions Counselor';
-          else if (des.includes('exam')) defaultGroup = 'Examinations Assistant';
-          else if (des.includes('hostel') || des.includes('warden')) defaultGroup = 'Hostel Warden';
-          else if (des.includes('transport')) defaultGroup = 'Transport Supervisor';
-          else if (des.includes('librar')) defaultGroup = 'Librarian / Library Assistant';
-          else if (des.includes('placement')) defaultGroup = 'Training & Placement Officer (TPO)';
-          else if (!isTeaching) defaultGroup = 'Front Office / Reception Desk';
+          if (!isTeaching) {
+            const des = (staff.designation || '').toLowerCase();
+            if (des.includes('hr')) defaultGroup = 'HR Operations Executive';
+            else if (/\bit\b/.test(des) || des.includes('system') || des.includes('network') || des.includes('helpdesk')) defaultGroup = 'IT Systems & User Security Desk';
+            else if (des.includes('account') || des.includes('fee')) defaultGroup = 'Accounts Officer / Fee Cashier';
+            else if (des.includes('admiss')) defaultGroup = 'Admissions Counselor';
+            else if (des.includes('exam')) defaultGroup = 'Examinations Assistant';
+            else if (des.includes('hostel') || des.includes('warden')) defaultGroup = 'Hostel Warden';
+            else if (des.includes('transport')) defaultGroup = 'Transport Supervisor';
+            else if (des.includes('librar')) defaultGroup = 'Librarian / Library Assistant';
+            else if (des.includes('placement')) defaultGroup = 'Training & Placement Officer (TPO)';
+            else defaultGroup = 'Front Office / Reception Desk';
+          }
 
           const settingKey = `${tenantId}:user_access_group:${u.id}`;
           await this.prisma.platformSetting.upsert({
@@ -420,17 +433,32 @@ export class AuthService {
 
     await this.ensureAllInstitutionalUsers(tenantId);
 
-    const [users, rbacSettings] = await Promise.all([
+    const [users, rbacSettings, ctSettings] = await Promise.all([
       this.prisma.user.findMany({
         where: { tenantId },
         include: {
           studentProfile: { select: { rollNumber: true, program: { select: { name: true } } } },
-          staffProfile: { select: { employeeCode: true, designation: true, department: { select: { name: true } } } },
+          staffProfile: {
+            select: {
+              id: true,
+              employeeCode: true,
+              designation: true,
+              departmentId: true,
+              department: { select: { id: true, name: true, code: true } },
+              facultySubjectAllocations: {
+                where: { isClassTeacher: true },
+                select: { cohortName: true, sectionId: true },
+              },
+            },
+          },
         },
         orderBy: { createdAt: 'desc' },
       }),
       this.prisma.platformSetting.findMany({
         where: { key: { startsWith: `${tenantId}:user_access_group:` } },
+      }),
+      this.prisma.platformSetting.findMany({
+        where: { key: { startsWith: `${tenantId}:user_class_teacher:` } },
       }),
     ]);
 
@@ -440,6 +468,15 @@ export class AuthService {
       const userId = s.key.replace(prefix, '');
       if (Array.isArray(s.value)) {
         groupsMap.set(userId, s.value as string[]);
+      }
+    }
+
+    const ctMap = new Map<string, string[]>();
+    for (const s of ctSettings) {
+      const prefix = `${tenantId}:user_class_teacher:`;
+      const userId = s.key.replace(prefix, '');
+      if (Array.isArray(s.value)) {
+        ctMap.set(userId, s.value as string[]);
       }
     }
 
@@ -514,12 +551,25 @@ export class AuthService {
         else code = `USR-${idx + 1}`;
       }
 
+      const settingClassSections = ctMap.get(u.id) || [];
+      const allocClassSections = (u.staffProfile?.facultySubjectAllocations || [])
+        .map((a) => a.cohortName || a.sectionId)
+        .filter(Boolean) as string[];
+      const mergedClassSections = Array.from(new Set([...settingClassSections, ...allocClassSections]));
+      const resolvedGroups = Array.isArray(groups) ? [...groups] : [];
+      if (allocClassSections.length > 0 && !resolvedGroups.some((g) => String(g).toLowerCase() === 'class teacher')) {
+        resolvedGroups.push('Class Teacher');
+      }
+
       return {
         id: u.id,
         employee_code: code,
         full_name: u.name,
         email: u.email || 'N/A',
         phone: u.phone || 'N/A',
+        department_id: u.staffProfile?.departmentId || null,
+        department: u.staffProfile?.department?.name || u.department || null,
+        class_teacher_sections: mergedClassSections,
         designation:
           u.designation ||
           u.staffProfile?.designation ||
@@ -532,18 +582,132 @@ export class AuthService {
             : 'Staff Member'),
         role: computedRole,
         is_org_admin: isFullAdmin ? 1 : 0,
-        access_groups: groups,
+        access_groups: resolvedGroups,
         status: (u.passwordHash === 'PENDING_IT_PROVISIONING' || u.status === 'pending_provisioning') ? 'pending_provisioning' : (u.status || 'active'),
         created_at: u.createdAt,
       };
     });
   }
 
+  private async syncUserDepartmentAndClassTeacher(
+    tenantId: string,
+    user: any,
+    data: any,
+  ) {
+    const deptId = data.department_id ?? data.departmentId;
+    let resolvedDeptName: string | undefined = data.department || undefined;
+    if (deptId) {
+      const dept = await this.prisma.department
+        .findFirst({ where: { id: deptId, tenantId }, select: { id: true, name: true } })
+        .catch(() => null);
+      if (dept) resolvedDeptName = dept.name;
+    }
+
+    if (resolvedDeptName !== undefined) {
+      await this.prisma.user
+        .update({ where: { id: user.id }, data: { department: resolvedDeptName || null } })
+        .catch(() => {});
+    }
+
+    // Sync linked StaffProfile (or create one for directly provisioned FACULTY accounts)
+    if (user.role === Role.FACULTY || deptId !== undefined || data.designation || data.phone !== undefined || data.full_name) {
+      const existingStaff = await this.prisma.staffProfile
+        .findFirst({
+          where: {
+            tenantId,
+            OR: [
+              { userId: user.id },
+              ...(user.email ? [{ email: user.email.toLowerCase() }] : []),
+              ...(user.employeeCode ? [{ employeeCode: user.employeeCode }] : []),
+            ],
+          },
+        })
+        .catch(() => null);
+
+      if (existingStaff) {
+        const nameParts = (user.name || '').trim().split(/\s+/);
+        await this.prisma.staffProfile
+          .update({
+            where: { id: existingStaff.id },
+            data: {
+              userId: user.id,
+              firstName: data.full_name ? (nameParts[0] || existingStaff.firstName) : existingStaff.firstName,
+              lastName: data.full_name ? (nameParts.slice(1).join(' ') || null) : existingStaff.lastName,
+              email: user.email || existingStaff.email,
+              phone: data.phone !== undefined ? (user.phone || null) : existingStaff.phone,
+              designation: user.designation || existingStaff.designation,
+              ...(deptId !== undefined ? { departmentId: deptId || null } : {}),
+            },
+          })
+          .catch(() => {});
+      } else if (user.role === Role.FACULTY && user.email) {
+        const nameParts = (user.name || 'Faculty').trim().split(/\s+/);
+        const empCode = user.employeeCode || `FAC-${Date.now().toString().slice(-4)}`;
+        await this.prisma.staffProfile
+          .create({
+            data: {
+              tenantId,
+              userId: user.id,
+              departmentId: deptId || null,
+              employeeCode: empCode,
+              firstName: nameParts[0] || 'Faculty',
+              lastName: nameParts.slice(1).join(' ') || null,
+              email: user.email.toLowerCase(),
+              phone: user.phone || null,
+              designation: user.designation || 'Assistant Professor',
+              staffType: 'Teaching',
+              status: 'active',
+            },
+          })
+          .catch(() => {});
+      }
+    }
+
+    // Persist Class Teacher assigned cohorts/sections when access groups are saved
+    if (Array.isArray(data.access_groups)) {
+      const hasCT = data.access_groups.some(
+        (g: any) => String(g || '').trim().toLowerCase() === 'class teacher',
+      );
+      const ctKey = `${tenantId}:user_class_teacher:${user.id}`;
+      if (hasCT) {
+        const rawSections = Array.isArray(data.class_teacher_sections)
+          ? data.class_teacher_sections
+          : data.class_teacher_sections
+          ? [data.class_teacher_sections]
+          : null;
+        if (rawSections !== null) {
+          const cleaned = rawSections.map((s: any) => String(s || '').trim()).filter(Boolean);
+          await this.prisma.platformSetting.upsert({
+            where: { key: ctKey },
+            update: { value: cleaned },
+            create: { key: ctKey, value: cleaned },
+          });
+        }
+      } else {
+        await this.prisma.platformSetting.deleteMany({ where: { key: ctKey } }).catch(() => {});
+        // Also clear allocation-level Class Teacher flag if admin unchecked Class Teacher role
+        const staffRow = await this.prisma.staffProfile
+          .findFirst({ where: { tenantId, userId: user.id }, select: { id: true } })
+          .catch(() => null);
+        if (staffRow) {
+          await this.prisma.facultySubjectAllocation
+            .updateMany({
+              where: { tenantId, staffId: staffRow.id, isClassTeacher: true },
+              data: { isClassTeacher: false },
+            })
+            .catch(() => {});
+        }
+      }
+    }
+  }
+
   async createUser(tenantId: string, data: any) {
+    const normalizedPhone = this.normalizePhone(data.phone);
     const passwordHash = await bcrypt.hash(data.password || 'password123', 10);
     let role: Role = Role.FACULTY;
     const r = (data.role || '').toLowerCase();
     if (r === 'admin') role = Role.CAMPUS_ADMIN;
+    else if (r === 'staff') role = Role.CAMPUS_ADMIN;
     else if (r === 'student') role = Role.STUDENT;
     else if (r === 'parent') role = Role.PARENT;
 
@@ -553,11 +717,12 @@ export class AuthService {
         role,
         name: data.full_name || data.name,
         email: data.email ? data.email.toLowerCase() : null,
-        phone: data.phone || null,
+        phone: normalizedPhone,
         passwordHash,
         employeeCode: data.employee_code || null,
         rollNumber: r === 'student' ? data.employee_code : null,
         designation: data.designation || null,
+        department: data.department || null,
         status: 'active',
       },
     });
@@ -573,6 +738,8 @@ export class AuthService {
         },
       });
     }
+
+    await this.syncUserDepartmentAndClassTeacher(tenantId, user, data);
 
     await this.auditService?.log({
       tenantId,
@@ -605,8 +772,10 @@ export class AuthService {
     const updateData: any = {};
     if (data.full_name) updateData.name = data.full_name;
     if (data.email) updateData.email = data.email.toLowerCase();
-    if (data.phone) updateData.phone = data.phone;
-    if (data.designation) updateData.designation = data.designation;
+    if (data.phone !== undefined) {
+      updateData.phone = this.normalizePhone(data.phone);
+    }
+    if (data.designation !== undefined) updateData.designation = data.designation || null;
     if (data.employee_code) {
       updateData.employeeCode = data.employee_code;
       if (data.role === 'student') updateData.rollNumber = data.employee_code;
@@ -642,6 +811,8 @@ export class AuthService {
       where: { id },
       data: updateData,
     });
+
+    await this.syncUserDepartmentAndClassTeacher(tenantId, updated, data);
 
     const label = `User: ${updated.name} (${updated.email || updated.employeeCode || id})`;
     const isInitialProvision =

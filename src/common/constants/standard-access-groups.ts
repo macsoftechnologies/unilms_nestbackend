@@ -66,6 +66,11 @@ export const STANDARD_ACCESS_GROUPS: StandardAccessGroupDefinition[] = [
     permissionsCount: 28,
   },
   {
+    name: 'Class Teacher',
+    description: 'Class cohort mentoring, batch attendance monitoring, defaulter tracking, and student leave approvals.',
+    permissionsCount: 12,
+  },
+  {
     name: 'Faculty / Teaching Staff',
     description: 'Classroom teaching, attendance marking, internal marks entry, assignments, and study materials.',
     permissionsCount: 18,

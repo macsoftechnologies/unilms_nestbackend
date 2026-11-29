@@ -38,8 +38,18 @@ export class FacultyController {
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Query('staffId') staffId?: string,
+    @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
+    if (scope === 'hod') {
+      const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
+      if (privs.isHOD && privs.departmentId) {
+        return this.facultyService.getStats(tenantId, undefined, privs.departmentId);
+      }
+      if ((user?.role || '').toUpperCase() === 'FACULTY') {
+        throw new ForbiddenException('HOD privilege and assigned department are required.');
+      }
+    }
     const targetStaffId = user?.staffId || staffId;
     return this.facultyService.getStats(tenantId, targetStaffId);
   }
@@ -52,7 +62,7 @@ export class FacultyController {
     @CurrentUser() user: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const identifier = user?.email || user?.staffId;
+    const identifier = user?.email || user?.staffId || user?.sub;
     return this.facultyService.getPrivileges(tenantId, identifier);
   }
 
@@ -67,7 +77,7 @@ export class FacultyController {
     const tenantId = this.getTenantId(tenant, user);
     const role = (user?.role || '').toUpperCase();
     if (role !== 'CAMPUS_ADMIN' && role !== 'SUPER_ADMIN') {
-      const identifier = user?.email || user?.staffId;
+      const identifier = user?.email || user?.staffId || user?.sub;
       return this.facultyService.getPrivileges(tenantId, identifier);
     }
     return this.facultyService.getPrivileges(tenantId, email || staffId);
@@ -81,25 +91,63 @@ export class FacultyController {
     @CurrentUser() user: any,
     @Query('staffId') staffId?: string,
     @Query('subjectId') subjectId?: string,
+    @Query('departmentId') departmentId?: string,
+    @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.findAllocations(tenantId, { staffId, subjectId });
+    let resolvedDeptId = departmentId;
+    if (scope === 'hod' && !resolvedDeptId) {
+      const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
+      if (privs.isHOD && privs.departmentId) {
+        resolvedDeptId = privs.departmentId;
+      }
+    }
+    return this.facultyService.findAllocations(tenantId, { staffId, subjectId, departmentId: resolvedDeptId });
+  }
+
+  private async resolveHodDepartmentScope(tenantId: string, user: any): Promise<string | null> {
+    const role = (user?.role || '').toUpperCase();
+    if (role === 'CAMPUS_ADMIN' || role === 'SUPER_ADMIN') return null;
+    const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
+    if (!privs.isHOD) {
+      throw new ForbiddenException('HOD leadership privilege is required to modify faculty allocations.');
+    }
+    if (!privs.departmentId) {
+      throw new ForbiddenException('Your faculty profile must be assigned to a department before managing department allocations.');
+    }
+    return privs.departmentId;
   }
 
   @Post('allocations')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Create new faculty subject allocation' })
   async createAllocation(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.createAllocation(tenantId, dto);
+    const hodDepartmentId = await this.resolveHodDepartmentScope(tenantId, user);
+    return this.facultyService.createAllocation(tenantId, dto, hodDepartmentId);
+  }
+
+  @Patch('allocations/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Update faculty subject allocation (e.g. Class Teacher flag)' })
+  async updateAllocation(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const hodDepartmentId = await this.resolveHodDepartmentScope(tenantId, user);
+    return this.facultyService.updateAllocation(tenantId, id, dto, hodDepartmentId);
   }
 
   @Delete('allocations/:id')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Delete a faculty subject allocation' })
   async deleteAllocation(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.deleteAllocation(tenantId, id);
+    const hodDepartmentId = await this.resolveHodDepartmentScope(tenantId, user);
+    return this.facultyService.deleteAllocation(tenantId, id, hodDepartmentId);
   }
 
   // --- 3. Class Sessions & Period Attendance ---
@@ -232,8 +280,16 @@ export class FacultyController {
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Query('cohortName') cohortName?: string,
+    @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
+    const role = (user?.role || '').toUpperCase();
+    if (role === 'FACULTY') {
+      const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
+      if (scope === 'class_teacher' || !privs.isHOD) {
+        return this.facultyService.getCohortDefaulters(tenantId, cohortName, privs.assignedSections, true);
+      }
+    }
     return this.facultyService.getCohortDefaulters(tenantId, cohortName);
   }
 
@@ -245,8 +301,19 @@ export class FacultyController {
     @CurrentUser() user: any,
     @Query('staffId') staffId?: string,
     @Query('day') day?: string,
+    @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
+    if (scope === 'department') {
+      const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
+      if (privs.isHOD && privs.departmentId) {
+        return this.facultyService.getTimetable(tenantId, { departmentId: privs.departmentId, day });
+      }
+      if ((user?.role || '').toUpperCase() !== 'CAMPUS_ADMIN' && (user?.role || '').toUpperCase() !== 'SUPER_ADMIN') {
+        throw new ForbiddenException('HOD privilege is required to view full department timetable.');
+      }
+      return this.facultyService.getTimetable(tenantId, { day });
+    }
     const targetStaffId = user?.staffId || staffId;
     return this.facultyService.getTimetable(tenantId, { staffId: targetStaffId, day });
   }

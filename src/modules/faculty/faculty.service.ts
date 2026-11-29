@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 
@@ -293,15 +293,37 @@ export class FacultyService {
   // ========================================================
   // 1. OVERVIEW TELEMETRY & STATS
   // ========================================================
-  async getStats(tenantId: string, staffId?: string) {
+  async getStats(tenantId: string, staffId?: string, departmentId?: string) {
     await this.ensureSeeded(tenantId);
 
     const whereAlloc: any = { tenantId };
     const whereSession: any = { tenantId };
     const wherePlan: any = { tenantId };
     const whereLeave: any = { tenantId };
+    const whereStaff: any = {
+      tenantId,
+      OR: [
+        { staffType: { in: ['Faculty', 'FACULTY', 'Teaching', 'TEACHING'] } },
+        { designation: { contains: 'Prof', mode: 'insensitive' } },
+      ],
+    };
 
-    if (staffId) {
+    if (departmentId) {
+      whereAlloc.OR = [
+        { staff: { departmentId } },
+        { subject: { departmentId } },
+      ];
+      whereSession.OR = [
+        { staff: { departmentId } },
+        { subject: { departmentId } },
+      ];
+      wherePlan.OR = [
+        { staff: { departmentId } },
+        { subject: { departmentId } },
+      ];
+      whereLeave.staff = { departmentId };
+      whereStaff.departmentId = departmentId;
+    } else if (staffId) {
       whereAlloc.staffId = staffId;
       whereSession.staffId = staffId;
       wherePlan.staffId = staffId;
@@ -321,15 +343,7 @@ export class FacultyService {
       this.prisma.classSession.count({ where: whereSession }),
       this.prisma.lessonPlan.findMany({ where: wherePlan }),
       this.prisma.leaveApplication.count({ where: { ...whereLeave, status: 'pending' } }),
-      this.prisma.staffProfile.count({
-        where: {
-          tenantId,
-          OR: [
-            { staffType: { in: ['Faculty', 'FACULTY', 'Teaching', 'TEACHING'] } },
-            { designation: { contains: 'Prof', mode: 'insensitive' } },
-          ],
-        },
-      }),
+      this.prisma.staffProfile.count({ where: whereStaff }),
       this.getCohortDefaulters(tenantId),
       this.prisma.classSession.findMany({
         where: whereSession,
@@ -358,7 +372,7 @@ export class FacultyService {
       plannedSessionsTotal,
       syllabusDeliveryPct,
       pendingLeaves,
-      totalFaculty: totalStaff || 4,
+      totalFaculty: totalStaff,
       defaultersCount,
       recentSessions,
       timestamp: new Date().toISOString(),
@@ -371,15 +385,20 @@ export class FacultyService {
   async getPrivileges(tenantId: string, emailOrStaffId?: string) {
     await this.ensureSeeded(tenantId);
 
-    let staff = null;
+    let staff: any = null;
+    let matchedUser: any = null;
+    const isUUID = Boolean(
+      emailOrStaffId &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(emailOrStaffId),
+    );
+
     if (emailOrStaffId) {
-      const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(emailOrStaffId);
       const orFilters: any[] = [
         { email: { equals: emailOrStaffId, mode: 'insensitive' } },
         { employeeCode: { equals: emailOrStaffId, mode: 'insensitive' } },
       ];
       if (isUUID) {
-        orFilters.push({ id: emailOrStaffId });
+        orFilters.push({ id: emailOrStaffId }, { userId: emailOrStaffId });
       }
 
       staff = await this.prisma.staffProfile.findFirst({
@@ -389,8 +408,21 @@ export class FacultyService {
         },
         include: {
           department: true,
+          user: { select: { id: true, name: true, email: true, department: true, designation: true, employeeCode: true } },
         },
       });
+
+      const userOr: any[] = [
+        { email: { equals: emailOrStaffId, mode: 'insensitive' } },
+        { employeeCode: { equals: emailOrStaffId, mode: 'insensitive' } },
+      ];
+      if (isUUID) userOr.push({ id: emailOrStaffId });
+      matchedUser =
+        staff?.user ||
+        (await this.prisma.user.findFirst({
+          where: { tenantId, OR: userOr },
+          select: { id: true, name: true, email: true, department: true, designation: true, employeeCode: true },
+        }));
     }
 
     if (!staff && !emailOrStaffId) {
@@ -404,83 +436,153 @@ export class FacultyService {
         },
         include: {
           department: true,
+          user: { select: { id: true, name: true, email: true, department: true, designation: true, employeeCode: true } },
         },
       });
+      matchedUser = staff?.user || null;
     }
 
-    if (!staff) {
-      return {
-        isFaculty: true,
-        isClassTeacher: false,
-        isHOD: false,
-        designation: 'Faculty Member',
-        department: 'Computer Science & Engineering',
-        assignedSections: [],
-        staff: null,
-      };
+    const userId = staff?.userId || matchedUser?.id || null;
+    let accessGroups: string[] = [];
+    let settingSections: string[] = [];
+    if (userId) {
+      const [groupSetting, ctSetting] = await Promise.all([
+        this.prisma.platformSetting.findUnique({ where: { key: `${tenantId}:user_access_group:${userId}` } }).catch(() => null),
+        this.prisma.platformSetting.findUnique({ where: { key: `${tenantId}:user_class_teacher:${userId}` } }).catch(() => null),
+      ]);
+      if (Array.isArray(groupSetting?.value)) accessGroups = groupSetting.value as string[];
+      if (Array.isArray(ctSetting?.value)) settingSections = ctSetting.value as string[];
     }
 
-    // Check if HOD: designation contains HOD/Head or department head
-    const designationLower = (staff.designation || '').toLowerCase();
+    const normalizedGroups = accessGroups.map((g) => String(g || '').trim().toLowerCase());
+    const hasHodGroup = normalizedGroups.some((g) => g.includes('hod'));
+    const hasCtGroup = normalizedGroups.some((g) => g === 'class teacher');
+
+    const designationStr = staff?.designation || matchedUser?.designation || '';
+    const designationLower = designationStr.toLowerCase();
     const isHOD = Boolean(
-      designationLower.includes('hod') ||
-      designationLower.includes('head') ||
-      (staff.department && (staff.department as any).headId === staff.id)
+      hasHodGroup ||
+        designationLower.includes('hod') ||
+        designationLower.includes('head') ||
+        (staff?.department && (staff.department as any).headId === staff.id),
     );
 
-    // Check if Class Teacher on any allocation in this tenant
-    const ctAllocations = await this.prisma.facultySubjectAllocation.findMany({
-      where: {
-        tenantId,
-        staffId: staff.id,
-        isClassTeacher: true,
-      },
-      include: {
-        subject: true,
-      },
-    });
+    const ctAllocations = staff?.id
+      ? await this.prisma.facultySubjectAllocation.findMany({
+          where: {
+            tenantId,
+            staffId: staff.id,
+            isClassTeacher: true,
+          },
+          include: {
+            subject: true,
+          },
+        })
+      : [];
 
-    const isClassTeacher = ctAllocations.length > 0;
-    const assignedSections = ctAllocations
+    const allocSections = ctAllocations
       .map((a) => a.cohortName || a.sectionId)
       .filter(Boolean) as string[];
+    const assignedSections = Array.from(new Set([...settingSections, ...allocSections]));
+    const isClassTeacher = hasCtGroup || ctAllocations.length > 0;
 
     return {
       isFaculty: true,
       isClassTeacher,
       isHOD,
-      staffId: staff.id,
-      employeeCode: staff.employeeCode,
-      name: `${staff.firstName || ''} ${staff.lastName || ''}`.trim(),
-      email: staff.email,
-      designation: staff.designation || 'Assistant Professor',
-      department: staff.department?.name || 'Computer Science & Engineering',
-      departmentCode: staff.department?.code || 'CSE',
+      staffId: staff?.id || null,
+      employeeCode: staff?.employeeCode || matchedUser?.employeeCode || null,
+      name: staff ? `${staff.firstName || ''} ${staff.lastName || ''}`.trim() : (matchedUser?.name || 'Faculty Member'),
+      email: staff?.email || matchedUser?.email || null,
+      designation: designationStr || 'Assistant Professor',
+      departmentId: staff?.departmentId || null,
+      department: staff?.department?.name || matchedUser?.department || 'Unassigned',
+      departmentCode: staff?.department?.code || '',
       assignedSections,
+      accessGroups,
     };
   }
 
   // ========================================================
   // 2. SUBJECT ALLOCATIONS
   // ========================================================
-  async findAllocations(tenantId: string, query?: { staffId?: string; subjectId?: string }) {
+  async findAllocations(tenantId: string, query?: { staffId?: string; subjectId?: string; departmentId?: string }) {
     await this.ensureSeeded(tenantId);
 
     const where: any = { tenantId };
     if (query?.staffId) where.staffId = query.staffId;
     if (query?.subjectId) where.subjectId = query.subjectId;
+    if (query?.departmentId) {
+      where.OR = [
+        { subject: { departmentId: query.departmentId } },
+        { staff: { departmentId: query.departmentId } },
+      ];
+    }
 
     return this.prisma.facultySubjectAllocation.findMany({
       where,
       include: {
-        staff: true,
+        staff: { include: { department: { select: { id: true, name: true, code: true } } } },
         subject: true,
       },
       orderBy: { createdAt: 'desc' },
     });
   }
 
-  async createAllocation(tenantId: string, data: any) {
+  private async syncAllocationClassTeacherToSettings(
+    tenantId: string,
+    staffUserId?: string | null,
+    cohortName?: string | null,
+    isClassTeacher?: boolean,
+  ) {
+    if (!staffUserId || !isClassTeacher) return;
+    const groupKey = `${tenantId}:user_access_group:${staffUserId}`;
+    const existingGroup = await this.prisma.platformSetting.findUnique({ where: { key: groupKey } }).catch(() => null);
+    const groups = Array.isArray(existingGroup?.value) ? [...(existingGroup.value as string[])] : ['Faculty / Teaching Staff'];
+    if (!groups.some((g) => String(g).toLowerCase() === 'class teacher')) {
+      groups.push('Class Teacher');
+      await this.prisma.platformSetting.upsert({
+        where: { key: groupKey },
+        update: { value: groups },
+        create: { key: groupKey, value: groups },
+      });
+    }
+    if (cohortName) {
+      const ctKey = `${tenantId}:user_class_teacher:${staffUserId}`;
+      const existingCt = await this.prisma.platformSetting.findUnique({ where: { key: ctKey } }).catch(() => null);
+      const sections = Array.isArray(existingCt?.value) ? [...(existingCt.value as string[])] : [];
+      if (!sections.includes(cohortName)) {
+        sections.push(cohortName);
+        await this.prisma.platformSetting.upsert({
+          where: { key: ctKey },
+          update: { value: sections },
+          create: { key: ctKey, value: sections },
+        });
+      }
+    }
+  }
+
+  async verifyHodDepartmentAccess(tenantId: string, departmentId: string, staffId?: string, subjectId?: string) {
+    if (staffId) {
+      const targetStaff = await this.prisma.staffProfile.findFirst({ where: { id: staffId, tenantId } });
+      if (!targetStaff) throw new NotFoundException('Faculty member not found.');
+      if (targetStaff.departmentId && targetStaff.departmentId !== departmentId) {
+        throw new ForbiddenException('HODs can only allocate faculty within their own department.');
+      }
+    }
+    if (subjectId) {
+      const targetSubject = await this.prisma.subject.findFirst({ where: { id: subjectId, tenantId } });
+      if (!targetSubject) throw new NotFoundException('Subject not found.');
+      if (targetSubject.departmentId && targetSubject.departmentId !== departmentId) {
+        throw new ForbiddenException('HODs can only allocate subjects within their own department.');
+      }
+    }
+  }
+
+  async createAllocation(tenantId: string, data: any, hodDepartmentId?: string | null) {
+    if (hodDepartmentId) {
+      await this.verifyHodDepartmentAccess(tenantId, hodDepartmentId, data.staffId, data.subjectId);
+    }
     const created = await this.prisma.facultySubjectAllocation.create({
       data: {
         tenantId,
@@ -500,6 +602,12 @@ export class FacultyService {
         subject: true,
       },
     });
+    await this.syncAllocationClassTeacherToSettings(
+      tenantId,
+      created.staff?.userId,
+      created.cohortName,
+      created.isClassTeacher,
+    );
     await this.auditService?.log({
       tenantId,
       module: 'Faculty Workspace',
@@ -511,12 +619,47 @@ export class FacultyService {
     return created;
   }
 
-  async deleteAllocation(tenantId: string, id: string) {
+  async updateAllocation(tenantId: string, id: string, data: any, hodDepartmentId?: string | null) {
+    const existing = await this.prisma.facultySubjectAllocation.findFirst({
+      where: { id, tenantId },
+      include: { staff: true, subject: true },
+    });
+    if (!existing) throw new NotFoundException('Allocation not found.');
+    if (hodDepartmentId) {
+      await this.verifyHodDepartmentAccess(
+        tenantId,
+        hodDepartmentId,
+        data.staffId || existing.staffId,
+        data.subjectId || existing.subjectId,
+      );
+    }
+    const updated = await this.prisma.facultySubjectAllocation.update({
+      where: { id },
+      data: {
+        ...(data.isClassTeacher !== undefined ? { isClassTeacher: Boolean(data.isClassTeacher) } : {}),
+        ...(data.cohortName !== undefined ? { cohortName: data.cohortName } : {}),
+        ...(data.status !== undefined ? { status: data.status } : {}),
+      },
+      include: { staff: true, subject: true },
+    });
+    await this.syncAllocationClassTeacherToSettings(
+      tenantId,
+      updated.staff?.userId,
+      updated.cohortName,
+      updated.isClassTeacher,
+    );
+    return updated;
+  }
+
+  async deleteAllocation(tenantId: string, id: string, hodDepartmentId?: string | null) {
     const item = await this.prisma.facultySubjectAllocation.findFirst({
       where: { id, tenantId },
       include: { staff: true, subject: true },
     });
     if (!item) throw new NotFoundException('Allocation not found.');
+    if (hodDepartmentId) {
+      await this.verifyHodDepartmentAccess(tenantId, hodDepartmentId, item.staffId, item.subjectId);
+    }
 
     const deleted = await this.prisma.facultySubjectAllocation.delete({
       where: { id },
@@ -869,17 +1012,50 @@ export class FacultyService {
   // ========================================================
   // 6. CLASS TEACHER MONITOR & DEFAULTERS
   // ========================================================
-  async getCohortDefaulters(tenantId: string, cohortName?: string) {
+  private buildCohortSectionFilter(label: string) {
+    const parts = label.split('•').map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      return {
+        AND: [
+          { cohort: { name: { contains: parts[0], mode: 'insensitive' } } },
+          {
+            OR: [
+              { section: { name: { contains: parts[1], mode: 'insensitive' } } },
+              { cohort: { name: { contains: label, mode: 'insensitive' } } },
+            ],
+          },
+        ],
+      };
+    }
+    return {
+      OR: [
+        { cohort: { name: { contains: label, mode: 'insensitive' } } },
+        { section: { name: { contains: label, mode: 'insensitive' } } },
+      ],
+    };
+  }
+
+  async getCohortDefaulters(
+    tenantId: string,
+    cohortName?: string,
+    allowedSections?: string[],
+    restrictToAllowed = false,
+  ) {
     const whereStudent: any = { tenantId };
     if (cohortName && cohortName !== 'all') {
-      whereStudent.cohort = {
-        name: { contains: cohortName, mode: 'insensitive' },
-      };
+      Object.assign(whereStudent, this.buildCohortSectionFilter(cohortName));
+    } else if (restrictToAllowed) {
+      if (!allowedSections || allowedSections.length === 0) {
+        return [];
+      }
+      whereStudent.OR = allowedSections.map((sec) => this.buildCohortSectionFilter(sec));
     }
 
     const students = await this.prisma.studentProfile.findMany({
       where: whereStudent,
       include: {
+        cohort: { select: { name: true } },
+        section: { select: { name: true } },
         periodAttendances: true,
         continuousAssessmentMarks: {
           include: {
@@ -889,7 +1065,7 @@ export class FacultyService {
           },
         },
       },
-      take: 50,
+      take: 100,
     });
 
     return students.map((s) => {
@@ -908,6 +1084,8 @@ export class FacultyService {
         roll_number: s.rollNumber,
         name: `${s.firstName} ${s.lastName || ''}`.trim(),
         email: s.email,
+        cohort_name: s.cohort?.name || '',
+        section_name: s.section?.name || '',
         attendance_pct: attendancePct,
         present: presentAtt,
         total: totalAtt,
@@ -920,11 +1098,19 @@ export class FacultyService {
   // ========================================================
   // 7. FACULTY TIMETABLE
   // ========================================================
-  async getTimetable(tenantId: string, query?: { staffId?: string; day?: string }) {
+  async getTimetable(tenantId: string, query?: { staffId?: string; departmentId?: string; day?: string }) {
     await this.ensureSeeded(tenantId);
 
     const where: any = { tenantId };
-    if (query?.staffId) where.staffId = query.staffId;
+    if (query?.departmentId) {
+      where.OR = [
+        { subject: { departmentId: query.departmentId } },
+        { staff: { departmentId: query.departmentId } },
+        { cohort: { program: { departmentId: query.departmentId } } },
+      ];
+    } else if (query?.staffId) {
+      where.staffId = query.staffId;
+    }
     if (query?.day && query.day !== 'All') where.day = query.day;
 
     const slots = await this.prisma.timetableSlot.findMany({
