@@ -47,6 +47,15 @@ export class StaffController {
     return this.staffService.create(tenantId, dto);
   }
 
+  @Post('bulk-import')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Bulk import staff employee profiles from Excel / CSV' })
+  async bulkImport(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() body: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    const items = Array.isArray(body) ? body : (body.items || body.employees || []);
+    return this.staffService.bulkImport(tenantId, items);
+  }
+
   // ==========================================
   // STAFF DUTIES & WORKLOAD ALLOCATIONS
   // ==========================================

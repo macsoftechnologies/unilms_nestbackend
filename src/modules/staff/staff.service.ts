@@ -201,6 +201,141 @@ export class StaffService {
     });
   }
 
+  async bulkImport(tenantId: string, items: any[]) {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new BadRequestException('Import payload must be a non-empty array of employee records.');
+    }
+
+    const departments = await this.prisma.department.findMany({
+      where: { tenantId },
+      select: { id: true, name: true, code: true },
+    });
+
+    const results: any[] = [];
+    const errors: any[] = [];
+    const seenCodes = new Set<string>();
+    const seenEmails = new Set<string>();
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const rowNum = i + 1;
+      const employeeCode = (item.employeeCode || item.employee_code || item['staff code'] || item['employee id'] || '').toString().trim();
+      const firstName = (item.firstName || item.first_name || item['first name'] || '').toString().trim();
+      const lastName = (item.lastName || item.last_name || item['last name'] || '').toString().trim() || null;
+      const email = (item.email || item['official email'] || item['email address'] || '').toString().trim().toLowerCase();
+      const phone = (item.phone || item['phone number'] || item.mobile || '').toString().trim() || null;
+      const designation = (item.designation || item.role || item['designation / role'] || 'Staff Member').toString().trim();
+      const staffType = (item.staffType || item.staff_type || item['staff type'] || (designation.toLowerCase().includes('prof') || designation.toLowerCase().includes('faculty') || designation.toLowerCase().includes('lectur') ? 'Teaching' : 'Non-Teaching')).toString().trim();
+      const rawDept = (item.department || item.department_name || item['department'] || '').toString().trim();
+      const basicSalary = parseFloat(item.basicSalary || item.basic_salary || item['basic salary'] || item.salary || 45000);
+      const joiningDate = item.joiningDate || item.joining_date || item['joining date'] || new Date().toISOString().split('T')[0];
+
+      if (!employeeCode || !firstName || !email) {
+        errors.push({
+          row: rowNum,
+          code: employeeCode || 'N/A',
+          email: email || 'N/A',
+          reason: 'Employee code, first name, and email are required.',
+        });
+        continue;
+      }
+
+      const codeUpper = employeeCode.toUpperCase();
+      if (seenCodes.has(codeUpper)) {
+        errors.push({
+          row: rowNum,
+          code: employeeCode,
+          email,
+          reason: `Duplicate employee code '${employeeCode}' in this import file.`,
+        });
+        continue;
+      }
+      if (seenEmails.has(email)) {
+        errors.push({
+          row: rowNum,
+          code: employeeCode,
+          email,
+          reason: `Duplicate email '${email}' in this import file.`,
+        });
+        continue;
+      }
+
+      // Check DB conflict
+      const existingCode = await this.prisma.staffProfile.findUnique({
+        where: { tenantId_employeeCode: { tenantId, employeeCode } },
+      });
+      if (existingCode) {
+        errors.push({
+          row: rowNum,
+          code: employeeCode,
+          email,
+          reason: `Employee code '${employeeCode}' already exists in your organization (${existingCode.firstName} ${existingCode.lastName || ''}).`,
+        });
+        continue;
+      }
+
+      const existingEmail = await this.prisma.staffProfile.findFirst({
+        where: { tenantId, email },
+      });
+      if (existingEmail) {
+        errors.push({
+          row: rowNum,
+          code: employeeCode,
+          email,
+          reason: `Email '${email}' is already registered to ${existingEmail.firstName} ${existingEmail.lastName || ''} (${existingEmail.employeeCode}).`,
+        });
+        continue;
+      }
+
+      seenCodes.add(codeUpper);
+      seenEmails.add(email);
+
+      // Match Department
+      let departmentId: string | null = null;
+      if (rawDept && rawDept.toLowerCase() !== 'central administration' && !rawDept.toLowerCase().includes('general')) {
+        const matched = departments.find(
+          (d) =>
+            d.name.toLowerCase() === rawDept.toLowerCase() ||
+            (d.code && d.code.toLowerCase() === rawDept.toLowerCase()) ||
+            d.name.toLowerCase().includes(rawDept.toLowerCase())
+        );
+        if (matched) departmentId = matched.id;
+      }
+
+      try {
+        const created = await this.create(tenantId, {
+          employeeCode,
+          firstName,
+          lastName,
+          email,
+          phone,
+          designation,
+          staffType,
+          departmentId,
+          departmentName: rawDept,
+          basicSalary,
+          joiningDate,
+        });
+        results.push(created);
+      } catch (err: any) {
+        errors.push({
+          row: rowNum,
+          code: employeeCode,
+          email,
+          reason: err.message || 'Failed to save staff record.',
+        });
+      }
+    }
+
+    return {
+      total: items.length,
+      imported: results.length,
+      failed: errors.length,
+      errors,
+      results,
+    };
+  }
+
   async update(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.staffProfile.findFirst({
       where: { id, tenantId },
