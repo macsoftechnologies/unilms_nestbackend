@@ -1150,10 +1150,13 @@ export class FacultyService {
       periodNumber: s.period.periodNumber,
       time: `${s.period.startTime} - ${s.period.endTime}`,
       period_name: s.period.name,
-      room: s.room || s.section?.name || 'Classroom',
+      room: s.room || null,
       subject_code: s.subject.code,
       subject_name: s.subject.name,
+      subject_type: s.subject.type || 'Theory',
+      cohort_id: s.cohortId,
       cohort_name: s.cohort?.name || s.section?.name || '',
+      section_name: s.section?.name || '',
       staff_name: s.staff ? `${s.staff.firstName} ${s.staff.lastName || ''}`.trim() : 'Faculty',
     }));
   }
