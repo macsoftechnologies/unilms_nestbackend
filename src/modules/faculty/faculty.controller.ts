@@ -96,13 +96,20 @@ export class FacultyController {
   ) {
     const tenantId = this.getTenantId(tenant, user);
     let resolvedDeptId = departmentId;
-    if (scope === 'hod' && !resolvedDeptId) {
-      const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
-      if (privs.isHOD && privs.departmentId) {
+    let resolvedStaffId = staffId;
+    const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
+
+    if (scope === 'hod') {
+      if (!resolvedDeptId && privs.isHOD && privs.departmentId) {
         resolvedDeptId = privs.departmentId;
       }
+    } else {
+      const role = (user?.role || '').toUpperCase();
+      if ((role === 'FACULTY' || scope === 'faculty') && !resolvedStaffId && privs.staffId) {
+        resolvedStaffId = privs.staffId;
+      }
     }
-    return this.facultyService.findAllocations(tenantId, { staffId, subjectId, departmentId: resolvedDeptId });
+    return this.facultyService.findAllocations(tenantId, { staffId: resolvedStaffId, subjectId, departmentId: resolvedDeptId });
   }
 
   private async resolveHodDepartmentScope(tenantId: string, user: any): Promise<string | null> {
@@ -314,7 +321,8 @@ export class FacultyController {
       }
       return this.facultyService.getTimetable(tenantId, { day });
     }
-    const targetStaffId = user?.staffId || staffId;
+    const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
+    const targetStaffId = staffId || privs.staffId || user?.staffId;
     return this.facultyService.getTimetable(tenantId, { staffId: targetStaffId, day });
   }
 

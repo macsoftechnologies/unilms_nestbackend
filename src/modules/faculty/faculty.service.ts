@@ -361,7 +361,7 @@ export class FacultyService {
     const syllabusDeliveryPct =
       plannedSessionsTotal > 0
         ? Number(((completedSessionsTotal / plannedSessionsTotal) * 100).toFixed(1))
-        : 65.5;
+        : 0.0;
 
     const defaultersCount = defaulters.filter((d) => d.isDefaulter).length;
 
@@ -1109,9 +1109,28 @@ export class FacultyService {
         { cohort: { program: { departmentId: query.departmentId } } },
       ];
     } else if (query?.staffId) {
-      where.staffId = query.staffId;
+      // Find timetable slots directly allocated to this faculty or for their assigned subjects
+      const allocs = await this.prisma.facultySubjectAllocation.findMany({
+        where: { tenantId, staffId: query.staffId },
+        select: { subjectId: true, sectionId: true },
+      }).catch(() => []);
+      const subIds = allocs.map((a) => a.subjectId).filter(Boolean) as string[];
+
+      if (subIds.length > 0) {
+        where.OR = [
+          { staffId: query.staffId },
+          { subjectId: { in: subIds } },
+        ];
+      } else {
+        where.staffId = query.staffId;
+      }
     }
-    if (query?.day && query.day !== 'All') where.day = query.day;
+
+    if (query?.day && query.day !== 'All') {
+      const cleanDay = query.day.trim();
+      const prefix = cleanDay.substring(0, 3);
+      where.day = { startsWith: prefix, mode: 'insensitive' };
+    }
 
     const slots = await this.prisma.timetableSlot.findMany({
       where,
@@ -1131,10 +1150,10 @@ export class FacultyService {
       periodNumber: s.period.periodNumber,
       time: `${s.period.startTime} - ${s.period.endTime}`,
       period_name: s.period.name,
-      room: s.room || 'LH-101',
+      room: s.room || s.section?.name || 'Classroom',
       subject_code: s.subject.code,
       subject_name: s.subject.name,
-      cohort_name: s.cohort?.name || '',
+      cohort_name: s.cohort?.name || s.section?.name || '',
       staff_name: s.staff ? `${s.staff.firstName} ${s.staff.lastName || ''}`.trim() : 'Faculty',
     }));
   }
