@@ -338,6 +338,18 @@ export class AcademicsController {
     return this.academicsService.createTimetablePeriod(tenantId, dto);
   }
 
+  @Put('timetable/periods/:id')
+  @ApiOperation({ summary: 'Update timetable period' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  async updateTimetablePeriod(
+    @CurrentTenant() tenant: Tenant,
+    @Param('id') id: string,
+    @Body() dto: any,
+  ) {
+    const tenantId = this.getTenantId(tenant);
+    return this.academicsService.updateTimetablePeriod(tenantId, id, dto);
+  }
+
   @Delete('timetable/periods/:id')
   @ApiOperation({ summary: 'Delete timetable period' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')

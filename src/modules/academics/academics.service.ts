@@ -1083,6 +1083,34 @@ export class AcademicsService {
     return created;
   }
 
+  async updateTimetablePeriod(tenantId: string, id: string, dto: any) {
+    const p = await this.prisma.timetablePeriod.findFirst({ where: { id, tenantId } });
+    if (!p) throw new NotFoundException('Period not found.');
+
+    const data: any = {};
+    if (dto.name !== undefined || dto.period_name !== undefined) data.name = dto.name || dto.period_name;
+    if (dto.periodNumber !== undefined) data.periodNumber = Number(dto.periodNumber);
+    if (dto.startTime !== undefined || dto.start_time !== undefined) data.startTime = dto.startTime || dto.start_time;
+    if (dto.endTime !== undefined || dto.end_time !== undefined) data.endTime = dto.endTime || dto.end_time;
+    if (dto.isBreak !== undefined || dto.is_break !== undefined) data.isBreak = Boolean(dto.isBreak ?? dto.is_break);
+
+    const updated = await this.prisma.timetablePeriod.update({
+      where: { id },
+      data,
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Timetable',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Timetable Period updated: ${updated.name} (${updated.startTime} - ${updated.endTime})`,
+    });
+
+    return updated;
+  }
+
   async deleteTimetablePeriod(tenantId: string, id: string) {
     const p = await this.prisma.timetablePeriod.findFirst({ where: { id, tenantId } });
     if (!p) throw new NotFoundException('Period not found.');
