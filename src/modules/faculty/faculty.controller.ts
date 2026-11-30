@@ -335,9 +335,13 @@ export class FacultyController {
     @CurrentUser() user: any,
     @Query('staffId') staffId?: string,
     @Query('status') status?: string,
+    @Query('all') all?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const targetStaffId = user?.staffId || staffId;
+    let targetStaffId = user?.staffId || staffId;
+    if (all === 'true' || all === '1' || user?.role === 'SUPER_ADMIN' || user?.role === 'CAMPUS_ADMIN') {
+      targetStaffId = staffId || undefined;
+    }
     return this.facultyService.findLeaves(tenantId, { staffId: targetStaffId, status });
   }
 
@@ -351,7 +355,7 @@ export class FacultyController {
   }
 
   @Patch('leaves/:id/status')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Update leave status (Approve / Reject)' })
   async updateLeaveStatus(
     @CurrentTenant() tenant: Tenant,
@@ -364,7 +368,7 @@ export class FacultyController {
   }
 
   @Delete('leaves/:id')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Cancel / delete leave application' })
   async deleteLeave(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
