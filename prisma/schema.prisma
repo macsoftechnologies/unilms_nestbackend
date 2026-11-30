@@ -64,6 +64,7 @@ model Tenant {
 
   createdAt           DateTime     @default(now())
   updatedAt           DateTime     @updatedAt
+  deletedAt           DateTime?    // Soft delete: set when a Super Admin moves the institution to trash
 
   plan                SubscriptionPlan @relation(fields: [planId], references: [id])
   users               User[]
@@ -175,6 +176,7 @@ model Tenant {
 
   @@index([code])
   @@index([domain])
+  @@index([deletedAt])
   @@map("tenants")
 }
 
@@ -405,6 +407,7 @@ model Cohort {
   coAttainments  CoAttainment[]
   timetableSlots TimetableSlot[]
   studyMaterials StudyMaterial[]
+  cbtQuizzes     CbtQuiz[]
 
   @@index([tenantId])
   @@index([programId])
@@ -2044,18 +2047,25 @@ model CbtExamSession {
   answersJson          String         @default("{}") @db.Text
   tabSwitchCount       Int            @default(0)
   status               String         @default("IN_PROGRESS") @db.VarChar(50) // IN_PROGRESS, SUBMITTED, TIMED_OUT
-  score                Decimal?       @db.Decimal(5, 2)
+  score                Decimal?       @db.Decimal(5, 2) // percentage 0-100
   totalQuestions       Int            @default(20)
   lastHeartbeat        DateTime       @default(now())
+  quizId               String?        @db.Uuid          // which quiz this attempt belongs to
+  submittedAt          DateTime?
+  marksObtained        Decimal?       @db.Decimal(7, 2)
+  maxMarks             Decimal?       @db.Decimal(7, 2)
+  passed               Boolean?
   createdAt            DateTime       @default(now())
   updatedAt            DateTime       @updatedAt
 
   tenant               Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   student              StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  quiz                 CbtQuiz?       @relation(fields: [quizId], references: [id], onDelete: SetNull)
 
   @@index([tenantId])
   @@index([studentId])
   @@index([status])
+  @@index([quizId])
   @@map("cbt_exam_sessions")
 }
 
@@ -2140,6 +2150,7 @@ model CbtQuiz {
   id              String            @id @default(uuid()) @db.Uuid
   tenantId        String            @db.Uuid
   subjectId       String?           @db.Uuid
+  cohortId        String?           @db.Uuid          // optional target batch; null = all students
   title           String            @db.VarChar(255)
   description     String?           @db.Text
   durationMinutes Int               @default(45)
@@ -2151,10 +2162,13 @@ model CbtQuiz {
 
   tenant          Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   subject         Subject?          @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+  cohort          Cohort?           @relation(fields: [cohortId], references: [id], onDelete: SetNull)
   questions       CbtQuizQuestion[]
+  sessions        CbtExamSession[]
 
   @@index([tenantId])
   @@index([subjectId])
+  @@index([cohortId])
   @@map("cbt_quizzes")
 }
 

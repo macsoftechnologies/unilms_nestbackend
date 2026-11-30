@@ -182,10 +182,9 @@ export class AuditService {
     }
 
     const roleUpper = String(user.role || '').toUpperCase().replace(/-/g, '_');
-    const emailLower = String(user.email || '').toLowerCase().trim();
 
     // Super Admin, primary tenant root, or JWT-verified full Org Admin
-    if (roleUpper === 'SUPER_ADMIN' || emailLower.startsWith('vorg@') || Boolean(user.isOrgAdmin)) {
+    if (roleUpper === 'SUPER_ADMIN' || Boolean(user.isOrgAdmin)) {
       return;
     }
 

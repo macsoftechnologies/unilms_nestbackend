@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
 import { Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
+import { assertStudentCapacity } from '../../common/subscription/subscription.policy';
 
 @Injectable()
 export class AdmissionsService {
@@ -293,6 +294,9 @@ export class AdmissionsService {
     if (!app) {
       throw new NotFoundException(`Application #${id} not found.`);
     }
+
+    // Subscription plan limit: block enrollment beyond the plan's maxStudents
+    await assertStudentCapacity(this.prisma, tenantId, 1);
 
     const count = await this.prisma.studentProfile.count({ where: { tenantId } });
     const rollNumber = dto?.rollNumber || `2026-STU-${String(count + 1).padStart(3, '0')}`;

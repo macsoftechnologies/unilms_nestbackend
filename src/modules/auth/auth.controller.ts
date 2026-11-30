@@ -68,6 +68,7 @@ export class AuthController {
   @ApiOperation({ summary: 'List all institutional users for tenant' })
   async getUsers(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
     const tenantId = this.getTenantId(tenant, user);
+    await this.authService.assertCanManageUsers(tenantId, user);
     return this.authService.getUsers(tenantId);
   }
 
@@ -76,6 +77,10 @@ export class AuthController {
   @ApiOperation({ summary: 'Create user credential' })
   async createUser(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() body: any) {
     const tenantId = this.getTenantId(tenant, user);
+    await this.authService.assertCanManageUsers(tenantId, user, {
+      newGroups: Array.isArray(body?.access_groups) ? body.access_groups : null,
+      newEmail: body?.email || null,
+    });
     return this.authService.createUser(tenantId, body);
   }
 
@@ -89,6 +94,11 @@ export class AuthController {
     @Body() body: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
+    await this.authService.assertCanManageUsers(tenantId, user, {
+      targetUserId: id,
+      newGroups: Array.isArray(body?.access_groups) ? body.access_groups : null,
+      newEmail: body?.email || null,
+    });
     return this.authService.updateUser(tenantId, id, body);
   }
 
@@ -101,6 +111,7 @@ export class AuthController {
     @Param('id') id: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
+    await this.authService.assertCanManageUsers(tenantId, user, { targetUserId: id });
     return this.authService.deleteUser(tenantId, id);
   }
 

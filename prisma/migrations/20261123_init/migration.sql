@@ -1,4 +1,4 @@
-﻿-- CreateEnum
+-- CreateEnum
 CREATE TYPE "Role" AS ENUM ('SUPER_ADMIN', 'CAMPUS_ADMIN', 'FACULTY', 'STUDENT', 'PARENT', 'CREATOR', 'SUPERVISOR');
 
 -- CreateEnum

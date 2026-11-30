@@ -54,6 +54,24 @@ async function main() {
 
   console.log('  ✔ Subscription Plans ready (Starter, Professional, Enterprise)');
 
+  // 1b. Platform master data: degree streams used by institutions when creating programs.
+  //     Editable later in Super Admin → Settings → Master Data. Existing values are never overwritten.
+  await prisma.platformSetting.upsert({
+    where: { key: 'degree_streams' },
+    update: {},
+    create: {
+      key: 'degree_streams',
+      value: [
+        { id: 'UG', code: 'UG', name: 'Undergraduate (UG)', examples: 'B.Pharm, B.Tech', defaultDuration: 4, active: true },
+        { id: 'Degree', code: 'Degree', name: 'General Degree', examples: 'B.Sc, B.Com, B.A, BBA', defaultDuration: 3, active: true },
+        { id: 'PG', code: 'PG', name: 'Postgraduate (PG)', examples: 'M.Pharm, M.Tech, MBA, MCA, M.Sc', defaultDuration: 2, active: true },
+        { id: 'PharmD', code: 'PharmD', name: 'Doctor of Pharmacy (Pharm.D)', examples: 'Clinical Pharmacy', defaultDuration: 6, active: true },
+        { id: 'Diploma', code: 'Diploma', name: 'Diploma / Polytechnic', examples: 'D.Pharm, Polytechnic', defaultDuration: 2, active: true },
+      ],
+    },
+  });
+  console.log('  ✔ Master data ready (degree streams)');
+
   // 2. Seed Initial Super Admin User
   const superAdminEmail = (process.env.SUPERADMIN_EMAIL || 'admin@superadmin.com').toLowerCase().trim();
   const superAdminPassword = process.env.SUPERADMIN_PASSWORD || 'password123';

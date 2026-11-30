@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { seedStandardAccessGroups } from '../../common/constants/standard-access-groups';
 import { STANDARD_PROGRAM_OUTCOMES, getStandardOutcomesForProgram } from '../obe/obe.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 
 @Injectable()
 export class AcademicsService {
@@ -560,7 +561,8 @@ export class AcademicsService {
         orderBy: { createdAt: 'desc' },
       });
       if (!cohort) {
-        const prog = await this.prisma.program.findUnique({ where: { id: dto.programId } });
+        const prog = await this.prisma.program.findFirst({ where: { id: dto.programId, tenantId } });
+        if (!prog) throw new NotFoundException('Program not found in your institution.');
         cohort = await this.prisma.cohort.create({
           data: {
             tenantId,
@@ -1193,7 +1195,20 @@ export class AcademicsService {
   }
 
   async saveTimetableSlot(tenantId: string, dto: any) {
+    // Every linked record must belong to this institution
+    await assertSameTenant(this.prisma, tenantId, [
+      ['timetablePeriod', dto.periodId, 'Period'],
+      ['cohort', dto.cohortId, 'Cohort'],
+      ['section', dto.sectionId, 'Section'],
+      ['subject', dto.subjectId, 'Subject'],
+      ['staffProfile', dto.staffId, 'Staff member'],
+    ]);
+
     if (dto.id) {
+      const existingSlot = await this.prisma.timetableSlot.findFirst({ where: { id: dto.id, tenantId } });
+      if (!existingSlot) {
+        throw new NotFoundException('Timetable slot not found in your institution.');
+      }
       const updated = await this.prisma.timetableSlot.update({
         where: { id: dto.id },
         data: {

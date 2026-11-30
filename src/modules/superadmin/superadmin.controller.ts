@@ -8,17 +8,22 @@ import {
   Param,
   Request,
   ParseIntPipe,
+  Query,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { SuperAdminService } from './superadmin.service';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { SubscriptionMonitorService } from '../../common/subscription/subscription-monitor.service';
 
 @ApiTags('Super Admin')
 @ApiBearerAuth()
 @Controller('superadmin')
 @Roles('SUPER_ADMIN')
 export class SuperAdminController {
-  constructor(private readonly superAdminService: SuperAdminService) {}
+  constructor(
+    private readonly superAdminService: SuperAdminService,
+    private readonly subscriptionMonitor: SubscriptionMonitorService,
+  ) {}
 
   // ==========================================
   // DASHBOARD
@@ -33,9 +38,9 @@ export class SuperAdminController {
   // TENANTS
   // ==========================================
   @Get('tenants')
-  @ApiOperation({ summary: 'List all onboarded tenant institutions' })
-  async getTenants() {
-    return this.superAdminService.getTenants();
+  @ApiOperation({ summary: 'List onboarded institutions (?deleted=true lists Trash)' })
+  async getTenants(@Query('deleted') deleted?: string) {
+    return this.superAdminService.getTenants({ deleted: deleted === 'true' });
   }
 
   @Get('tenants/:id')
@@ -57,9 +62,27 @@ export class SuperAdminController {
   }
 
   @Delete('tenants/:id')
-  @ApiOperation({ summary: 'Delete tenant institution' })
-  async deleteTenant(@Param('id') id: string) {
-    return this.superAdminService.deleteTenant(id);
+  @ApiOperation({ summary: 'Move institution to Trash (soft delete). Body: { confirmCode }' })
+  async deleteTenant(@Param('id') id: string, @Body() body: any) {
+    return this.superAdminService.deleteTenant(id, body?.confirmCode);
+  }
+
+  @Post('tenants/:id/restore')
+  @ApiOperation({ summary: 'Restore institution from Trash' })
+  async restoreTenant(@Param('id') id: string) {
+    return this.superAdminService.restoreTenant(id);
+  }
+
+  @Delete('tenants/:id/purge')
+  @ApiOperation({ summary: 'PERMANENTLY delete an institution already in Trash. Body: { confirmCode }' })
+  async purgeTenant(@Param('id') id: string, @Body() body: any) {
+    return this.superAdminService.purgeTenant(id, body?.confirmCode);
+  }
+
+  @Post('subscriptions/run-check')
+  @ApiOperation({ summary: 'Run the subscription expiry/reminder job now (normally runs every 6 hours)' })
+  async runSubscriptionCheck() {
+    return this.subscriptionMonitor.runOnce();
   }
 
   @Patch('tenants/:id/status')

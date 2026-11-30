@@ -7,9 +7,11 @@ import { AuditContextInterceptor } from './common/audit/audit-context.intercepto
 import { AuditModule } from './common/audit/audit.module';
 import { PrismaService } from './prisma/prisma.service';
 import { RedisModule } from './common/redis/redis.module';
+import { SubscriptionModule } from './common/subscription/subscription.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { TenantBindingGuard } from './common/guards/tenant-binding.guard';
 import { RolesGuard } from './common/guards/roles.guard';
+import { ModuleAccessGuard } from './common/guards/module-access.guard';
 import { AuthModule } from './modules/auth/auth.module';
 import { TenantsModule } from './modules/tenants/tenants.module';
 import { SuperAdminModule } from './modules/superadmin/superadmin.module';
@@ -42,6 +44,7 @@ import { PlacementsModule } from './modules/placements/placements.module';
     }),
     RedisModule,
     AuditModule,
+    SubscriptionModule,
     AuthModule,
     TenantsModule,
     SuperAdminModule,
@@ -83,6 +86,11 @@ import { PlacementsModule } from './modules/placements/placements.module';
     {
       provide: APP_GUARD,
       useClass: RolesGuard,
+    },
+    // 3b. Subscription module enforcement (LMS / OBE switched off for the institution)
+    {
+      provide: APP_GUARD,
+      useClass: ModuleAccessGuard,
     },
     // 4. Fourth: Populate Audit Request Context after Auth/Tenant Guards
     {

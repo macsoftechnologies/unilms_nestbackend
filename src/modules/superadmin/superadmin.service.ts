@@ -3,6 +3,13 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { Role, TenantStatus } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { seedStandardAccessGroups } from '../../common/constants/standard-access-groups';
+import {
+  DAY_MS,
+  evaluateTenantAccess,
+  getGraceDays,
+  invalidateGraceDaysCache,
+  invalidateTenantAccessCache,
+} from '../../common/subscription/subscription.policy';
 
 @Injectable()
 export class SuperAdminService {
@@ -12,14 +19,41 @@ export class SuperAdminService {
   // DASHBOARD TELEMETRY & STATS
   // ==========================================
   async getDashboardStats() {
-    const totalTenants = await this.prisma.tenant.count();
+    const notDeleted = { deletedAt: null };
+    const now = new Date();
+    const in30Days = new Date(now.getTime() + 30 * DAY_MS);
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const startOfYear = new Date(now.getFullYear(), 0, 1);
+
+    const totalTenants = await this.prisma.tenant.count({ where: notDeleted });
     const activeTenants = await this.prisma.tenant.count({
-      where: { status: TenantStatus.ACTIVE },
+      where: { ...notDeleted, status: TenantStatus.ACTIVE },
     });
     const suspendedTenants = await this.prisma.tenant.count({
-      where: { status: TenantStatus.SUSPENDED },
+      where: { ...notDeleted, status: TenantStatus.SUSPENDED },
     });
-    const totalUsers = await this.prisma.user.count();
+    const expiredTenants = await this.prisma.tenant.count({
+      where: { ...notDeleted, status: TenantStatus.EXPIRED },
+    });
+    const expiringSoon = await this.prisma.tenant.count({
+      where: { ...notDeleted, status: TenantStatus.ACTIVE, subscriptionEndDate: { gte: now, lte: in30Days } },
+    });
+    const inGracePeriod = await this.prisma.tenant.count({
+      where: { ...notDeleted, status: TenantStatus.ACTIVE, subscriptionEndDate: { lt: now } },
+    });
+    const deletedTenants = await this.prisma.tenant.count({ where: { deletedAt: { not: null } } });
+    const totalUsers = await this.prisma.user.count({ where: { tenant: notDeleted } });
+
+    const [revenueThisMonth, revenueThisYear] = await Promise.all([
+      this.prisma.payment.aggregate({
+        _sum: { amount: true },
+        where: { status: 'completed', createdAt: { gte: startOfMonth } },
+      }),
+      this.prisma.payment.aggregate({
+        _sum: { amount: true },
+        where: { status: 'completed', createdAt: { gte: startOfYear } },
+      }),
+    ]);
 
     const paymentsAggregate = await this.prisma.payment.aggregate({
       _sum: { amount: true },
@@ -30,6 +64,7 @@ export class SuperAdminService {
       : 0;
 
     const recentTenants = await this.prisma.tenant.findMany({
+      where: notDeleted,
       take: 5,
       orderBy: { createdAt: 'desc' },
       include: {
@@ -42,8 +77,14 @@ export class SuperAdminService {
       totalTenants,
       activeTenants,
       suspendedTenants,
+      expiredTenants,
+      expiringSoon,
+      inGracePeriod,
+      deletedTenants,
       totalUsers,
       totalRevenue,
+      revenueThisMonth: Number(revenueThisMonth._sum.amount || 0),
+      revenueThisYear: Number(revenueThisYear._sum.amount || 0),
       recentTenants,
     };
   }
@@ -51,15 +92,33 @@ export class SuperAdminService {
   // ==========================================
   // TENANTS MANAGEMENT (CRUD & STATUS & RENEW)
   // ==========================================
-  async getTenants() {
-    return this.prisma.tenant.findMany({
+  async getTenants(opts: { deleted?: boolean } = {}) {
+    const tenants = await this.prisma.tenant.findMany({
+      where: opts.deleted ? { deletedAt: { not: null } } : { deletedAt: null },
       include: {
         plan: true,
         _count: {
-          select: { users: true },
+          select: { users: true, studentProfiles: true },
         },
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy: opts.deleted ? { deletedAt: 'desc' } : { createdAt: 'desc' },
+    });
+
+    // Attach computed lifecycle info (grace period / days remaining) for the UI
+    const graceDays = await getGraceDays(this.prisma);
+    return tenants.map((t) => {
+      const access = evaluateTenantAccess(t, graceDays);
+      return {
+        ...t,
+        lifecycle: {
+          allowed: access.allowed,
+          code: access.code || null,
+          inGracePeriod: access.inGracePeriod,
+          daysRemaining: access.daysRemaining,
+          graceEndsAt: access.graceEndsAt,
+          graceDays,
+        },
+      };
     });
   }
 
@@ -110,7 +169,11 @@ export class SuperAdminService {
     });
 
     if (existing) {
-      throw new ConflictException(`Tenant with code "${code}" already exists.`);
+      throw new ConflictException(
+        existing.deletedAt
+          ? `Code "${code}" belongs to a deleted institution in Trash. Restore it, or permanently delete it first.`
+          : `Tenant with code "${code}" already exists.`,
+      );
     }
 
     const domain = dto.domain || `${code.toLowerCase()}.unilms.in`;
@@ -170,7 +233,7 @@ export class SuperAdminService {
           tenantId: tenant.id,
           invoiceId: `INV-${Date.now().toString().slice(-6)}-${code}`,
           amount: plan.price,
-          paymentMethod: dto.paymentMethod || 'Razorpay Online',
+          paymentMethod: dto.paymentMethod || 'Manual / Offline',
           status: 'completed',
         },
       });
@@ -217,6 +280,7 @@ export class SuperAdminService {
       data,
       include: { plan: true },
     });
+    invalidateTenantAccessCache(id);
 
     await this.prisma.activityLog.create({
       data: {
@@ -231,36 +295,119 @@ export class SuperAdminService {
     return updated;
   }
 
-  async deleteTenant(id: string) {
+  /**
+   * Soft delete: moves the institution to Trash. Users are blocked immediately,
+   * but ALL data is kept and the institution can be restored.
+   * Requires the Super Admin to type the institution code to confirm.
+   */
+  async deleteTenant(id: string, confirmCode?: string) {
     const tenant = await this.prisma.tenant.findUnique({
       where: { id },
-      include: { _count: { select: { users: true } } },
+      include: { _count: { select: { users: true, studentProfiles: true } } },
     });
 
     if (!tenant) {
       throw new NotFoundException(`Tenant ${id} not found.`);
     }
+    if (tenant.deletedAt) {
+      throw new ConflictException(`"${tenant.name}" is already in Trash.`);
+    }
+    if (!confirmCode || confirmCode.trim().toUpperCase() !== tenant.code.toUpperCase()) {
+      throw new BadRequestException(`To confirm, type the institution code "${tenant.code}" exactly.`);
+    }
 
-    await this.prisma.tenant.delete({
+    await this.prisma.tenant.update({
       where: { id },
+      data: { deletedAt: new Date() },
     });
+    invalidateTenantAccessCache(id);
 
     await this.prisma.activityLog.create({
       data: {
+        tenantId: tenant.id,
         user: 'Super Admin',
-        action: 'Tenant Deleted',
-        details: `Tenant "${tenant.name}" (${tenant.code}) was permanently deleted.`,
+        action: 'Tenant Moved to Trash',
+        details: `Tenant "${tenant.name}" (${tenant.code}) was moved to Trash (${tenant._count.users} users, ${tenant._count.studentProfiles} students). Access blocked; data retained and restorable.`,
         type: 'warning',
       },
     });
 
-    return { success: true, message: `Tenant "${tenant.name}" deleted successfully.` };
+    return {
+      success: true,
+      message: `"${tenant.name}" moved to Trash. Access is blocked; all data is kept and can be restored.`,
+    };
+  }
+
+  /** Restores an institution from Trash (previous status and subscription are kept). */
+  async restoreTenant(id: string) {
+    const tenant = await this.prisma.tenant.findUnique({ where: { id } });
+    if (!tenant) throw new NotFoundException(`Tenant ${id} not found.`);
+    if (!tenant.deletedAt) throw new ConflictException(`"${tenant.name}" is not in Trash.`);
+
+    const restored = await this.prisma.tenant.update({
+      where: { id },
+      data: { deletedAt: null },
+      include: { plan: true },
+    });
+    invalidateTenantAccessCache(id);
+
+    await this.prisma.activityLog.create({
+      data: {
+        tenantId: tenant.id,
+        user: 'Super Admin',
+        action: 'Tenant Restored',
+        details: `Tenant "${tenant.name}" (${tenant.code}) was restored from Trash.`,
+        type: 'success',
+      },
+    });
+    return restored;
+  }
+
+  /**
+   * PERMANENT delete. Only allowed for institutions already in Trash, and only
+   * with the typed institution code. Removes the institution and all its data.
+   */
+  async purgeTenant(id: string, confirmCode?: string) {
+    const tenant = await this.prisma.tenant.findUnique({ where: { id } });
+    if (!tenant) throw new NotFoundException(`Tenant ${id} not found.`);
+    if (!tenant.deletedAt) {
+      throw new ConflictException('Move the institution to Trash first. Permanent deletion is only allowed from Trash.');
+    }
+    if (!confirmCode || confirmCode.trim().toUpperCase() !== tenant.code.toUpperCase()) {
+      throw new BadRequestException(`To permanently delete, type the institution code "${tenant.code}" exactly.`);
+    }
+
+    await this.prisma.tenant.delete({ where: { id } });
+    invalidateTenantAccessCache(id);
+
+    await this.prisma.activityLog.create({
+      data: {
+        user: 'Super Admin',
+        action: 'Tenant Permanently Deleted',
+        details: `Tenant "${tenant.name}" (${tenant.code}) and all of its data were permanently deleted from Trash.`,
+        type: 'danger',
+      },
+    });
+
+    return { success: true, message: `"${tenant.name}" and all its data were permanently deleted.` };
   }
 
   async toggleTenantStatus(id: string) {
     const tenant = await this.prisma.tenant.findUnique({ where: { id } });
     if (!tenant) {
       throw new NotFoundException(`Tenant ${id} not found.`);
+    }
+    if (tenant.deletedAt) {
+      throw new ConflictException(`"${tenant.name}" is in Trash. Restore it first.`);
+    }
+    if (tenant.status === TenantStatus.EXPIRED) {
+      throw new ConflictException(`"${tenant.name}" subscription has expired. Use Renew to re-activate it.`);
+    }
+    if (tenant.status === TenantStatus.SUSPENDED) {
+      const access = evaluateTenantAccess({ ...tenant, status: 'ACTIVE' }, await getGraceDays(this.prisma));
+      if (!access.allowed && access.code === 'SUBSCRIPTION_EXPIRED') {
+        throw new ConflictException(`"${tenant.name}" subscription has expired. Use Renew instead of Activate.`);
+      }
     }
 
     const newStatus =
@@ -273,6 +420,7 @@ export class SuperAdminService {
       data: { status: newStatus },
       include: { plan: true },
     });
+    invalidateTenantAccessCache(id);
 
     await this.prisma.activityLog.create({
       data: {
@@ -295,6 +443,9 @@ export class SuperAdminService {
 
     if (!tenant) {
       throw new NotFoundException(`Tenant ${id} not found.`);
+    }
+    if (tenant.deletedAt) {
+      throw new ConflictException(`"${tenant.name}" is in Trash. Restore it before renewing.`);
     }
 
     const planId = dto.planId ? Number(dto.planId) : tenant.planId;
@@ -323,6 +474,7 @@ export class SuperAdminService {
       },
       include: { plan: true },
     });
+    invalidateTenantAccessCache(id);
 
     const paymentAmount = dto.amount ? Number(dto.amount) : Number(plan.price);
     const invoiceId = `INV-${Date.now().toString().slice(-6)}-${tenant.code}`;
@@ -782,6 +934,7 @@ export class SuperAdminService {
       create: { key, value },
       update: { value },
     });
+    if (key === 'general') invalidateGraceDaysCache();
     return upserted.value;
   }
 }

@@ -31,13 +31,14 @@ export class TenantMiddleware implements NestMiddleware {
 
     if (requestedCode) {
       try {
+        // Build the lookup explicitly (never put an `undefined` value inside OR,
+        // which Prisma may treat as "no condition" and match an arbitrary tenant).
+        const orConditions: any[] = [{ code: requestedCode }];
+        if (headerCode && /^[0-9a-f-]{36}$/i.test(headerCode)) {
+          orConditions.push({ id: headerCode });
+        }
         const tenant = await this.prisma.tenant.findFirst({
-          where: {
-            OR: [
-              { code: requestedCode },
-              { id: headerCode && headerCode.length === 36 ? headerCode : undefined },
-            ],
-          },
+          where: { OR: orConditions },
         });
 
         if (tenant) {

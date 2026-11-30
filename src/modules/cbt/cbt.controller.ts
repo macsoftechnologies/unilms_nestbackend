@@ -14,9 +14,11 @@ import { CurrentTenant } from '../../common/decorators/current-tenant.decorator'
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Tenant } from '@prisma/client';
+import { RequiresModule } from '../../common/decorators/requires-module.decorator';
 
 @ApiTags('Phase 8 & 11: CBT Exam Player Engine & Quiz Management')
 @ApiHeader({ name: 'X-Tenant-Code', description: 'Institution Identifier' })
+@RequiresModule('lms')
 @Controller('cbt')
 export class CbtController {
   constructor(private readonly cbtService: CbtService) {}
@@ -29,13 +31,11 @@ export class CbtController {
 
   // --- PLAYER SESSION ENDPOINTS ---
   @Post('start')
-  @ApiOperation({ summary: 'Initialize or resume CBT test session' })
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Start or resume the logged-in student\'s attempt at a quiz. Body: { quizId }' })
   async startOrResumeSession(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    if ((user?.role || '').toUpperCase() === 'STUDENT' && user?.studentId) {
-      dto.studentId = user.studentId;
-    }
-    return this.cbtService.startOrResumeSession(tenantId, dto);
+    return this.cbtService.startOrResumeSession(tenantId, { quizId: dto?.quizId }, user);
   }
 
   @Get('session/:id')
@@ -79,6 +79,14 @@ export class CbtController {
   async getQuizzes(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
     const tenantId = this.getTenantId(tenant, user);
     return this.cbtService.findAllQuizzes(tenantId, user);
+  }
+
+  @Get('quizzes/:id/results')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'All student attempts and scores for a quiz' })
+  async getQuizResults(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.cbtService.getQuizResults(tenantId, id);
   }
 
   @Get('quizzes/:id')

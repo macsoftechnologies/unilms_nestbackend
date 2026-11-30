@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
 import { Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
+import { assertStudentCapacity } from '../../common/subscription/subscription.policy';
 
 @Injectable()
 export class StudentsService {
@@ -90,6 +91,9 @@ export class StudentsService {
     if (existing) {
       throw new ConflictException(`Student with Roll Number '${rollNumber}' already exists in this institution.`);
     }
+
+    // Subscription plan limit: block new students beyond the plan's maxStudents
+    await assertStudentCapacity(this.prisma, tenantId, 1);
 
     // Optionally create User auth account for LMS student portal access
     let userId: string | null = null;

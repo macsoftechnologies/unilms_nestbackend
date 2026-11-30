@@ -1,12 +1,22 @@
 import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
+import { PrismaService } from '../../prisma/prisma.service';
+import {
+  assertTenantAccess,
+  evaluateTenantAccess,
+  getGraceDays,
+  loadTenantForAccess,
+} from '../subscription/subscription.policy';
 
 @Injectable()
 export class TenantBindingGuard implements CanActivate {
-  constructor(private readonly reflector: Reflector) { }
+  constructor(
+    private readonly reflector: Reflector,
+    private readonly prisma: PrismaService,
+  ) { }
 
-  canActivate(context: ExecutionContext): boolean {
+  async canActivate(context: ExecutionContext): Promise<boolean> {
     const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
       context.getHandler(),
       context.getClass(),
@@ -47,19 +57,26 @@ export class TenantBindingGuard implements CanActivate {
           `Cross-tenant token violation: authenticated tenant (${user.tenantCode || user.tenantId}) cannot access tenant context (${req.tenant.code || req.tenant.id}).`
         );
       }
-
-      // Suspended Tenant Protection (Real-time check)
-      if (req.tenant.status && req.tenant.status !== 'ACTIVE') {
-        throw new ForbiddenException(
-          `Institution account for "${req.tenant.name}" is currently ${req.tenant.status.toLowerCase()}. Access denied.`
-        );
-      }
     } else if (headerCode && user.tenantCode && headerCode !== user.tenantCode.toUpperCase()) {
       // Header tenant explicitly mismatches token tenant
       throw new ForbiddenException(
         `Cross-tenant token violation: token tenant code (${user.tenantCode}) does not match header X-Tenant-Code (${headerCode}).`
       );
     }
+
+    // Subscription / lifecycle enforcement (always against the token's own tenant):
+    // suspended, soft-deleted, or expired beyond the grace period => blocked.
+    const accessTenant = await loadTenantForAccess(this.prisma, user.tenantId);
+    if (!accessTenant) {
+      throw new ForbiddenException({
+        message: 'Institution account no longer exists. Please contact the platform administrator.',
+        error: 'TENANT_DELETED',
+      });
+    }
+    const graceDays = await getGraceDays(this.prisma);
+    const access = evaluateTenantAccess(accessTenant, graceDays);
+    assertTenantAccess(access);
+    req.tenantAccess = { ...access, tenant: accessTenant };
 
     // Enforce binding: ensure req.tenantId and req.tenantCode reflect the authenticated token
     req.tenantId = user.tenantId;

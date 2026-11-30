@@ -37,15 +37,29 @@ export class RolesGuard implements CanActivate {
     let userRole = String(user.role).toUpperCase().replace(/-/g, '_');
     if (userRole === 'ADMIN') userRole = 'CAMPUS_ADMIN';
 
-    // Super Admin or Organization Administrator has global override capability
-    if (userRole === 'SUPER_ADMIN' || userRole === 'CAMPUS_ADMIN' || Boolean(user.isOrgAdmin)) {
-      return true;
-    }
-
     const normalizedRequired = requiredRoles.map((r) => {
       const norm = String(r).toUpperCase().replace(/-/g, '_');
       return norm === 'ADMIN' ? 'CAMPUS_ADMIN' : norm;
     });
+
+    // Platform Super Admin can reach every role-restricted route.
+    if (userRole === 'SUPER_ADMIN') {
+      return true;
+    }
+
+    // Platform-only routes (every required role is SUPER_ADMIN) must NEVER be reachable
+    // by institution users, including organization administrators. Without this check,
+    // the org-admin override below would let any college admin call /superadmin/* APIs.
+    const isPlatformOnlyRoute = normalizedRequired.every((r) => r === 'SUPER_ADMIN');
+    if (isPlatformOnlyRoute) {
+      throw new ForbiddenException('Access denied: this action is restricted to platform Super Administrators.');
+    }
+
+    // Organization Administrator has override capability within their own institution
+    // (tenant isolation is enforced separately by TenantBindingGuard).
+    if (userRole === 'CAMPUS_ADMIN' || Boolean(user.isOrgAdmin)) {
+      return true;
+    }
 
     const hasRole = normalizedRequired.includes(userRole);
     if (!hasRole) {

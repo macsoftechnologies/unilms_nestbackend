@@ -1,4 +1,5 @@
-import { Injectable, UnauthorizedException, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, UnauthorizedException, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import { assertTenantAccess, evaluateTenantAccess, getGraceDays } from '../../common/subscription/subscription.policy';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -7,6 +8,31 @@ import { Role } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { seedStandardAccessGroups, STANDARD_ACCESS_GROUPS } from '../../common/constants/standard-access-groups';
 import { AuditService } from '../../common/audit/audit.service';
+
+/** Names of access groups that grant full institution (college) administrator rights. */
+export const ORG_ADMIN_GROUP_NAMES = ['admin / college administrator', 'college administrator', 'super admin'];
+/** Access group allowed to manage (non-admin) user accounts. */
+export const USER_MANAGER_GROUP_NAME = 'it systems & user security desk';
+
+export function groupsGrantOrgAdmin(groups: any[] | null | undefined): boolean {
+  return (groups || []).some((g: any) =>
+    ORG_ADMIN_GROUP_NAMES.includes(String(typeof g === 'string' ? g : g?.name || '').trim().toLowerCase()),
+  );
+}
+
+/**
+ * The institution's primary administrator is the account created for it at provisioning:
+ * role CAMPUS_ADMIN and email equal to the institution's registered admin email.
+ * (Replaces the old rule that treated ANY email starting with "vorg@" as an admin.)
+ */
+export function isPrimaryInstitutionAdmin(
+  user: { role?: any; email?: string | null } | null | undefined,
+  tenant: { adminEmail?: string | null } | null | undefined,
+): boolean {
+  const adminEmail = String(tenant?.adminEmail || '').trim().toLowerCase();
+  const email = String(user?.email || '').trim().toLowerCase();
+  return Boolean(adminEmail) && email === adminEmail && String(user?.role || '').toUpperCase() === 'CAMPUS_ADMIN';
+}
 
 @Injectable()
 export class AuthService {
@@ -39,9 +65,9 @@ export class AuthService {
       throw new UnauthorizedException(`Institution code "${orgCode}" does not exist.`);
     }
 
-    if (tenant.status !== 'ACTIVE') {
-      throw new UnauthorizedException(`Institution account for "${tenant.name}" is currently ${tenant.status.toLowerCase()}. Please contact administrator.`);
-    }
+    // Lifecycle / subscription check: suspended, deleted, or expired beyond grace => no login
+    const tenantAccess = evaluateTenantAccess(tenant, await getGraceDays(this.prisma));
+    assertTenantAccess(tenantAccess);
 
     // 2. Resolve User within Tenant
     let user = await this.prisma.user.findFirst({
@@ -60,43 +86,9 @@ export class AuthService {
       },
     });
 
-    // Self-healing: if user account does not exist, check if student profile exists without User record
-    if (!user) {
-      const stProfile = await this.prisma.studentProfile.findFirst({
-        where: {
-          tenantId: tenant.id,
-          OR: [
-            { rollNumber: dto.identifier.trim() },
-            { email: dto.identifier.trim().toLowerCase() },
-            { phone: dto.identifier.trim() },
-          ],
-        },
-      });
-
-      if (stProfile) {
-        const passwordHash = await bcrypt.hash('Password@123', 10);
-        user = await this.prisma.user.create({
-          data: {
-            tenantId: tenant.id,
-            role: Role.STUDENT,
-            name: `${stProfile.firstName} ${stProfile.lastName || ''}`.trim(),
-            email: stProfile.email || `${stProfile.rollNumber.toLowerCase()}@campus.edu`,
-            passwordHash,
-            phone: stProfile.phone,
-            rollNumber: stProfile.rollNumber,
-            semester: String(stProfile.currentSemester || 1),
-          },
-          include: {
-            studentProfile: true,
-            staffProfile: true,
-          },
-        });
-        await this.prisma.studentProfile.update({
-          where: { id: stProfile.id },
-          data: { userId: user.id },
-        });
-      }
-    }
+    // NOTE: accounts are never auto-created at login. A student record without a login
+    // account must be given one by the institution (Students / Users), so nobody can
+    // sign in as a student just by knowing a roll number and a default password.
 
     if (!user) {
       throw new UnauthorizedException('Invalid user identifier for this institution.');
@@ -124,7 +116,7 @@ export class AuthService {
     } catch {}
 
     // Check if user is the primary college administrator or has the full Admin access group
-    const isPrimaryAdmin = user.email?.toLowerCase().startsWith('vorg@');
+    const isPrimaryAdmin = isPrimaryInstitutionAdmin(user, tenant);
     const hasAdminGroup = userGroups.some(g => {
       const str = (typeof g === 'string' ? g : '').toLowerCase().trim();
       return str === 'admin / college administrator' || str === 'college administrator' || str === 'super admin';
@@ -269,6 +261,13 @@ export class AuthService {
         throw new UnauthorizedException('User account is inactive or revoked.');
       }
 
+      // Do not mint new access tokens for institutions that are suspended, deleted or expired
+      const refreshTenant = await this.prisma.tenant.findUnique({ where: { id: user.tenantId } });
+      if (!refreshTenant) {
+        throw new UnauthorizedException('Institution account no longer exists.');
+      }
+      assertTenantAccess(evaluateTenantAccess(refreshTenant, await getGraceDays(this.prisma)));
+
       const studentId = user.studentProfile?.id || decoded.studentId;
       const staffId = user.staffProfile?.id || decoded.staffId;
 
@@ -368,6 +367,10 @@ export class AuthService {
   }
 
   async getUsers(tenantId: string) {
+    const tenantRecord = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+      select: { adminEmail: true },
+    });
     // Ensure all existing staff profiles are linked to a User account for IT governance
     try {
       const unlinkedStaff = await this.prisma.staffProfile.findMany({
@@ -488,11 +491,10 @@ export class AuthService {
         u.studentProfile?.rollNumber;
 
       const des = (u.designation || u.staffProfile?.designation || '').toLowerCase();
-      const emailLower = (u.email || '').toLowerCase();
 
       let groups = groupsMap.get(u.id);
       if (!groups || groups.length === 0) {
-        if (emailLower.startsWith('vorg@') || des.includes('college admin') || des.includes('principal') || des.includes('director')) {
+        if (isPrimaryInstitutionAdmin(u, tenantRecord) || des.includes('college admin') || des.includes('principal') || des.includes('director')) {
           groups = ['Admin / College Administrator'];
         } else if (des.includes('it') || des.includes('system') || des.includes('network') || des.includes('helpdesk')) {
           groups = ['IT Systems & User Security Desk'];
@@ -529,7 +531,7 @@ export class AuthService {
         const str = (typeof g === 'string' ? g : g?.name || '').trim().toLowerCase();
         return str === 'admin / college administrator' || str === 'college administrator' || str === 'super admin';
       });
-      const isPrimaryAdmin = emailLower.startsWith('vorg@');
+      const isPrimaryAdmin = isPrimaryInstitutionAdmin(u, tenantRecord);
       const isFullAdmin = isPrimaryAdmin || hasAdminGroup;
 
       let computedRole = 'staff';
@@ -928,5 +930,51 @@ export class AuthService {
       created_at: 'System Default',
     }));
   }
-}
 
+  /**
+   * Who may create / edit / delete user accounts and assign access groups:
+   *  - Super Admin and full institution admins: everything.
+   *  - "IT Systems & User Security Desk" staff: non-admin accounts only, and they may not
+   *    grant the admin group or change their own access.
+   *  - Everyone else: no.
+   */
+  async assertCanManageUsers(
+    tenantId: string,
+    actor: any,
+    opts: { targetUserId?: string; newGroups?: any[] | null; newEmail?: string | null } = {},
+  ): Promise<void> {
+    const role = String(actor?.role || '').toUpperCase().replace(/-/g, '_');
+    if (role === 'SUPER_ADMIN' || actor?.isOrgAdmin) return;
+
+    const actorGroups: any[] = Array.isArray(actor?.accessGroups) ? actor.accessGroups : [];
+    const isUserManager = actorGroups.some(
+      (g: any) => String(typeof g === 'string' ? g : g?.name || '').trim().toLowerCase() === USER_MANAGER_GROUP_NAME,
+    );
+    if (!isUserManager) {
+      throw new ForbiddenException('Only institution administrators or the IT & User Security desk can manage user accounts.');
+    }
+    if (opts.newGroups && groupsGrantOrgAdmin(opts.newGroups)) {
+      throw new ForbiddenException('Only an institution administrator can grant administrator access.');
+    }
+    if (opts.newEmail) {
+      const t = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { adminEmail: true } });
+      if (t?.adminEmail && String(opts.newEmail).trim().toLowerCase() === t.adminEmail.trim().toLowerCase()) {
+        throw new ForbiddenException('This email is reserved for the institution administrator account.');
+      }
+    }
+    if (opts.targetUserId) {
+      if (opts.targetUserId === (actor?.id || actor?.userId) && opts.newGroups) {
+        throw new ForbiddenException('You cannot change your own access groups.');
+      }
+      const [target, tenant, setting] = await Promise.all([
+        this.prisma.user.findFirst({ where: { id: opts.targetUserId, tenantId }, select: { role: true, email: true } }),
+        this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { adminEmail: true } }),
+        this.prisma.platformSetting.findUnique({ where: { key: `${tenantId}:user_access_group:${opts.targetUserId}` } }),
+      ]);
+      const targetGroups = Array.isArray(setting?.value) ? (setting!.value as any[]) : [];
+      if (target && (isPrimaryInstitutionAdmin(target, tenant) || groupsGrantOrgAdmin(targetGroups))) {
+        throw new ForbiddenException('Only an institution administrator can modify an administrator account.');
+      }
+    }
+  }
+}

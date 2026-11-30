@@ -23,16 +23,16 @@ export class TenantsService {
     }
 
     // Direct match
-    let tenant = await this.prisma.tenant.findUnique({
-      where: { domain: domain.toLowerCase() },
+    let tenant = await this.prisma.tenant.findFirst({
+      where: { domain: domain.toLowerCase(), deletedAt: null },
       include: { plan: true },
     });
 
     // Subdomain extraction fallback (e.g. ait.unilms.in -> code AIT)
     if (!tenant && domain.includes('.')) {
       const sub = domain.split('.')[0].toUpperCase();
-      tenant = await this.prisma.tenant.findUnique({
-        where: { code: sub },
+      tenant = await this.prisma.tenant.findFirst({
+        where: { code: sub, deletedAt: null },
         include: { plan: true },
       });
     }
@@ -48,7 +48,7 @@ export class TenantsService {
   async searchTenants(query?: string) {
     if (!query) {
       return this.prisma.tenant.findMany({
-        where: { status: 'ACTIVE' },
+        where: { status: 'ACTIVE', deletedAt: null },
         select: {
           id: true,
           code: true,
@@ -67,6 +67,7 @@ export class TenantsService {
     return this.prisma.tenant.findMany({
       where: {
         status: 'ACTIVE',
+        deletedAt: null,
         OR: [
           { name: { contains: query, mode: 'insensitive' } },
           { code: { contains: query, mode: 'insensitive' } },
@@ -97,10 +98,11 @@ export class TenantsService {
 
     const tenant = await this.prisma.tenant.findFirst({
       where: {
-        OR: [
-          { code: tenantCodeOrId.toUpperCase() },
-          { id: tenantCodeOrId.length === 36 ? tenantCodeOrId : undefined },
-        ],
+        deletedAt: null,
+        // Explicit conditions only (no `undefined` inside OR, which could match any tenant)
+        OR: /^[0-9a-f-]{36}$/i.test(tenantCodeOrId)
+          ? [{ code: tenantCodeOrId.toUpperCase() }, { id: tenantCodeOrId }]
+          : [{ code: tenantCodeOrId.toUpperCase() }],
       },
       select: {
         id: true,
@@ -153,8 +155,8 @@ export class TenantsService {
 
     const updateData: any = {};
     if (dto.name) updateData.name = dto.name;
-    if (dto.code) updateData.code = dto.code;
-    if (dto.domain) updateData.domain = dto.domain;
+    // Institution code and domain identify the tenant for logins and routing; only the
+    // platform Super Admin may change them (Super Admin → Organizations → Edit).
     if (dto.logo_url || dto.logoUrl) updateData.logoUrl = dto.logo_url || dto.logoUrl;
     if (dto.contact_email || dto.contactEmail || dto.adminEmail) {
       updateData.adminEmail = dto.contact_email || dto.contactEmail || dto.adminEmail;
@@ -193,6 +195,48 @@ export class TenantsService {
       ...updated,
       ...collegeDetails,
     };
+  }
+
+  /** Subscription summary for the logged-in institution (used for renewal banners). */
+  async getSubscriptionSummary(tenantId: string, access: any) {
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+      select: {
+        name: true,
+        code: true,
+        status: true,
+        subscriptionEndDate: true,
+        lmsEnabled: true,
+        cmsEnabled: true,
+        obeEnabled: true,
+        plan: { select: { name: true, maxStudents: true, durationMonths: true } },
+        _count: { select: { studentProfiles: true } },
+      },
+    });
+    if (!tenant) throw new NotFoundException('Institution not found.');
+    return {
+      name: tenant.name,
+      code: tenant.code,
+      status: tenant.status,
+      planName: tenant.plan?.name || null,
+      maxStudents: tenant.plan?.maxStudents ?? null,
+      studentCount: tenant._count?.studentProfiles ?? 0,
+      subscriptionEndDate: tenant.subscriptionEndDate,
+      daysRemaining: access?.daysRemaining ?? null,
+      inGracePeriod: Boolean(access?.inGracePeriod),
+      graceEndsAt: access?.graceEndsAt ?? null,
+      modules: { lms: tenant.lmsEnabled, cms: tenant.cmsEnabled, obe: tenant.obeEnabled },
+    };
+  }
+
+  /** Platform-wide master data (Super Admin → Settings → Master Data). Read-only for institutions. */
+  async getPlatformMasterData(key: string) {
+    const allowed = ['degree_streams'];
+    if (!allowed.includes(key)) {
+      throw new NotFoundException(`Master data "${key}" is not available.`);
+    }
+    const record = await this.prisma.platformSetting.findUnique({ where: { key } });
+    return record?.value ?? [];
   }
 
   async getTenantSetting(tenantId: string, key: string) {

@@ -2,6 +2,7 @@ import { Injectable, NotFoundException, BadRequestException, Optional } from '@n
 import { PrismaService } from '../../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 
 @Injectable()
 export class AccountsService {
@@ -674,6 +675,12 @@ export class AccountsService {
 
     const headId = dto.headId || dto.head_id || null;
     const bankAccountId = dto.bankAccountId || dto.bank_account_id || null;
+
+    // Account head and bank account must belong to this institution
+    await assertSameTenant(this.prisma, tenantId, [
+      ['accountHead', headId, 'Account head'],
+      ['bankAccount', bankAccountId, 'Bank account'],
+    ]);
 
     // Execute atomic creation & bank balance adjustment
     const created = await this.prisma.$transaction(async (tx) => {

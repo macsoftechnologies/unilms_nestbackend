@@ -15,9 +15,11 @@ import { CurrentTenant } from '../../common/decorators/current-tenant.decorator'
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Tenant } from '@prisma/client';
+import { RequiresModule } from '../../common/decorators/requires-module.decorator';
 
 @ApiTags('Outcome-Based Education (OBE)')
 @ApiHeader({ name: 'X-Tenant-Code', description: 'Institution Identifier' })
+@RequiresModule('obe')
 @Controller('obe')
 export class ObeController {
   constructor(private readonly obeService: ObeService) {}
