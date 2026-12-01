@@ -390,6 +390,7 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRequirement> = {
   'POST studio/courses/:id/reopen': need('lms_courses'),
 
   // ---------- In-app notifications ----------
+  'GET notifications/broadcasts': need('corr_send'),
   'POST notifications': need('corr_send'),
 
   // ---------- OBE ----------

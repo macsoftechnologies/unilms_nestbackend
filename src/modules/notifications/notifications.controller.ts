@@ -28,7 +28,7 @@ export class NotificationsController {
   }
 
   @Get()
-  @ApiOperation({ summary: 'Smart Polling Endpoint: Poll notifications (supports ?unread=true)' })
+  @ApiOperation({ summary: 'Smart Polling Endpoint: Poll own notifications (supports ?unread=true)' })
   async findNotifications(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
@@ -36,43 +36,47 @@ export class NotificationsController {
   ) {
     const isUnread = unread === 'true';
     const tenantId = this.getTenantId(tenant, user);
-    const role = (user?.role || '').toUpperCase();
-    const effectiveUserId = (role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN') ? undefined : user?.id;
-    return this.notificationsService.findNotifications(tenantId, effectiveUserId, isUnread);
+    return this.notificationsService.findNotifications(tenantId, user?.id, isUnread);
+  }
+
+  @Get('broadcasts')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List correspondence broadcast history for the college' })
+  async findBroadcasts(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.notificationsService.findBroadcasts(tenantId);
   }
 
   @Patch(':id/read')
-  @ApiOperation({ summary: 'Mark notification as read' })
+  @ApiOperation({ summary: 'Mark own notification as read' })
   async markAsRead(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Param('id') id: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.notificationsService.markAsRead(tenantId, id);
+    return this.notificationsService.markAsRead(tenantId, id, user?.id);
   }
 
   @Patch('mark-all-read')
-  @ApiOperation({ summary: 'Mark all notifications as read for tenant' })
+  @ApiOperation({ summary: 'Mark all own notifications as read' })
   async markAllRead(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const role = (user?.role || '').toUpperCase();
-    const effectiveUserId = (role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN') ? undefined : user?.id;
-    return this.notificationsService.markAllRead(tenantId, effectiveUserId);
+    return this.notificationsService.markAllRead(tenantId, user?.id);
   }
 
   @Post()
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
-  @ApiOperation({ summary: 'Dispatch new system notification' })
+  @ApiOperation({ summary: 'Dispatch new in-app notification or scoped broadcast' })
   async createNotification(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Body() dto: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.notificationsService.createNotification(tenantId, dto);
+    return this.notificationsService.createNotification(tenantId, dto, user);
   }
 }

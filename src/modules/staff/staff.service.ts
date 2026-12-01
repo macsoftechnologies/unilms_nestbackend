@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
 import * as crypto from 'crypto';
@@ -97,7 +97,30 @@ export class StaffService {
     return staff;
   }
 
-  async create(tenantId: string, dto: any) {
+  private async assertCanManageStaffLogin(tenantId: string, targetUserId: string, actor?: any) {
+    const actorBaseRole = String(actor?.baseRole || actor?.role || '')
+      .toUpperCase()
+      .replace(/-/g, '_');
+    const actorIsRealAdmin =
+      (actorBaseRole === 'CAMPUS_ADMIN' || actorBaseRole === 'SUPER_ADMIN') && !actor?.actingAsAdmin;
+    if (actorIsRealAdmin) return;
+
+    const target = await this.prisma.user.findFirst({
+      where: { id: targetUserId, tenantId },
+      select: { id: true, role: true },
+    });
+    if (!target) return;
+
+    if (target.role === Role.CAMPUS_ADMIN || target.role === Role.SUPER_ADMIN) {
+      throw new ForbiddenException('Only a campus administrator can create or reset an administrator login.');
+    }
+    const ctx = await this.access.getContext(tenantId, target.id).catch(() => null);
+    if (ctx?.isOrgAdmin) {
+      throw new ForbiddenException('Only a campus administrator can create or reset an administrator login.');
+    }
+  }
+
+  async create(tenantId: string, dto: any, actor?: any) {
     const employeeCode = dto.employeeCode || dto.employee_code;
     const firstName = dto.firstName || dto.first_name;
     const lastName = dto.lastName || dto.last_name || null;
@@ -166,6 +189,7 @@ export class StaffService {
     });
 
     if (existingUser) {
+      await this.assertCanManageStaffLogin(tenantId, existingUser.id, actor);
       if (existingUser.staffProfile) {
         throw new ConflictException(`A staff login already exists for email '${email}' or employee code '${employeeCode}'.`);
       }
@@ -252,7 +276,7 @@ export class StaffService {
     };
   }
 
-  async resetStaffPassword(tenantId: string, staffId: string) {
+  async resetStaffPassword(tenantId: string, staffId: string, actor?: any) {
     const staff = await this.prisma.staffProfile.findFirst({
       where: { id: staffId, tenantId },
     });
@@ -263,6 +287,10 @@ export class StaffService {
     const staffTypeLower = (staff.staffType || 'Teaching').toLowerCase();
     const isTeaching = staffTypeLower === 'teaching' || staffTypeLower === 'faculty';
     const userRole: Role = isTeaching ? Role.FACULTY : Role.STAFF;
+
+    if (staff.userId) {
+      await this.assertCanManageStaffLogin(tenantId, staff.userId, actor);
+    }
 
     await this.prisma.$transaction(async (tx) => {
       if (staff.userId) {
@@ -279,6 +307,7 @@ export class StaffService {
           include: { staffProfile: { select: { id: true } } },
         });
         if (emailOwner) {
+          await this.assertCanManageStaffLogin(tenantId, emailOwner.id, actor);
           if (emailOwner.staffProfile || (emailOwner.role !== Role.FACULTY && emailOwner.role !== Role.STAFF)) {
             throw new ConflictException(`Email '${staff.email}' is already used by another account.`);
           }
@@ -299,6 +328,7 @@ export class StaffService {
         include: { staffProfile: { select: { id: true } } },
       });
       if (codeOwner) {
+        await this.assertCanManageStaffLogin(tenantId, codeOwner.id, actor);
         if (codeOwner.staffProfile || (codeOwner.role !== Role.FACULTY && codeOwner.role !== Role.STAFF)) {
           throw new ConflictException(`Employee code '${staff.employeeCode}' is already linked to another login.`);
         }

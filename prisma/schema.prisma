@@ -71,7 +71,8 @@ model Tenant {
   users               User[]
   activityLogs        ActivityLog[]
   payments            Payment[]
-  notifications       Notification[]
+  notifications         Notification[]
+  notificationBroadcasts NotificationBroadcast[]
   departments         Department[]
   programs            Program[]
   academicYears       AcademicYear[]
@@ -294,20 +295,42 @@ model Payment {
 }
 
 model Notification {
-  id        String   @id @default(uuid()) @db.Uuid
-  tenantId  String   @db.Uuid
-  userId    String   @db.Uuid
-  title     String   @db.VarChar(255)
-  message   String   @db.Text
-  isRead    Boolean  @default(false)
-  type      String   @default("info") @db.VarChar(50)
-  createdAt DateTime @default(now())
+  id          String                 @id @default(uuid()) @db.Uuid
+  tenantId    String                 @db.Uuid
+  userId      String                 @db.Uuid
+  broadcastId String?                @db.Uuid
+  title       String                 @db.VarChar(255)
+  message     String                 @db.Text
+  isRead      Boolean                @default(false)
+  type        String                 @default("info") @db.VarChar(50)
+  createdAt   DateTime               @default(now())
 
-  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant      Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user        User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  broadcast   NotificationBroadcast? @relation(fields: [broadcastId], references: [id], onDelete: SetNull)
 
   @@index([tenantId, userId, isRead])
+  @@index([broadcastId])
   @@map("notifications")
+}
+
+model NotificationBroadcast {
+  id           String         @id @default(uuid()) @db.Uuid
+  tenantId     String         @db.Uuid
+  title        String         @db.VarChar(255)
+  message      String         @db.Text
+  audience     String         @db.VarChar(50)
+  targetLabel  String?        @db.VarChar(255)
+  senderUserId String?        @db.Uuid
+  senderName   String?        @db.VarChar(255)
+  sentCount    Int            @default(0)
+  createdAt    DateTime       @default(now())
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  notifications Notification[]
+
+  @@index([tenantId, createdAt])
+  @@map("notification_broadcasts")
 }
 
 // ==========================================

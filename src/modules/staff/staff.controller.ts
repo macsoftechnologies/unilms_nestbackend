@@ -44,7 +44,7 @@ export class StaffController {
   @ApiOperation({ summary: 'Create new staff employee profile' })
   async createStaff(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.staffService.create(tenantId, dto);
+    return this.staffService.create(tenantId, dto, user);
   }
 
   @Post('bulk-import')
@@ -177,7 +177,7 @@ export class StaffController {
   @ApiOperation({ summary: 'Issue a one-time login password for a staff member' })
   async resetStaffPassword(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.staffService.resetStaffPassword(tenantId, id);
+    return this.staffService.resetStaffPassword(tenantId, id, user);
   }
 
   @Delete(':id')
