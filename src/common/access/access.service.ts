@@ -54,6 +54,15 @@ export class AccessService implements OnModuleInit {
 
   constructor(private readonly prisma: PrismaService) {}
 
+  /** Platform content creator account exists and is active. */
+  async isCreatorActive(creatorId: string): Promise<boolean> {
+    if (!creatorId) return false;
+    const c = await this.prisma.contentCreator
+      .findUnique({ where: { id: creatorId }, select: { status: true } })
+      .catch(() => null);
+    return Boolean(c && String(c.status).toLowerCase() === 'active');
+  }
+
   async onModuleInit() {
     try {
       await this.migrateLegacyOnce();

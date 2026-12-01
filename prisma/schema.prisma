@@ -187,6 +187,7 @@ model Tenant {
   internshipSupervisorTokens InternshipSupervisorToken[]
   lmsLessonProgress          LmsLessonProgress[]
   lmsCourseLicenses          LmsCourseLicense[]
+  contentCreators            ContentCreator[]
   auditLogs                  AuditLog[]
 
   @@index([code])
@@ -2154,7 +2155,8 @@ model LessonPlan {
 
 model LmsCourse {
   id           String                @id @default(uuid()) @db.Uuid
-  tenantId     String                @db.Uuid
+  // Owner college. Empty for platform courses written by content creators (reach colleges through licences).
+  tenantId     String?               @db.Uuid
   title        String                @db.VarChar(255)
   slug         String                @db.VarChar(255)
   description  String                @db.Text
@@ -2163,11 +2165,20 @@ model LmsCourse {
   thumbnail    String?               @db.VarChar(500)
   instructorId String?               @db.Uuid
   isPublished  Boolean               @default(false)
+  // Authoring: a platform creator or a college user (faculty / admin)
+  creatorId    String?               @db.Uuid
+  authorUserId String?               @db.Uuid
+  status       String                @default("Draft") @db.VarChar(30) // Draft, In review, Changes requested, Published, Archived
+  reviewNote   String?               @db.Text
+  submittedAt  DateTime?
+  reviewedAt   DateTime?
+  publishedAt  DateTime?
   createdAt    DateTime              @default(now())
   updatedAt    DateTime              @updatedAt
 
-  tenant       Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant       Tenant?               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   instructor   StaffProfile?         @relation(fields: [instructorId], references: [id], onDelete: SetNull)
+  creator      ContentCreator?       @relation(fields: [creatorId], references: [id], onDelete: SetNull)
   modules      LmsCourseModule[]
   enrollments  LmsCourseEnrollment[]
   licenses     LmsCourseLicense[]
@@ -2176,19 +2187,21 @@ model LmsCourse {
   @@unique([tenantId, slug])
   @@index([tenantId])
   @@index([category])
+  @@index([creatorId])
+  @@index([status])
   @@map("lms_courses")
 }
 
 model LmsCourseModule {
   id        String            @id @default(uuid()) @db.Uuid
-  tenantId  String            @db.Uuid
+  tenantId  String?           @db.Uuid
   courseId  String            @db.Uuid
   title     String            @db.VarChar(255)
   order     Int               @default(1)
   createdAt DateTime          @default(now())
   updatedAt DateTime          @updatedAt
 
-  tenant    Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant    Tenant?           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   course    LmsCourse         @relation(fields: [courseId], references: [id], onDelete: Cascade)
   lessons   LmsCourseLesson[]
 
@@ -2199,11 +2212,14 @@ model LmsCourseModule {
 
 model LmsCourseLesson {
   id              String          @id @default(uuid()) @db.Uuid
-  tenantId        String          @db.Uuid
+  tenantId        String?         @db.Uuid
   moduleId        String          @db.Uuid
   title           String          @db.VarChar(255)
   contentType     String          @default("VIDEO") @db.VarChar(50) // VIDEO, ARTICLE, QUIZ, ATTACHMENT
-  videoUrl        String?         @db.VarChar(500)
+  videoUrl        String?         @db.VarChar(500) // embeddable player URL, built from provider + ref
+  videoProvider   String?         @db.VarChar(20)  // youtube | vimeo
+  videoRef        String?         @db.VarChar(100) // provider's video id
+  durationSec     Int?
   durationMinutes Int             @default(10)
   textContent     String?         @db.Text
   quizJson        Json?
@@ -2211,7 +2227,7 @@ model LmsCourseLesson {
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
 
-  tenant          Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant          Tenant?         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   module          LmsCourseModule @relation(fields: [moduleId], references: [id], onDelete: Cascade)
   progress        LmsLessonProgress[]
 
@@ -2925,8 +2941,22 @@ model AuditLog {
   @@map("audit_logs")
 }
 
+// Platform course authors. Not tied to a college unless the Super Admin assigns one.
+model ContentCreator {
+  id           String      @id @default(uuid()) @db.Uuid
+  name         String      @db.VarChar(255)
+  email        String      @unique @db.VarChar(255)
+  passwordHash String      @db.VarChar(255)
+  phone        String?     @db.VarChar(50)
+  bio          String?     @db.Text
+  status       String      @default("active") @db.VarChar(50)
+  tenantId     String?     @db.Uuid
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
 
+  tenant       Tenant?     @relation(fields: [tenantId], references: [id], onDelete: SetNull)
+  courses      LmsCourse[]
 
-
-
-
+  @@index([tenantId])
+  @@map("content_creators")
+}

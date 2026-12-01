@@ -34,6 +34,14 @@ export class LmsController {
     return id;
   }
 
+  /** Publishing directly is for college administrators; faculty submit through the course studio review. */
+  private assertMayPublish(user: any, dto: any) {
+    if (dto?.isPublished === undefined) return;
+    const base = String(user?.baseRole || user?.role || '').toUpperCase();
+    const isAdmin = base === 'CAMPUS_ADMIN' || base === 'SUPER_ADMIN' || Boolean(user?.isOrgAdmin) || Boolean(user?.actingAsAdmin && base !== 'FACULTY');
+    if (!isAdmin) throw new ForbiddenException('Submit the course for review in the course studio; an administrator publishes it.');
+  }
+
   @Get('courses')
   @ApiOperation({ summary: 'Browse published or draft LMS online courses' })
   async findCourses(
@@ -43,27 +51,32 @@ export class LmsController {
     @Query('isPublished') isPublished?: string,
     @Query('search') search?: string,
   ) {
-    const pub = isPublished !== undefined ? isPublished === 'true' : undefined;
+    const isStudent = String(user?.role || '').toUpperCase() === 'STUDENT';
+    // Students only ever see published courses.
+    const pub = isStudent ? true : isPublished !== undefined ? isPublished === 'true' : undefined;
     return this.lmsService.findCourses(this.ensureTenant(tenant, user), { category, isPublished: pub, search });
   }
 
   @Get('courses/:id')
   @ApiOperation({ summary: 'Get course curriculum structure with modules and lessons' })
   async getCourseById(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
-    return this.lmsService.getCourseById(this.ensureTenant(tenant, user), id);
+    const isStudent = String(user?.role || '').toUpperCase() === 'STUDENT';
+    return this.lmsService.getCourseById(this.ensureTenant(tenant, user), id, { publishedOnly: isStudent });
   }
 
   @Post('courses')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Create new course in Creator Studio' })
   async createCourse(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
-    return this.lmsService.createCourse(this.ensureTenant(tenant, user), dto);
+    this.assertMayPublish(user, dto);
+    return this.lmsService.createCourse(this.ensureTenant(tenant, user), { ...dto, authorUserId: user?.userId || user?.id });
   }
 
   @Put('courses/:id')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Update course details in Creator Studio' })
   async updateCourse(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string, @Body() dto: any) {
+    this.assertMayPublish(user, dto);
     return this.lmsService.updateCourse(this.ensureTenant(tenant, user), id, dto);
   }
 

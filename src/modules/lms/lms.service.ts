@@ -19,19 +19,26 @@ export class LmsService {
       return cached;
     }
 
+    // Own college's courses, plus platform courses licensed to the college (licensed ones only when published).
     const where: any = {
-      OR: [
-        { tenantId },
-        { licenses: { some: { tenantId, status: 'Active' } } },
+      AND: [
+        {
+          OR: [
+            { tenantId },
+            { licenses: { some: { tenantId, status: 'Active' } }, status: 'Published' },
+          ],
+        },
       ],
     };
     if (query?.category && query.category !== 'all') where.category = query.category;
     if (query?.isPublished !== undefined) where.isPublished = query.isPublished;
     if (query?.search) {
-      where.OR = [
-        { title: { contains: query.search, mode: 'insensitive' } },
-        { description: { contains: query.search, mode: 'insensitive' } },
-      ];
+      where.AND.push({
+        OR: [
+          { title: { contains: query.search, mode: 'insensitive' } },
+          { description: { contains: query.search, mode: 'insensitive' } },
+        ],
+      });
     }
 
     const courses = await this.prisma.lmsCourse.findMany({
@@ -57,10 +64,11 @@ export class LmsService {
     return courses;
   }
 
-  async getCourseById(tenantId: string, id: string) {
+  async getCourseById(tenantId: string, id: string, opts?: { publishedOnly?: boolean }) {
     const cacheKey = `lms:course:${tenantId}:${id}`;
     const cached = await this.redis.get<any>(cacheKey);
     if (cached) {
+      if (opts?.publishedOnly && !cached.isPublished) throw new NotFoundException('Course not found.');
       return cached;
     }
 
@@ -69,7 +77,7 @@ export class LmsService {
         id,
         OR: [
           { tenantId },
-          { licenses: { some: { tenantId, status: 'Active' } } },
+          { licenses: { some: { tenantId, status: 'Active' } }, status: 'Published' },
         ],
       },
       include: {
@@ -90,6 +98,7 @@ export class LmsService {
     if (!course) throw new NotFoundException('Course not found.');
 
     await this.redis.set(cacheKey, course, 900);
+    if (opts?.publishedOnly && !course.isPublished) throw new NotFoundException('Course not found.');
     return course;
   }
 
@@ -104,12 +113,15 @@ export class LmsService {
         tenantId,
         title: data.title,
         slug,
-        description: data.description || 'Comprehensive online interactive learning course.',
+        description: data.description || '',
         category: data.category || 'General',
         level: data.level || 'Beginner',
         thumbnail: data.thumbnail || null,
         instructorId: data.instructorId || null,
+        authorUserId: data.authorUserId || null,
         isPublished: Boolean(data.isPublished),
+        status: data.isPublished ? 'Published' : 'Draft',
+        publishedAt: data.isPublished ? new Date() : null,
       },
       include: {
         instructor: true,
@@ -145,6 +157,12 @@ export class LmsService {
         level: data.level || existing.level,
         thumbnail: data.thumbnail !== undefined ? data.thumbnail : existing.thumbnail,
         isPublished: data.isPublished !== undefined ? Boolean(data.isPublished) : existing.isPublished,
+        // Keep the review status in step when a college administrator publishes directly.
+        ...(data.isPublished !== undefined
+          ? Boolean(data.isPublished)
+            ? { status: 'Published', publishedAt: existing.publishedAt || new Date() }
+            : { status: existing.status === 'Published' ? 'Archived' : existing.status }
+          : {}),
       },
     });
 
@@ -249,6 +267,7 @@ export class LmsService {
     const course = await this.prisma.lmsCourse.findFirst({
       where: {
         id: courseId,
+        isPublished: true,
         OR: [
           { tenantId },
           { licenses: { some: { tenantId, status: 'Active' } } },
@@ -352,6 +371,7 @@ export class LmsService {
     if (course.tenantId !== tenantId && (!course.licenses || course.licenses.length === 0)) {
       throw new ForbiddenException('Course is not licensed to your institution.');
     }
+    if (!course.isPublished) throw new ForbiddenException('This course is not available right now.');
 
     const now = new Date();
     const existing = await this.prisma.lmsLessonProgress.findUnique({
@@ -366,7 +386,7 @@ export class LmsService {
     const maxAllowedDelta = existing ? Math.min(elapsedRealSec + 5, 35) : Math.min(requestedDelta, 35);
     const addedSeconds = Math.min(requestedDelta, maxAllowedDelta);
 
-    const totalDurationSec = Math.max(60, Number(lesson.durationMinutes || 10) * 60);
+    const totalDurationSec = Math.max(30, Number(lesson.durationSec || 0) || Number(lesson.durationMinutes || 10) * 60);
     const secondsWatched = Math.min(totalDurationSec, (existing?.secondsWatched || 0) + addedSeconds);
     const completedAt = existing?.completedAt || (secondsWatched >= Math.ceil(totalDurationSec * 0.9) ? now : null);
     const lastPositionSeconds = Math.max(0, Math.min(totalDurationSec, Number(dto?.positionSeconds ?? secondsWatched)));

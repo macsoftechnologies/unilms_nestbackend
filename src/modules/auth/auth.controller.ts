@@ -62,6 +62,14 @@ export class AuthController {
   }
 
   @Public()
+  @Post('creator/login')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Content creator login (platform account, no institution)' })
+  async creatorLogin(@Body() dto: SuperAdminLoginDto) {
+    return this.authService.creatorLogin(dto);
+  }
+
+  @Public()
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Refresh Access Token using long-lived Refresh Token' })

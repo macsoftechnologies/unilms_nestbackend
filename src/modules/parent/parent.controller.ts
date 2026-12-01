@@ -17,7 +17,7 @@ import { Tenant } from '@prisma/client';
 
 @ApiTags('Module 10: Parent Portal & Academic 360')
 @ApiHeader({ name: 'X-Tenant-Code', description: 'Institution Identifier' })
-@Roles('PARENT', 'CAMPUS_ADMIN', 'FACULTY', 'SUPER_ADMIN', 'STUDENT')
+@Roles('PARENT', 'CAMPUS_ADMIN', 'SUPER_ADMIN', 'STUDENT')
 @Controller('parent')
 export class ParentController {
   constructor(
@@ -33,7 +33,7 @@ export class ParentController {
   private resolveStudentId(user: any, requestedId: string): string {
     const role = (user?.role || '').toUpperCase();
     if (role === 'STUDENT') {
-      const selfId = user.studentId || user.id;
+      const selfId = user.studentId || '00000000-0000-0000-0000-000000000000';
       if (requestedId && requestedId !== selfId && requestedId !== 'self' && requestedId !== 'me') {
         throw new ForbiddenException('IDOR violation: Students can only view their own academic records.');
       }

@@ -755,62 +755,71 @@ export class SuperAdminService {
   // ==========================================
   // CONTENT CREATORS (COURSE AUTHORS) (CRUD)
   // ==========================================
+  // Creators are platform accounts (content_creators). "Global" = no college; a college can be
+  // assigned when a creator writes only for that college.
+  private shapeCreator(c: any) {
+    return {
+      id: c.id,
+      name: c.name,
+      email: c.email,
+      phone: c.phone,
+      bio: c.bio,
+      status: c.status,
+      tenantId: c.tenantId,
+      tenant: c.tenant || null,
+      orgName: c.tenant ? c.tenant.name : 'Global',
+      courseCount: c._count?.courses ?? 0,
+      createdAt: c.createdAt,
+      updatedAt: c.updatedAt,
+    };
+  }
+
+  private async resolveCreatorTenant(dto: any): Promise<string | null | undefined> {
+    if (dto.orgName === 'Global' || dto.tenantId === null || dto.tenantId === '') return null;
+    if (dto.tenantId === undefined) return undefined;
+    const t = await this.prisma.tenant.findFirst({ where: { id: dto.tenantId, deletedAt: null }, select: { id: true } });
+    if (!t) throw new BadRequestException('Selected institution not found.');
+    return t.id;
+  }
+
   async getCreators() {
-    return this.prisma.user.findMany({
-      where: { role: Role.CREATOR },
+    const rows = await this.prisma.contentCreator.findMany({
       include: {
-        tenant: {
-          select: {
-            id: true,
-            name: true,
-            code: true,
-          },
-        },
+        tenant: { select: { id: true, name: true, code: true } },
+        _count: { select: { courses: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
+    return rows.map((c) => this.shapeCreator(c));
   }
 
   async createCreator(dto: any) {
-    if (!dto.name || !dto.email || !dto.password) {
+    const name = String(dto.name || '').trim();
+    const email = String(dto.email || '').toLowerCase().trim();
+    const password = String(dto.password || '');
+    if (!name || !email || !password) {
       throw new BadRequestException('Name, email, and password are required.');
     }
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new BadRequestException('Enter a valid email address.');
+    if (password.length < 8) throw new BadRequestException('Password must be at least 8 characters.');
 
-    // Resolve tenant: either provided tenantId or first available tenant
-    let tenantId = dto.tenantId;
-    if (!tenantId) {
-      const firstTenant = await this.prisma.tenant.findFirst();
-      if (!firstTenant) {
-        throw new BadRequestException('Please create at least one organization first.');
-      }
-      tenantId = firstTenant.id;
-    }
-
-    const email = dto.email.toLowerCase().trim();
-    const existing = await this.prisma.user.findFirst({
-      where: { email },
-    });
-
+    const existing = await this.prisma.contentCreator.findUnique({ where: { email } });
     if (existing) {
-      throw new ConflictException(`User with email "${email}" already exists.`);
+      throw new ConflictException(`A creator with email "${email}" already exists.`);
     }
+    const tenantId = (await this.resolveCreatorTenant(dto)) ?? null;
 
-    const passwordHash = await bcrypt.hash(dto.password, 10);
-    const creator = await this.prisma.user.create({
+    const creator = await this.prisma.contentCreator.create({
       data: {
-        tenantId,
-        name: dto.name.trim(),
+        name,
         email,
-        passwordHash,
-        role: Role.CREATOR,
-        status: dto.status || 'active',
-        employeeCode: `CR-${Date.now().toString().slice(-4)}`,
+        passwordHash: await bcrypt.hash(password, 10),
+        phone: dto.phone ? String(dto.phone).trim() : null,
+        bio: dto.bio ? String(dto.bio).trim() : null,
+        status: dto.status === 'inactive' ? 'inactive' : 'active',
+        tenantId,
       },
-      include: {
-        tenant: {
-          select: { id: true, name: true, code: true },
-        },
-      },
+      include: { tenant: { select: { id: true, name: true, code: true } }, _count: { select: { courses: true } } },
     });
 
     await this.prisma.activityLog.create({
@@ -823,32 +832,39 @@ export class SuperAdminService {
       },
     });
 
-    return creator;
+    return this.shapeCreator(creator);
   }
 
   async updateCreator(id: string, dto: any) {
-    const creator = await this.prisma.user.findUnique({ where: { id } });
+    const creator = await this.prisma.contentCreator.findUnique({ where: { id } });
     if (!creator) {
       throw new NotFoundException(`Creator ${id} not found.`);
     }
 
     const data: any = {};
-    if (dto.name !== undefined) data.name = dto.name.trim();
-    if (dto.email !== undefined) data.email = dto.email.toLowerCase().trim();
-    if (dto.status !== undefined) data.status = dto.status;
-    if (dto.tenantId !== undefined) data.tenantId = dto.tenantId;
-    if (dto.password && dto.password.trim()) {
-      data.passwordHash = await bcrypt.hash(dto.password.trim(), 10);
+    if (dto.name !== undefined) data.name = String(dto.name).trim();
+    if (dto.email !== undefined) {
+      const email = String(dto.email).toLowerCase().trim();
+      if (email !== creator.email) {
+        const clash = await this.prisma.contentCreator.findUnique({ where: { email } });
+        if (clash) throw new ConflictException(`A creator with email "${email}" already exists.`);
+      }
+      data.email = email;
+    }
+    if (dto.status !== undefined) data.status = dto.status === 'inactive' ? 'inactive' : 'active';
+    if (dto.phone !== undefined) data.phone = dto.phone ? String(dto.phone).trim() : null;
+    if (dto.bio !== undefined) data.bio = dto.bio ? String(dto.bio).trim() : null;
+    const tenantId = await this.resolveCreatorTenant(dto);
+    if (tenantId !== undefined) data.tenantId = tenantId;
+    if (dto.password && String(dto.password).trim()) {
+      if (String(dto.password).trim().length < 8) throw new BadRequestException('Password must be at least 8 characters.');
+      data.passwordHash = await bcrypt.hash(String(dto.password).trim(), 10);
     }
 
-    const updated = await this.prisma.user.update({
+    const updated = await this.prisma.contentCreator.update({
       where: { id },
       data,
-      include: {
-        tenant: {
-          select: { id: true, name: true, code: true },
-        },
-      },
+      include: { tenant: { select: { id: true, name: true, code: true } }, _count: { select: { courses: true } } },
     });
 
     await this.prisma.activityLog.create({
@@ -861,16 +877,24 @@ export class SuperAdminService {
       },
     });
 
-    return updated;
+    return this.shapeCreator(updated);
   }
 
   async deleteCreator(id: string) {
-    const creator = await this.prisma.user.findUnique({ where: { id } });
+    const creator = await this.prisma.contentCreator.findUnique({
+      where: { id },
+      include: { _count: { select: { courses: true } } },
+    });
     if (!creator) {
       throw new NotFoundException(`Creator ${id} not found.`);
     }
+    if (creator._count.courses > 0) {
+      throw new BadRequestException(
+        `"${creator.name}" has ${creator._count.courses} course(s). Set the account to inactive instead of deleting it.`,
+      );
+    }
 
-    await this.prisma.user.delete({ where: { id } });
+    await this.prisma.contentCreator.delete({ where: { id } });
 
     await this.prisma.activityLog.create({
       data: {

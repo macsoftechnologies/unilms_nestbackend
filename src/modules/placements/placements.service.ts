@@ -628,6 +628,13 @@ export class PlacementsService {
       targetStatus,
     );
 
+    if (nextStatus === 'Accepted') {
+      const { oneOfferRule } = await this.getPlacementSettings(tenantId);
+      if (oneOfferRule && (await this.hasStudentAcceptedOffer(tenantId, existing.studentId))) {
+        throw new BadRequestException('This student has already accepted another offer (one-offer rule is on).');
+      }
+    }
+
     const updated = await this.prisma.$transaction(async (tx) => {
       const claim = await tx.placementApplication.updateMany({
         where: { id, tenantId, status: existing.status },
@@ -790,88 +797,205 @@ export class PlacementsService {
     });
   }
 
-  async createOffer(tenantId: string, dto: any) {
-    if (!dto.studentId || !dto.companyId || !dto.jobRole) {
-      throw new BadRequestException('Student ID, Company ID and Job Role are required');
+  /**
+   * Issue a job offer.
+   * - Campus offer (default): needs the student's drive application in "Selected"; the offer is
+   *   created through the normal stage change, so stage, offer and student notice stay in step.
+   * - Off-campus offer: only when `offCampus: true`; recorded as "Offer issued" for an existing
+   *   student and recruiter.
+   * An offer is never created as "Accepted": the student (or the TPO recording the student's
+   * reply) accepts it afterwards.
+   */
+  async createOffer(tenantId: string, dto: any, user?: any) {
+    const ctc = dto?.ctc !== undefined && dto?.ctc !== '' ? Number(dto.ctc) : undefined;
+    if (ctc !== undefined && (!Number.isFinite(ctc) || ctc <= 0 || ctc > 1000)) {
+      throw new BadRequestException('CTC must be in lakhs per annum (LPA), between 0 and 1000.');
+    }
+    const offerDate = dto?.offerDate ? new Date(dto.offerDate) : undefined;
+    if (offerDate && Number.isNaN(offerDate.getTime())) throw new BadRequestException('Invalid offer date.');
+
+    if (dto?.applicationId) {
+      const app = await this.prisma.placementApplication.findFirst({
+        where: { id: dto.applicationId, tenantId },
+        select: { id: true, status: true },
+      });
+      if (!app) throw new NotFoundException('Placement application not found.');
+      if (app.status !== 'Selected') {
+        throw new BadRequestException(
+          `Only a candidate in "Selected" can be issued an offer (this application is "${app.status}").`,
+        );
+      }
+      await this.updateApplicationStage(tenantId, app.id, { status: 'Offer issued', remarks: dto.remarks }, user);
+      const offer = await this.prisma.placementOffer.findFirst({ where: { tenantId, applicationId: app.id } });
+      if (!offer) throw new BadRequestException('Offer could not be created.');
+      const patch: any = {};
+      if (ctc !== undefined) patch.ctc = ctc;
+      if (offerDate) patch.offerDate = offerDate;
+      if (dto.offerLetterRef) patch.offerLetterRef = String(dto.offerLetterRef).slice(0, 100);
+      if (dto.jobRole) patch.jobRole = String(dto.jobRole).slice(0, 150);
+      return this.prisma.placementOffer.update({
+        where: { id: offer.id },
+        data: patch,
+        include: { company: true, student: { include: { program: true } } },
+      });
     }
 
-    const ctc = dto.ctc ? parseFloat(String(dto.ctc)) : 10.0;
+    if (!dto?.offCampus) {
+      throw new BadRequestException(
+        'Select the student\'s drive application to issue a campus offer, or mark it as an off-campus offer.',
+      );
+    }
+    if (!dto.studentId || !dto.companyId || !String(dto.jobRole || '').trim() || ctc === undefined) {
+      throw new BadRequestException('Student, recruiter, job role and CTC are required for an off-campus offer.');
+    }
+    const [student, company] = await Promise.all([
+      this.prisma.studentProfile.findFirst({
+        where: { id: dto.studentId, tenantId },
+        select: { id: true, userId: true, rollNumber: true, program: { select: { name: true } } },
+      }),
+      this.prisma.placementCompany.findFirst({ where: { id: dto.companyId, tenantId }, select: { id: true, name: true } }),
+    ]);
+    if (!student) throw new NotFoundException('Student not found.');
+    if (!company) throw new NotFoundException('Recruiter not found.');
 
     const created = await this.prisma.placementOffer.create({
       data: {
         tenantId,
-        studentId: dto.studentId,
-        companyId: dto.companyId,
-        jobRole: dto.jobRole,
+        studentId: student.id,
+        companyId: company.id,
+        jobRole: String(dto.jobRole).trim().slice(0, 150),
         ctc,
-        offerDate: dto.offerDate ? new Date(dto.offerDate) : new Date(),
-        offerLetterRef: dto.offerLetterRef || dto.ref_no || `OFFER-${Date.now().toString().slice(-4)}`,
-        status: dto.status || 'Accepted',
-        department: dto.department || 'Computer Science & Engineering'
+        offerDate: offerDate || new Date(),
+        offerLetterRef: dto.offerLetterRef ? String(dto.offerLetterRef).slice(0, 100) : null,
+        status: 'Offer issued',
+        department: student.program?.name || null,
       },
-      include: {
-        company: true,
-        student: { include: { program: true } }
-      }
+      include: { company: true, student: { include: { program: true } } },
     });
+    if (student.userId) {
+      await this.prisma.notification
+        .create({
+          data: {
+            tenantId,
+            userId: student.userId,
+            title: `Offer recorded: ${company.name}`,
+            message: `An off-campus offer from ${company.name} (${created.jobRole}, ${ctc} LPA) has been recorded on your placement profile.`,
+            type: 'placement',
+          },
+        })
+        .catch(() => null);
+    }
     await this.auditService?.log({
       tenantId,
       module: 'Placements & Internships',
       subModule: 'Job Offers',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Offer ${created.offerLetterRef}: ${created.company?.name || ''} ₹${ctc}LPA → ${created.student?.rollNumber || dto.studentId}`,
+      recordLabel: `Off-campus offer: ${company.name} ${ctc} LPA → ${student.rollNumber}`,
     });
     return created;
   }
 
-  async updateOffer(tenantId: string, id: string, dto: any) {
+  /**
+   * Edit offer details while it is still "Offer issued", or record the student's reply
+   * (Accepted / Declined). Student and recruiter cannot be changed.
+   */
+  async updateOffer(tenantId: string, id: string, dto: any, user?: any) {
     const existing = await this.prisma.placementOffer.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Placement offer not found.');
+    if (dto?.studentId && dto.studentId !== existing.studentId) {
+      throw new BadRequestException('The student on an offer cannot be changed. Withdraw it and issue a new one.');
+    }
+    if (dto?.companyId && dto.companyId !== existing.companyId) {
+      throw new BadRequestException('The recruiter on an offer cannot be changed. Withdraw it and issue a new one.');
+    }
 
-    const updated = await this.prisma.placementOffer.update({
-      where: { id },
-      data: {
-        companyId: dto.companyId || existing.companyId,
-        studentId: dto.studentId || existing.studentId,
-        jobRole: dto.jobRole || existing.jobRole,
-        ctc: dto.ctc !== undefined ? parseFloat(String(dto.ctc)) : existing.ctc,
-        offerDate: dto.offerDate ? new Date(dto.offerDate) : existing.offerDate,
-        offerLetterRef: dto.offerLetterRef || existing.offerLetterRef,
-        status: dto.status || existing.status,
-        department: dto.department || existing.department
-      },
-      include: {
-        company: true,
-        student: { include: { program: true } }
+    const target = dto?.status ? String(dto.status).trim() : '';
+    if (target && target !== existing.status) {
+      if (existing.status !== 'Offer issued' || (target !== 'Accepted' && target !== 'Declined')) {
+        throw new BadRequestException('An issued offer can only be marked Accepted or Declined, once.');
       }
-    });
+      if (target === 'Accepted') {
+        const settings = await this.getPlacementSettings(tenantId);
+        if (settings.oneOfferRule && (await this.hasStudentAcceptedOffer(tenantId, existing.studentId))) {
+          throw new BadRequestException('This student has already accepted another offer (one-offer rule is on).');
+        }
+      }
+      if (existing.applicationId) {
+        await this.updateApplicationStage(tenantId, existing.applicationId, { status: target }, user);
+      } else {
+        await this.prisma.placementOffer.update({ where: { id }, data: { status: target } });
+      }
+    }
+
+    const patch: any = {};
+    const editing = dto?.ctc !== undefined || dto?.offerDate || dto?.offerLetterRef !== undefined || dto?.jobRole;
+    if (editing) {
+      if (existing.status !== 'Offer issued') {
+        throw new BadRequestException('Offer details can only be changed before the student replies.');
+      }
+      if (dto.ctc !== undefined && dto.ctc !== '') {
+        const ctc = Number(dto.ctc);
+        if (!Number.isFinite(ctc) || ctc <= 0 || ctc > 1000) throw new BadRequestException('CTC must be in LPA, between 0 and 1000.');
+        patch.ctc = ctc;
+      }
+      if (dto.offerDate) {
+        const d = new Date(dto.offerDate);
+        if (Number.isNaN(d.getTime())) throw new BadRequestException('Invalid offer date.');
+        patch.offerDate = d;
+      }
+      if (dto.offerLetterRef !== undefined) patch.offerLetterRef = dto.offerLetterRef ? String(dto.offerLetterRef).slice(0, 100) : null;
+      if (dto.jobRole) patch.jobRole = String(dto.jobRole).slice(0, 150);
+    }
+    const updated = Object.keys(patch).length
+      ? await this.prisma.placementOffer.update({
+          where: { id },
+          data: patch,
+          include: { company: true, student: { include: { program: true } } },
+        })
+      : await this.prisma.placementOffer.findFirst({
+          where: { id, tenantId },
+          include: { company: true, student: { include: { program: true } } },
+        });
     await this.auditService?.logDiff({
       tenantId,
       module: 'Placements & Internships',
       subModule: 'Job Offers',
       action: 'UPDATE',
       recordId: id,
-      recordLabel: `Offer ${updated.offerLetterRef}`,
+      recordLabel: `Offer ${updated?.offerLetterRef || id}`,
       before: existing,
       after: updated,
-      fields: ['jobRole', 'ctc', 'status'],
+      fields: ['jobRole', 'ctc', 'status', 'offerLetterRef'],
     });
     return updated;
   }
 
+  /** Withdraw an offer the student has not replied to yet. */
   async deleteOffer(tenantId: string, id: string) {
     const existing = await this.prisma.placementOffer.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Placement offer not found.');
+    if (existing.status !== 'Offer issued') {
+      throw new BadRequestException(`An offer that was ${existing.status.toLowerCase()} cannot be withdrawn.`);
+    }
 
-    const deleted = await this.prisma.placementOffer.delete({ where: { id } });
+    const deleted = await this.prisma.$transaction(async (tx) => {
+      if (existing.applicationId) {
+        // Back to "Selected" so a corrected offer can be issued.
+        await tx.placementApplication.updateMany({
+          where: { id: existing.applicationId, tenantId, status: 'Offer issued' },
+          data: { status: 'Selected', currentRound: 'Selected' },
+        });
+      }
+      return tx.placementOffer.delete({ where: { id } });
+    });
     await this.auditService?.log({
       tenantId,
       module: 'Placements & Internships',
       subModule: 'Job Offers',
       action: 'DELETE',
       recordId: id,
-      recordLabel: `Offer deleted: ${existing.offerLetterRef}`,
+      recordLabel: `Offer withdrawn: ${existing.offerLetterRef || id}`,
     });
     return deleted;
   }
@@ -879,39 +1003,106 @@ export class PlacementsService {
   // ==========================================
   // 5. INTERNSHIP POSTINGS & MILESTONES
   // ==========================================
-  async findAllInternships(tenantId: string) {
+  /** Students see only open (Published) postings; staff see all. */
+  async findAllInternships(tenantId: string, opts?: { onlyPublished?: boolean }) {
     return this.prisma.internshipPosting.findMany({
-      where: { tenantId },
-      orderBy: { createdAt: 'desc' }
+      where: { tenantId, ...(opts?.onlyPublished ? { status: 'Published' } : {}) },
+      include: {
+        milestones: { orderBy: [{ order: 'asc' }, { createdAt: 'asc' }] },
+        _count: { select: { applications: true } },
+      },
+      orderBy: { createdAt: 'desc' },
     });
   }
 
-  async createInternship(tenantId: string, dto: any) {
-    if (!dto.companyName && !dto.company_name) {
-      throw new BadRequestException('Company name is required');
+  private parseInternshipDto(dto: any, existing?: any) {
+    const pick = (...keys: string[]) => {
+      for (const k of keys) if (dto?.[k] !== undefined && dto?.[k] !== '') return dto[k];
+      return undefined;
+    };
+    const companyName = pick('companyName', 'company_name');
+    const roleTitle = pick('roleTitle', 'role_title');
+    const workMode = pick('workMode', 'work_mode');
+    const stipendRaw = pick('stipendAmount', 'stipend');
+    const seatsRaw = pick('totalSeats', 'total_seats');
+    const startRaw = pick('startDate', 'start_date');
+    const endRaw = pick('endDate', 'end_date');
+    const out: any = {};
+    if (companyName !== undefined) out.companyName = String(companyName).trim().slice(0, 255);
+    if (roleTitle !== undefined) out.roleTitle = String(roleTitle).trim().slice(0, 150);
+    if (workMode !== undefined) {
+      if (!['Hybrid', 'On-site', 'Remote'].includes(String(workMode))) {
+        throw new BadRequestException('Work mode must be Hybrid, On-site or Remote.');
+      }
+      out.workMode = String(workMode);
     }
+    if (dto?.location !== undefined) out.location = dto.location ? String(dto.location).slice(0, 255) : null;
+    if (stipendRaw !== undefined) {
+      const v = Number(stipendRaw);
+      if (!Number.isFinite(v) || v < 0) throw new BadRequestException('Stipend must be 0 or more.');
+      out.stipendAmount = v;
+    }
+    if (seatsRaw !== undefined) {
+      const v = Number(seatsRaw);
+      if (!Number.isInteger(v) || v < 1 || v > 10000) throw new BadRequestException('Seats must be a whole number of at least 1.');
+      out.totalSeats = v;
+    }
+    if (startRaw !== undefined) out.startDate = new Date(startRaw);
+    if (endRaw !== undefined) out.endDate = new Date(endRaw);
+    const start = out.startDate ?? existing?.startDate;
+    const end = out.endDate ?? existing?.endDate;
+    if ((out.startDate && Number.isNaN(out.startDate.getTime())) || (out.endDate && Number.isNaN(out.endDate.getTime()))) {
+      throw new BadRequestException('Invalid start or end date.');
+    }
+    if (start && end && end < start) throw new BadRequestException('End date cannot be before start date.');
+    if (dto?.status !== undefined) {
+      if (!['Draft', 'Published', 'Closed'].includes(String(dto.status))) {
+        throw new BadRequestException('Status must be Draft, Published or Closed.');
+      }
+      out.status = String(dto.status);
+    }
+    return out;
+  }
 
-    const milestones = dto.milestones || [
-      dto.milestone_1 || dto.milestone1 || 'Mid-term Technical Presentation',
-      dto.milestone_2 || dto.milestone2 || 'Final Production PR Merge & Review'
-    ];
+  async createInternship(tenantId: string, dto: any) {
+    const data = this.parseInternshipDto(dto);
+    if (!data.companyName) throw new BadRequestException('Company name is required.');
+    if (!data.roleTitle) throw new BadRequestException('Role title is required.');
+    if (!data.totalSeats) throw new BadRequestException('Number of seats is required.');
 
     const created = await this.prisma.internshipPosting.create({
       data: {
         tenantId,
-        companyName: dto.companyName || dto.company_name,
-        roleTitle: dto.roleTitle || dto.role_title || 'Software Engineering Intern',
-        workMode: dto.workMode || dto.work_mode || 'Hybrid',
-        location: dto.location || 'Pan-India',
-        stipendAmount: dto.stipendAmount ? parseFloat(String(dto.stipendAmount)) : (dto.stipend ? parseFloat(String(dto.stipend)) : 50000.0),
-        totalSeats: dto.totalSeats !== undefined ? parseInt(String(dto.totalSeats), 10) : (dto.total_seats !== undefined ? parseInt(String(dto.total_seats), 10) : 5),
-        availableSeats: dto.availableSeats !== undefined ? parseInt(String(dto.availableSeats), 10) : (dto.available_seats !== undefined ? parseInt(String(dto.available_seats), 10) : 5),
-        startDate: dto.startDate ? new Date(dto.startDate) : (dto.start_date ? new Date(dto.start_date) : null),
-        endDate: dto.endDate ? new Date(dto.endDate) : (dto.end_date ? new Date(dto.end_date) : null),
-        milestonesJson: JSON.stringify(milestones),
-        status: dto.status || 'Published'
-      }
+        companyName: data.companyName,
+        roleTitle: data.roleTitle,
+        workMode: data.workMode || 'Hybrid',
+        location: data.location ?? null,
+        stipendAmount: data.stipendAmount ?? 0,
+        totalSeats: data.totalSeats,
+        availableSeats: data.totalSeats,
+        startDate: data.startDate ?? null,
+        endDate: data.endDate ?? null,
+        milestonesJson: null,
+        status: data.status || 'Published',
+      },
     });
+
+    // Milestones are real records (students submit against them); accept an optional list of titles.
+    const titles: string[] = Array.isArray(dto?.milestones)
+      ? dto.milestones.map((t: any) => String(typeof t === 'string' ? t : t?.title || '').trim()).filter(Boolean)
+      : [];
+    if (titles.length) {
+      await this.prisma.internshipMilestone.createMany({
+        data: titles.slice(0, 20).map((title, idx) => ({
+          tenantId,
+          postingId: created.id,
+          title: title.slice(0, 255),
+          order: idx + 1,
+          weight: Math.round(100 / titles.length),
+        })),
+      });
+    }
+
     await this.auditService?.log({
       tenantId,
       module: 'Placements & Internships',
@@ -926,33 +1117,18 @@ export class PlacementsService {
   async updateInternship(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.internshipPosting.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Internship posting not found.');
+    const data = this.parseInternshipDto(dto, existing);
 
-    let milestonesJson = existing.milestonesJson;
-    if (dto.milestones) {
-      milestonesJson = JSON.stringify(dto.milestones);
-    } else if (dto.milestone_1 || dto.milestone1 || dto.milestone_2 || dto.milestone2) {
-      const current = existing.milestonesJson ? JSON.parse(existing.milestonesJson) : [];
-      const m1 = dto.milestone_1 || dto.milestone1 || current[0] || 'Milestone 1';
-      const m2 = dto.milestone_2 || dto.milestone2 || current[1] || 'Milestone 2';
-      milestonesJson = JSON.stringify([m1, m2]);
+    // Changing total seats moves available seats by the same amount; never below seats already filled.
+    if (data.totalSeats !== undefined) {
+      const filled = existing.totalSeats - existing.availableSeats;
+      if (data.totalSeats < filled) {
+        throw new BadRequestException(`${filled} seat(s) are already filled; total seats cannot be lower than that.`);
+      }
+      data.availableSeats = data.totalSeats - filled;
     }
 
-    const updated = await this.prisma.internshipPosting.update({
-      where: { id },
-      data: {
-        companyName: dto.companyName || dto.company_name || existing.companyName,
-        roleTitle: dto.roleTitle || dto.role_title || existing.roleTitle,
-        workMode: dto.workMode || dto.work_mode || existing.workMode,
-        location: dto.location !== undefined ? dto.location : existing.location,
-        stipendAmount: dto.stipendAmount !== undefined ? parseFloat(String(dto.stipendAmount)) : (dto.stipend !== undefined ? parseFloat(String(dto.stipend)) : existing.stipendAmount),
-        totalSeats: dto.totalSeats !== undefined ? parseInt(String(dto.totalSeats), 10) : (dto.total_seats !== undefined ? parseInt(String(dto.total_seats), 10) : existing.totalSeats),
-        availableSeats: dto.availableSeats !== undefined ? parseInt(String(dto.availableSeats), 10) : (dto.available_seats !== undefined ? parseInt(String(dto.available_seats), 10) : existing.availableSeats),
-        startDate: dto.startDate ? new Date(dto.startDate) : (dto.start_date ? new Date(dto.start_date) : existing.startDate),
-        endDate: dto.endDate ? new Date(dto.endDate) : (dto.end_date ? new Date(dto.end_date) : existing.endDate),
-        milestonesJson,
-        status: dto.status || existing.status
-      }
-    });
+    const updated = await this.prisma.internshipPosting.update({ where: { id }, data });
     await this.auditService?.logDiff({
       tenantId,
       module: 'Placements & Internships',
@@ -962,7 +1138,7 @@ export class PlacementsService {
       recordLabel: `Internship: ${updated.companyName} - ${updated.roleTitle}`,
       before: existing,
       after: updated,
-      fields: ['companyName', 'roleTitle', 'stipendAmount', 'availableSeats', 'status'],
+      fields: ['companyName', 'roleTitle', 'stipendAmount', 'totalSeats', 'availableSeats', 'status'],
     });
     return updated;
   }
@@ -970,6 +1146,12 @@ export class PlacementsService {
   async deleteInternship(tenantId: string, id: string) {
     const existing = await this.prisma.internshipPosting.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Internship posting not found.');
+    const active = await this.prisma.internshipApplication.count({
+      where: { tenantId, postingId: id, status: { in: ['Selected', 'Accepted'] } },
+    });
+    if (active > 0) {
+      throw new BadRequestException('Students are already selected for this internship. Set it to Closed instead of deleting.');
+    }
 
     const deleted = await this.prisma.internshipPosting.delete({ where: { id } });
     await this.auditService?.log({
@@ -989,6 +1171,11 @@ export class PlacementsService {
   async applyForInternship(tenantId: string, postingId: string, studentId: string, userId?: string, dto?: any) {
     const posting = await this.prisma.internshipPosting.findFirst({ where: { id: postingId, tenantId } });
     if (!posting) throw new NotFoundException('Internship posting not found.');
+    if (posting.status !== 'Published') throw new BadRequestException('This internship is not open for applications.');
+    if (posting.availableSeats <= 0) throw new BadRequestException('All seats for this internship are filled.');
+    if (posting.startDate && posting.startDate.getTime() < Date.now() - 24 * 60 * 60 * 1000) {
+      throw new BadRequestException('This internship has already started.');
+    }
 
     if (dto?.resumeFileId) {
       const f = await this.prisma.storedFile.findFirst({
@@ -1050,12 +1237,32 @@ export class PlacementsService {
     });
   }
 
+  /** Student's own internship applications, newest first. */
+  async getMyInternshipApplications(tenantId: string, studentId: string) {
+    return this.prisma.internshipApplication.findMany({
+      where: { tenantId, studentId },
+      include: {
+        posting: true,
+        mentor: { select: { id: true, firstName: true, lastName: true, designation: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  /**
+   * TPO decision on an internship application. Allowed moves:
+   *   Applied → Selected | Rejected;  Selected → Accepted | Rejected.
+   * Selecting takes a seat; rejecting a selected student gives it back. The student is notified.
+   */
   async updateInternshipApplication(
     tenantId: string,
     id: string,
     dto: { status?: string; mentorStaffId?: string | null; remarks?: string },
   ) {
-    const app = await this.prisma.internshipApplication.findFirst({ where: { id, tenantId } });
+    const app = await this.prisma.internshipApplication.findFirst({
+      where: { id, tenantId },
+      include: { posting: true, student: { select: { userId: true } } },
+    });
     if (!app) throw new NotFoundException('Internship application not found.');
 
     if (dto.mentorStaffId) {
@@ -1066,18 +1273,105 @@ export class PlacementsService {
       if (!staff) throw new BadRequestException('Selected mentor staff not found.');
     }
 
-    return this.prisma.internshipApplication.update({
-      where: { id },
-      data: {
-        ...(dto.status ? { status: dto.status } : {}),
-        ...(dto.mentorStaffId !== undefined ? { mentorStaffId: dto.mentorStaffId || null } : {}),
-        ...(dto.remarks !== undefined ? { remarks: dto.remarks } : {}),
-      },
-      include: {
-        posting: true,
-        student: { select: { id: true, rollNumber: true, firstName: true, lastName: true } },
-        mentor: { select: { id: true, firstName: true, lastName: true } },
-      },
+    const target = dto.status ? String(dto.status) : '';
+    if (target && target !== app.status) {
+      const allowed: Record<string, string[]> = {
+        Applied: ['Selected', 'Rejected'],
+        Selected: ['Accepted', 'Rejected'],
+        Accepted: ['Completed'],
+      };
+      if (!(allowed[app.status] || []).includes(target)) {
+        throw new BadRequestException(`An application in "${app.status}" cannot move to "${target}".`);
+      }
+      if (target === 'Completed') {
+        // Completion needs every milestone of the posting reviewed.
+        const [milestones, reviewed] = await Promise.all([
+          this.prisma.internshipMilestone.count({ where: { tenantId, postingId: app.postingId } }),
+          this.prisma.internshipMilestoneSubmission.count({
+            where: { tenantId, applicationId: app.id, status: 'Reviewed' },
+          }),
+        ]);
+        if (milestones === 0) throw new BadRequestException('Add milestones to this internship before marking it complete.');
+        if (reviewed < milestones) {
+          throw new BadRequestException(`${milestones - reviewed} milestone(s) are not reviewed yet.`);
+        }
+      }
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      if (target === 'Selected' && app.status === 'Applied') {
+        const taken = await tx.internshipPosting.updateMany({
+          where: { id: app.postingId, tenantId, availableSeats: { gt: 0 } },
+          data: { availableSeats: { decrement: 1 } },
+        });
+        if (taken.count !== 1) throw new BadRequestException('No seats left for this internship.');
+      }
+      if (target === 'Rejected' && app.status === 'Selected') {
+        await tx.internshipPosting.update({
+          where: { id: app.postingId },
+          data: { availableSeats: { increment: 1 } },
+        });
+      }
+      const claim = await tx.internshipApplication.updateMany({
+        where: { id, tenantId, status: app.status },
+        data: {
+          ...(target ? { status: target } : {}),
+          ...(dto.mentorStaffId !== undefined ? { mentorStaffId: dto.mentorStaffId || null } : {}),
+          ...(dto.remarks !== undefined ? { remarks: dto.remarks } : {}),
+        },
+      });
+      if (claim.count !== 1) throw new BadRequestException('This application was changed by someone else; please refresh.');
+      if (target && app.student?.userId) {
+        await tx.notification.create({
+          data: {
+            tenantId,
+            userId: app.student.userId,
+            title: `Internship update: ${app.posting.companyName}`,
+            message: `Your application for ${app.posting.roleTitle} at ${app.posting.companyName} is now: ${target}.`,
+            type: 'placement',
+          },
+        });
+      }
+      return tx.internshipApplication.findFirst({
+        where: { id, tenantId },
+        include: {
+          posting: true,
+          student: { select: { id: true, rollNumber: true, firstName: true, lastName: true } },
+          mentor: { select: { id: true, firstName: true, lastName: true } },
+        },
+      });
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Internship Applications',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Internship application ${app.status}${target ? ` → ${target}` : ''}`,
+      oldValue: app.status,
+      newValue: target || app.status,
+    });
+    return updated;
+  }
+
+  /** Student accepts or declines an internship they were selected for. */
+  async respondToInternship(tenantId: string, studentId: string, id: string, decision?: string) {
+    const clean = String(decision || '').trim();
+    if (clean !== 'Accepted' && clean !== 'Declined') {
+      throw new BadRequestException('Response must be Accepted or Declined.');
+    }
+    const app = await this.prisma.internshipApplication.findFirst({ where: { id, tenantId, studentId } });
+    if (!app) throw new NotFoundException('Internship application not found for your account.');
+    if (app.status !== 'Selected') throw new BadRequestException('You can only respond after you are selected.');
+    return this.prisma.$transaction(async (tx) => {
+      if (clean === 'Declined') {
+        await tx.internshipPosting.update({ where: { id: app.postingId }, data: { availableSeats: { increment: 1 } } });
+      }
+      return tx.internshipApplication.update({
+        where: { id },
+        data: { status: clean },
+        include: { posting: true },
+      });
     });
   }
 
@@ -1125,7 +1419,7 @@ export class PlacementsService {
       where: {
         tenantId,
         studentId,
-        status: { in: ['Selected', 'Accepted'] },
+        status: { in: ['Selected', 'Accepted', 'Completed'] },
       },
       include: {
         posting: {
@@ -1192,11 +1486,11 @@ export class PlacementsService {
         tenantId,
         studentId,
         postingId: milestone.postingId,
-        status: { in: ['Selected', 'Accepted'] },
+        status: 'Accepted',
       },
     });
     if (!activeApp) {
-      throw new ForbiddenException('No active (Selected or Accepted) internship found for this milestone.');
+      throw new ForbiddenException('Accept the internship first; milestones open after you accept.');
     }
 
     if (dto?.fileId) {
@@ -1266,16 +1560,31 @@ export class PlacementsService {
       throw new BadRequestException('Score must be between 0 and 100.');
     }
 
-    return this.prisma.internshipMilestoneSubmission.update({
+    const reviewed = await this.prisma.internshipMilestoneSubmission.update({
       where: { id: submissionId },
       data: {
-        score,
+        score: Math.round(score),
         feedback: dto?.feedback || null,
         status: 'Reviewed',
         reviewedByStaffId: staff?.id || null,
         reviewedAt: new Date(),
       },
+      include: { student: { select: { userId: true } } },
     });
+    if (reviewed.student?.userId) {
+      await this.prisma.notification
+        .create({
+          data: {
+            tenantId,
+            userId: reviewed.student.userId,
+            title: 'Internship milestone reviewed',
+            message: `"${sub.milestone.title}" was reviewed: ${Math.round(score)}/100.`,
+            type: 'placement',
+          },
+        })
+        .catch(() => null);
+    }
+    return reviewed;
   }
 
   async createSupervisorToken(

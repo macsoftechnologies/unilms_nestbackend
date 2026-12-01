@@ -42,6 +42,11 @@ export class TenantBindingGuard implements CanActivate {
       return true;
     }
 
+    // Platform content creators have no college; RolesGuard limits them to creator routes.
+    if (normalizedRole === 'CREATOR' && !user.tenantId) {
+      return true;
+    }
+
     // Non-superadmin tokens MUST carry a valid tenantId
     if (!user.tenantId) {
       throw new ForbiddenException('Tenant context missing from user token: institutional users must belong to a verified tenant.');

@@ -17,11 +17,7 @@ export class ParentService {
     // Ward scoping: strictly restrict by caller role
     const role = (currentUser?.role || '').toUpperCase().replace(/-/g, '_');
     if (role === 'PARENT') {
-      where.OR = [
-        { email: currentUser.email },
-        { id: currentUser.id },
-        { userId: currentUser.id },
-      ];
+      where.OR = this.parentMatch(currentUser);
     } else if (role === 'STUDENT') {
       where.studentId = currentUser.studentId || '__NONE__';
     } else if (role === 'CAMPUS_ADMIN' || role === 'SUPER_ADMIN') {
@@ -47,6 +43,27 @@ export class ParentService {
     return parents;
   }
 
+  /**
+   * Parent profiles that belong to the signed-in parent: linked user account first, else the
+   * account email. Never an empty condition (an undefined email would match every parent).
+   */
+  private parentMatch(currentUser: any): any[] {
+    const userId = currentUser?.userId || currentUser?.id || currentUser?.sub;
+    const email = String(currentUser?.email || '').trim().toLowerCase();
+    const or: any[] = [];
+    if (userId) or.push({ userId });
+    if (email) or.push({ email: { equals: email, mode: 'insensitive' } });
+    if (!or.length) or.push({ id: '00000000-0000-0000-0000-000000000000' });
+    return or;
+  }
+
+  /** College attendance threshold (setting `acad_rules`), 75% when not set. */
+  private async getAttendanceThreshold(tenantId: string): Promise<number> {
+    const rec = await this.prisma.platformSetting.findUnique({ where: { key: `${tenantId}:acad_rules` } }).catch(() => null);
+    const v = Number((rec?.value as any)?.attendanceThresholdPct);
+    return Number.isFinite(v) && v >= 1 && v <= 100 ? v : 75;
+  }
+
   private async verifyWardAccess(tenantId: string, studentId: string, currentUser?: any) {
     if (!currentUser) return;
     const role = (currentUser?.role || '').toUpperCase().replace(/-/g, '_');
@@ -59,11 +76,7 @@ export class ParentService {
         where: {
           tenantId,
           studentId,
-          OR: [
-            { email: currentUser.email },
-            { id: currentUser.id },
-            { userId: currentUser.id },
-          ],
+          OR: this.parentMatch(currentUser),
         },
       });
       if (!isLinkedWard) {
@@ -132,7 +145,9 @@ export class ParentService {
     const presentDaily = (student.attendanceRecords || []).filter((a: any) => a.status.toUpperCase() === 'PRESENT').length;
     const presentCount = presentPeriod + presentDaily;
 
-    const attendancePct = totalSessions > 0 ? Math.round((presentCount / totalSessions) * 100) : 100;
+    // No classes recorded yet → no percentage (never a made-up 100%).
+    const attendancePct = totalSessions > 0 ? Math.round((presentCount / totalSessions) * 100) : null;
+    const attendanceThresholdPct = await this.getAttendanceThreshold(tenantId);
 
     const totalMarksScored = (student.examMarks || []).reduce((sum: number, m: any) => sum + (Number(m.marksObtained) || 0), 0);
     const maxPossible = (student.examMarks || []).reduce((sum: number, m: any) => sum + (Number(m.maxMarks) || 100), 0);
@@ -153,6 +168,7 @@ export class ParentService {
       },
       metrics: {
         attendancePct,
+        attendanceThresholdPct,
         academicPct,
         feePending: totalDue,
         activeRemarks: (student.parentRemarks || []).length,
@@ -267,6 +283,7 @@ export class ParentService {
       periodRecords.filter((r) => r.status.toUpperCase() === 'LATE').length;
 
     const rate = totalSessions > 0 ? Math.round((presentCount / totalSessions) * 100) : 0;
+    const threshold = await this.getAttendanceThreshold(tenantId);
 
     const records = [
       ...dailyRecords.map((r) => ({
@@ -304,7 +321,8 @@ export class ParentService {
         presentCount,
         absentCount,
         lateCount,
-        shortageStatus: rate >= 75 ? 'ELIGIBLE' : 'SHORTAGE',
+        attendanceThresholdPct: threshold,
+        shortageStatus: totalSessions === 0 ? 'NO_DATA' : rate >= threshold ? 'ELIGIBLE' : 'SHORTAGE',
       },
       records,
     };

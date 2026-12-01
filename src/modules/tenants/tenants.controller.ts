@@ -13,13 +13,13 @@ import { settingKeyPermissions } from '../../common/access/route-permissions';
  * Institution key/value settings are shared by many screens, so access is checked per key:
  *  - "user_access_group:*" and "user_class_teacher:*" keys can never be read or written here.
  *  - Students & parents may read only a few public institution keys.
- *  - Content creators may read/write only their course catalogue.
+ *  - Content creators have no college and no institution settings (they use the course studio).
  *  - Staff and faculty may save a key only with the permission that key needs
  *    (SETTING_KEY_PERMISSIONS); unknown keys only by institution administrators.
  */
 const PROTECTED_KEY_PREFIXES = ['user_access_group:', 'user_class_teacher:', 'system:'];
 const STUDENT_PARENT_READABLE_KEYS = ['org_holidays', 'org_college_details', 'org_contact_details'];
-const CREATOR_KEYS = ['creator_courses', 'org_holidays'];
+const CREATOR_KEYS: string[] = [];
 
 function normRole(user: any): string {
   return String(user?.role || '').toUpperCase().replace(/-/g, '_');
@@ -61,7 +61,6 @@ export class TenantsController {
     if (role === 'SUPER_ADMIN' || user?.isOrgAdmin) return;
     const k = String(key).trim();
     if (role === 'CREATOR') {
-      if (k === 'creator_courses') return;
       throw new ForbiddenException('You do not have access to this institution setting.');
     }
     if (role === 'STUDENT' || role === 'PARENT') {
@@ -152,7 +151,7 @@ export class TenantsController {
   }
 
   @Post('settings/:key')
-  @Roles('SUPER_ADMIN', 'CAMPUS_ADMIN', 'FACULTY', 'CREATOR')
+  @Roles('SUPER_ADMIN', 'CAMPUS_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Save or update institutional configuration by key' })
   async saveSetting(
     @CurrentTenant() tenant: Tenant,

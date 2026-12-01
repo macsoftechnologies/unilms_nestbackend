@@ -74,6 +74,18 @@ export class RolesGuard implements CanActivate {
     const tokenRole = normalizeRole(user.role);
     if (tokenRole === 'SUPER_ADMIN') return true;
 
+    // Platform content creators (no college): only routes that list CREATOR, and only while active.
+    if (tokenRole === 'CREATOR' && !user.tenantId) {
+      if (!requiredRoles.includes('CREATOR')) {
+        throw new ForbiddenException('Content creators can only use the creator studio.');
+      }
+      const active = await this.access.isCreatorActive(user.userId || user.id || user.sub);
+      if (!active) throw new UnauthorizedException('Your creator account is not active.');
+      user.baseRole = 'CREATOR';
+      user.creatorId = user.userId || user.id || user.sub;
+      return true;
+    }
+
     if (requiredRoles.length > 0 && requiredRoles.every((r) => r === 'SUPER_ADMIN')) {
       throw new ForbiddenException('Access denied: this action is restricted to platform Super Administrators.');
     }

@@ -193,6 +193,10 @@ export class AuthService {
           code: tenant.code,
           name: tenant.name,
           primaryColor: tenant.primaryColor,
+          // Plan modules, so apps can show or hide LMS / OBE right after login.
+          lmsEnabled: Boolean((tenant as any).lmsEnabled),
+          cmsEnabled: Boolean((tenant as any).cmsEnabled),
+          obeEnabled: Boolean((tenant as any).obeEnabled),
         },
       },
     };
@@ -235,6 +239,27 @@ export class AuthService {
     };
   }
 
+
+  /** Platform content creator login (no college). Token carries role CREATOR and no tenant. */
+  async creatorLogin(dto: SuperAdminLoginDto) {
+    const email = String(dto.email || '').trim().toLowerCase();
+    const creator = await this.prisma.contentCreator.findUnique({ where: { email } });
+    if (!creator || !(await bcrypt.compare(dto.password, creator.passwordHash))) {
+      throw new UnauthorizedException('Invalid email or password.');
+    }
+    if (String(creator.status).toLowerCase() !== 'active') {
+      throw new UnauthorizedException('Your creator account is not active. Contact the platform administrator.');
+    }
+    const payload = { sub: creator.id, role: 'CREATOR', name: creator.name, email: creator.email };
+    const accessToken = this.jwtService.sign(payload, {
+      secret: this.configService.get('JWT_SECRET'),
+      expiresIn: this.configService.get('CREATOR_JWT_EXPIRES_IN', '8h'),
+    });
+    return {
+      accessToken,
+      user: { id: creator.id, name: creator.name, email: creator.email, role: 'creator' },
+    };
+  }
 
   async refresh(dto: RefreshTokenDto) {
     let decoded: any;

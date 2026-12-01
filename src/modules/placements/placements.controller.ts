@@ -158,7 +158,7 @@ export class PlacementsController {
   ) {
     const tenantId = this.getTenantId(tenant, user);
     const isStudent = String(user?.baseRole || user?.role || '').toUpperCase() === 'STUDENT';
-    const effectiveStudentId = isStudent ? (user.studentId || user.id) : undefined;
+    const effectiveStudentId = isStudent ? (user.studentId || '00000000-0000-0000-0000-000000000000') : undefined;
     return this.placementsService.findAllApplications(tenantId, driveId, effectiveStudentId);
   }
 
@@ -209,7 +209,7 @@ export class PlacementsController {
   async deleteApplication(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
     const isStudent = (user?.role || '').toUpperCase() === 'STUDENT';
-    const effectiveStudentId = isStudent ? (user.studentId || user.id) : undefined;
+    const effectiveStudentId = isStudent ? (user.studentId || '00000000-0000-0000-0000-000000000000') : undefined;
     return this.placementsService.deleteApplication(tenantId, id, effectiveStudentId);
   }
 
@@ -220,7 +220,7 @@ export class PlacementsController {
   async getOffers(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
     const tenantId = this.getTenantId(tenant, user);
     const isStudent = (user?.role || '').toUpperCase() === 'STUDENT';
-    const effectiveStudentId = isStudent ? (user.studentId || user.id) : undefined;
+    const effectiveStudentId = isStudent ? (user.studentId || '00000000-0000-0000-0000-000000000000') : undefined;
     return this.placementsService.findAllOffers(tenantId, effectiveStudentId);
   }
 
@@ -229,7 +229,7 @@ export class PlacementsController {
   @ApiOperation({ summary: 'Record placement job offer' })
   async createOffer(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.createOffer(tenantId, dto);
+    return this.placementsService.createOffer(tenantId, dto, user);
   }
 
   @Patch('offers/:id')
@@ -242,7 +242,7 @@ export class PlacementsController {
     @Body() dto: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.updateOffer(tenantId, id, dto);
+    return this.placementsService.updateOffer(tenantId, id, dto, user);
   }
 
   @Delete('offers/:id')
@@ -259,7 +259,31 @@ export class PlacementsController {
   @ApiOperation({ summary: 'List all internship postings' })
   async getInternships(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.findAllInternships(tenantId);
+    const isStudent = String(user?.role || '').toUpperCase() === 'STUDENT';
+    return this.placementsService.findAllInternships(tenantId, { onlyPublished: isStudent });
+  }
+
+  @Get('internships/my-applications')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Signed-in student: own internship applications and their status' })
+  async getMyInternshipApplications(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return this.placementsService.getMyInternshipApplications(tenantId, user.studentId);
+  }
+
+  @Patch('internships/applications/:id/respond')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Signed-in student accepts or declines an internship they were selected for' })
+  async respondToInternship(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { decision?: string },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return this.placementsService.respondToInternship(tenantId, user.studentId, id, dto?.decision);
   }
 
   @Post('internships')

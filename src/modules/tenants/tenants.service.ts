@@ -46,32 +46,18 @@ export class TenantsService {
   }
 
   async searchTenants(query?: string) {
-    if (!query) {
-      return this.prisma.tenant.findMany({
-        where: { status: 'ACTIVE', deletedAt: null },
-        select: {
-          id: true,
-          code: true,
-          name: true,
-          domain: true,
-          primaryColor: true,
-          logoUrl: true,
-          lmsEnabled: true,
-          cmsEnabled: true,
-          obeEnabled: true,
-        },
-        take: 20,
-      });
-    }
+    // Public endpoint: never list every college. A search needs at least 2 characters.
+    const q = String(query || '').trim();
+    if (q.length < 2) return [];
 
     return this.prisma.tenant.findMany({
       where: {
         status: 'ACTIVE',
         deletedAt: null,
         OR: [
-          { name: { contains: query, mode: 'insensitive' } },
-          { code: { contains: query, mode: 'insensitive' } },
-          { domain: { contains: query, mode: 'insensitive' } },
+          { name: { contains: q, mode: 'insensitive' } },
+          { code: { contains: q, mode: 'insensitive' } },
+          { domain: { contains: q, mode: 'insensitive' } },
         ],
       },
       select: {
