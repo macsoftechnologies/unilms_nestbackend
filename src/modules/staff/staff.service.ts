@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
+import * as crypto from 'crypto';
 import { Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
 import { AccessService, defaultGroupForDesignation } from '../../common/access/access.service';
@@ -147,57 +148,67 @@ export class StaffService {
       } catch {}
     }
 
-    // Create an unprovisioned user shell so IT Governance can view and provision credentials
     let userId: string | null = null;
-    try {
-      const staffTypeLower = (dto.staffType || dto.staff_type || 'Teaching').toString().toLowerCase();
-      const isTeaching = staffTypeLower === 'teaching' || staffTypeLower === 'faculty';
-      let userRole: Role = isTeaching ? Role.FACULTY : Role.STAFF;
+    let temporaryPassword: string | null = null;
+    const staffTypeLower = (dto.staffType || dto.staff_type || 'Teaching').toString().toLowerCase();
+    const isTeaching = staffTypeLower === 'teaching' || staffTypeLower === 'faculty';
+    const userRole: Role = isTeaching ? Role.FACULTY : Role.STAFF;
 
-      const existingUser = await this.prisma.user.findFirst({
-        where: {
-          tenantId,
-          OR: [
-            { email: email.toLowerCase() },
-            { employeeCode },
-          ],
+    const existingUser = await this.prisma.user.findFirst({
+      where: {
+        tenantId,
+        OR: [
+          { email: { equals: email, mode: 'insensitive' } },
+          { employeeCode: { equals: employeeCode, mode: 'insensitive' } },
+        ],
+      },
+      include: { staffProfile: { select: { id: true } } },
+    });
+
+    if (existingUser) {
+      if (existingUser.staffProfile) {
+        throw new ConflictException(`A staff login already exists for email '${email}' or employee code '${employeeCode}'.`);
+      }
+      if (existingUser.role !== Role.FACULTY && existingUser.role !== Role.STAFF) {
+        throw new ConflictException(`Email '${email}' or code '${employeeCode}' is already used by another account.`);
+      }
+      userId = existingUser.id;
+      temporaryPassword = dto.password || crypto.randomBytes(6).toString('base64url');
+      const passwordHash = await bcrypt.hash(temporaryPassword, 10);
+      await this.prisma.user.update({
+        where: { id: existingUser.id },
+        data: {
+          passwordHash,
+          mustChangePassword: true,
+          status: 'active',
+          phone: normalizedPhone ?? existingUser.phone,
+          department: resolvedDeptName ?? existingUser.department,
+          designation: designation || existingUser.designation,
         },
       });
+    } else {
+      temporaryPassword = dto.password || crypto.randomBytes(6).toString('base64url');
+      const passwordHash = await bcrypt.hash(temporaryPassword, 10);
+      const user = await this.prisma.user.create({
+        data: {
+          tenantId,
+          role: userRole,
+          name: `${firstName} ${lastName || ''}`.trim(),
+          email: email.toLowerCase(),
+          passwordHash,
+          mustChangePassword: true,
+          phone: normalizedPhone,
+          employeeCode,
+          department: resolvedDeptName,
+          designation,
+          status: 'active',
+        },
+      });
+      userId = user.id;
 
-      if (existingUser) {
-        userId = existingUser.id;
-        await this.prisma.user.update({
-          where: { id: existingUser.id },
-          data: {
-            phone: normalizedPhone ?? existingUser.phone,
-            department: resolvedDeptName ?? existingUser.department,
-            designation: designation || existingUser.designation,
-          },
-        }).catch(() => {});
-      } else {
-        const user = await this.prisma.user.create({
-          data: {
-            tenantId,
-            role: userRole,
-            name: `${firstName} ${lastName || ''}`.trim(),
-            email: email.toLowerCase(),
-            passwordHash: dto.createAuthAccount && dto.password ? await bcrypt.hash(dto.password, 10) : 'PENDING_IT_PROVISIONING',
-            mustChangePassword: Boolean(dto.createAuthAccount && dto.password),
-            phone: normalizedPhone,
-            employeeCode,
-            department: resolvedDeptName,
-            designation,
-            status: dto.createAuthAccount && dto.password ? 'active' : 'pending_provisioning',
-          },
-        });
-        userId = user.id;
-
-        // Starting access group from the job title; the IT desk / admin can change it in Users.
-        const startingGroup = defaultGroupForDesignation(designation, userRole);
-        if (startingGroup) await this.access.addUserGroupByName(tenantId, user.id, startingGroup);
-      }
-    } catch (e) {
-      // Continue profile creation even if auth shell creation hit conflict
+      // Starting access group from the job title; the IT desk / admin can change it in Users.
+      const startingGroup = defaultGroupForDesignation(designation, userRole);
+      if (startingGroup) await this.access.addUserGroupByName(tenantId, user.id, startingGroup);
     }
 
     const created = await this.prisma.staffProfile.create({
@@ -235,7 +246,110 @@ export class StaffService {
         recordLabel: `Staff: ${created.firstName} ${created.lastName || ''} (${created.employeeCode})`.trim(),
       });
     }
-    return created;
+    return {
+      ...created,
+      ...(temporaryPassword ? { temporaryPassword } : {}),
+    };
+  }
+
+  async resetStaffPassword(tenantId: string, staffId: string) {
+    const staff = await this.prisma.staffProfile.findFirst({
+      where: { id: staffId, tenantId },
+    });
+    if (!staff) throw new NotFoundException('Staff member not found in this institution.');
+
+    const plainPassword = crypto.randomBytes(6).toString('base64url');
+    const passwordHash = await bcrypt.hash(plainPassword, 10);
+    const staffTypeLower = (staff.staffType || 'Teaching').toLowerCase();
+    const isTeaching = staffTypeLower === 'teaching' || staffTypeLower === 'faculty';
+    const userRole: Role = isTeaching ? Role.FACULTY : Role.STAFF;
+
+    await this.prisma.$transaction(async (tx) => {
+      if (staff.userId) {
+        await tx.user.update({
+          where: { id: staff.userId },
+          data: { passwordHash, mustChangePassword: true, status: 'active' },
+        });
+        return;
+      }
+
+      if (staff.email) {
+        const emailOwner = await tx.user.findFirst({
+          where: { tenantId, email: { equals: staff.email, mode: 'insensitive' } },
+          include: { staffProfile: { select: { id: true } } },
+        });
+        if (emailOwner) {
+          if (emailOwner.staffProfile || (emailOwner.role !== Role.FACULTY && emailOwner.role !== Role.STAFF)) {
+            throw new ConflictException(`Email '${staff.email}' is already used by another account.`);
+          }
+          await tx.user.update({
+            where: { id: emailOwner.id },
+            data: { passwordHash, mustChangePassword: true, status: 'active' },
+          });
+          await tx.staffProfile.update({
+            where: { id: staff.id },
+            data: { userId: emailOwner.id },
+          });
+          return;
+        }
+      }
+
+      const codeOwner = await tx.user.findFirst({
+        where: { tenantId, employeeCode: { equals: staff.employeeCode, mode: 'insensitive' } },
+        include: { staffProfile: { select: { id: true } } },
+      });
+      if (codeOwner) {
+        if (codeOwner.staffProfile || (codeOwner.role !== Role.FACULTY && codeOwner.role !== Role.STAFF)) {
+          throw new ConflictException(`Employee code '${staff.employeeCode}' is already linked to another login.`);
+        }
+        await tx.user.update({
+          where: { id: codeOwner.id },
+          data: { passwordHash, mustChangePassword: true, status: 'active' },
+        });
+        await tx.staffProfile.update({
+          where: { id: staff.id },
+          data: { userId: codeOwner.id },
+        });
+        return;
+      }
+
+      const user = await tx.user.create({
+        data: {
+          tenantId,
+          role: userRole,
+          name: `${staff.firstName} ${staff.lastName || ''}`.trim(),
+          email: staff.email.toLowerCase(),
+          phone: staff.phone || null,
+          employeeCode: staff.employeeCode,
+          designation: staff.designation || null,
+          passwordHash,
+          mustChangePassword: true,
+          status: 'active',
+        },
+      });
+      await tx.staffProfile.update({
+        where: { id: staff.id },
+        data: { userId: user.id },
+      });
+      const startingGroup = defaultGroupForDesignation(staff.designation, userRole);
+      if (startingGroup) await this.access.addUserGroupByName(tenantId, user.id, startingGroup);
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Password Reset',
+      action: 'UPDATE',
+      recordId: staff.id,
+      recordLabel: `One-time password reset for staff ${staff.employeeCode} (${staff.email})`,
+    });
+
+    return {
+      staffId: staff.id,
+      employeeCode: staff.employeeCode,
+      email: staff.email,
+      temporaryPassword: plainPassword,
+    };
   }
 
   async bulkImport(tenantId: string, items: any[]) {

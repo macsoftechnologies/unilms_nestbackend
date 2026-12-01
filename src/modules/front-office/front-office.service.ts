@@ -224,11 +224,16 @@ export class FrontOfficeService {
   }
 
   async createPostal(tenantId: string, dto: any) {
+    let trackingNumber = dto.trackingNumber || dto.tracking_no || null;
+    if (!trackingNumber) {
+      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('postal_tracking_seq')::bigint AS seq`;
+      trackingNumber = `TRK-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
+    }
     const created = await this.prisma.postalRecord.create({
       data: {
         tenantId,
         type: dto.type || 'INWARD',
-        trackingNumber: dto.trackingNumber || dto.tracking_no || null,
+        trackingNumber,
         sender: dto.sender,
         recipient: dto.recipient,
         department: dto.department || null,

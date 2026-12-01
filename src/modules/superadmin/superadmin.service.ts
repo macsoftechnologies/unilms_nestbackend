@@ -222,6 +222,7 @@ export class SuperAdminService {
           employeeCode: `ADM-${code}`,
           passwordHash,
           role: Role.CAMPUS_ADMIN,
+          mustChangePassword: true,
         },
       });
     }

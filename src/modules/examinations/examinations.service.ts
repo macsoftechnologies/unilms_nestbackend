@@ -1,6 +1,7 @@
-import { Injectable, NotFoundException, BadRequestException, InternalServerErrorException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { getStudentAttendance } from '../../common/helpers/attendance-calc.helper';
 
 @Injectable()
 export class ExaminationsService {
@@ -32,9 +33,20 @@ export class ExaminationsService {
     description?: string;
   }) {
     const title = dto.title || dto.name;
-    const academicYear = dto.academicYear || '2026-2027';
     if (!title) {
       throw new BadRequestException('Exam title is required.');
+    }
+    let academicYear = dto.academicYear;
+    if (!academicYear) {
+      const activeYear = await this.prisma.academicYear.findFirst({
+        where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
+        orderBy: { startDate: 'desc' },
+        select: { name: true },
+      });
+      if (!activeYear) {
+        throw new BadRequestException('Set an active academic year first.');
+      }
+      academicYear = activeYear.name;
     }
 
     const created = await this.prisma.exam.create({
@@ -712,7 +724,47 @@ export class ExaminationsService {
       : user?.name || user?.email || 'Examinations Desk';
 
     let hallTicketNumber: string | null = null;
+    let isProvisional = false;
     if (decision === 'Approved') {
+      if (app.studentId) {
+        const examSchedules = exam?.id
+          ? await this.prisma.examSchedule.findMany({
+              where: { tenantId, examId: exam.id },
+              select: { subjectId: true },
+            })
+          : [];
+        const examSubjectIds = examSchedules.map((s) => s.subjectId).filter(Boolean);
+        const att = await getStudentAttendance(this.prisma, tenantId, app.studentId);
+
+        let uncondonedShortSubjects = att.subjects.filter(
+          (s) =>
+            s.shortage &&
+            (examSubjectIds.length === 0 || examSubjectIds.includes(s.subjectId)),
+        );
+        if (att.rules.attendanceBasis === 'OVERALL') {
+          uncondonedShortSubjects = att.overall.shortage ? att.subjects.filter((s) => s.shortage) : [];
+        }
+
+        const hasShortage =
+          att.rules.attendanceBasis === 'OVERALL'
+            ? att.overall.shortage
+            : uncondonedShortSubjects.length > 0;
+
+        if (hasShortage) {
+          const summaryStr =
+            uncondonedShortSubjects.length > 0
+              ? uncondonedShortSubjects.map((s) => `${s.subjectCode || s.subjectName} (${s.percentage}%)`).join(', ')
+              : `Overall (${att.overall.percentage}%)`;
+
+          if (att.rules.hallTicketOnShortage === 'BLOCK') {
+            throw new BadRequestException(
+              `Hall ticket blocked due to attendance shortage below ${att.rules.attendanceThresholdPct}%: ${summaryStr}.`,
+            );
+          }
+          isProvisional = true;
+        }
+      }
+
       const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`
         SELECT nextval('hall_ticket_number_seq')::bigint AS seq
       `;
@@ -722,7 +774,7 @@ export class ExaminationsService {
       }
       const seqVal = Number(rawSeq);
       const year = new Date().getUTCFullYear();
-      hallTicketNumber = `HT-${year}-${String(seqVal).padStart(6, '0')}`;
+      hallTicketNumber = `HT-${year}-${String(seqVal).padStart(6, '0')}${isProvisional ? ' (Provisional)' : ''}`;
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -810,5 +862,459 @@ export class ExaminationsService {
     });
 
     return updated;
+  }
+
+  // ========================================================
+  // PHASE 2: INVIGILATION, PAPERS, EXTERNAL REG, FINANCE, GRADING SCALES
+  // ========================================================
+  async getInvigilationDuties(tenantId: string) {
+    return this.prisma.examInvigilationDuty.findMany({
+      where: { tenantId },
+      orderBy: [{ examDate: 'desc' }, { createdAt: 'desc' }],
+    });
+  }
+
+  async createInvigilationDuty(tenantId: string, dto: any) {
+    if (!dto?.examName || !dto?.hallRoom || !dto?.facultyName) {
+      throw new BadRequestException('Exam name, hall/room, and faculty name are required.');
+    }
+    const created = await this.prisma.examInvigilationDuty.create({
+      data: {
+        tenantId,
+        examName: String(dto.examName).trim(),
+        examDate: dto.examDate ? new Date(dto.examDate) : new Date(),
+        sessionSlot: dto.sessionSlot || 'FN',
+        hallRoom: String(dto.hallRoom).trim(),
+        staffId: dto.staffId || null,
+        facultyName: String(dto.facultyName).trim(),
+        role: dto.role || 'Invigilator',
+        status: dto.status || 'Assigned',
+      },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Invigilation',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `${created.facultyName} -> ${created.hallRoom} (${created.examName})`,
+    });
+    return created;
+  }
+
+  async updateInvigilationDuty(tenantId: string, id: string, dto: any) {
+    const existing = await this.prisma.examInvigilationDuty.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('Invigilation duty not found.');
+    const updated = await this.prisma.examInvigilationDuty.update({
+      where: { id },
+      data: {
+        status: dto?.status ?? existing.status,
+        hallRoom: dto?.hallRoom ?? existing.hallRoom,
+        role: dto?.role ?? existing.role,
+      },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Invigilation',
+      action: 'UPDATE',
+      recordId: updated.id,
+      recordLabel: `${updated.facultyName} -> ${updated.hallRoom} (${updated.examName})`,
+      oldValue: existing.status,
+      newValue: updated.status,
+    });
+    return updated;
+  }
+
+  async deleteInvigilationDuty(tenantId: string, id: string) {
+    const existing = await this.prisma.examInvigilationDuty.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('Invigilation duty not found.');
+    await this.prisma.examInvigilationDuty.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Invigilation',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `${existing.facultyName} -> ${existing.hallRoom} (${existing.examName})`,
+    });
+    return { deleted: true, id };
+  }
+
+  private async getFacultyFullName(tenantId: string, userId?: string): Promise<string | null> {
+    if (!userId) return null;
+    const staff = await this.prisma.staffProfile.findFirst({
+      where: { tenantId, userId },
+      select: { firstName: true, lastName: true },
+    });
+    const fullName = `${staff?.firstName || ''} ${staff?.lastName || ''}`.trim();
+    return fullName || null;
+  }
+
+  async getQuestionPapers(tenantId: string, user?: any) {
+    const isFaculty = user?.role === 'FACULTY';
+    let where: any = { tenantId };
+    if (isFaculty) {
+      const fullName = await this.getFacultyFullName(tenantId, user?.id);
+      where = {
+        tenantId,
+        OR: [
+          { setterUserId: user.id },
+          ...(fullName ? [{ facultyName: { equals: fullName, mode: 'insensitive' } }] : []),
+        ],
+      };
+    }
+    const rows = await this.prisma.examQuestionPaper.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+    });
+    return rows.map((p) => {
+      if (String(p.status || '').toLowerCase() === 'locked') {
+        return { ...p, questionsJson: null, questionsHidden: true };
+      }
+      return p;
+    });
+  }
+
+  async createQuestionPaper(tenantId: string, dto: any, user?: any) {
+    if (!dto?.examName || !dto?.subjectCode || !dto?.subjectName) {
+      throw new BadRequestException('Exam name, subject code, and subject name are required.');
+    }
+    const isFaculty = user?.role === 'FACULTY';
+    const setterUserId = isFaculty ? user.id : (dto.setterUserId || null);
+    const created = await this.prisma.examQuestionPaper.create({
+      data: {
+        tenantId,
+        examName: String(dto.examName).trim(),
+        subjectCode: String(dto.subjectCode).trim(),
+        subjectName: String(dto.subjectName).trim(),
+        setLabel: dto.setLabel || 'Set A',
+        setterUserId,
+        facultyName: dto.facultyName || null,
+        maxMarks: Number(dto.maxMarks || 100),
+        durationMinutes: Number(dto.durationMinutes || 180),
+        instructions: dto.instructions || null,
+        questionsJson: dto.questionsJson ?? dto.questions ?? null,
+        status: isFaculty && String(dto.status || '').toLowerCase() === 'locked' ? 'Draft' : (dto.status || 'Draft'),
+      },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Question Papers',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `${created.subjectCode} ${created.setLabel} (${created.examName})`,
+    });
+    return created;
+  }
+
+  async updateQuestionPaper(tenantId: string, id: string, dto: any, user?: any) {
+    const existing = await this.prisma.examQuestionPaper.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('Question paper not found.');
+
+    const isFaculty = user?.role === 'FACULTY';
+    if (isFaculty) {
+      const fullName = await this.getFacultyFullName(tenantId, user?.id);
+      const isOwner =
+        existing.setterUserId === user?.id ||
+        (fullName && existing.facultyName && existing.facultyName.trim().toLowerCase() === fullName.toLowerCase());
+      if (!isOwner) {
+        throw new ForbiddenException('You can only modify question papers assigned to you.');
+      }
+      if (String(existing.status || '').toLowerCase() === 'locked') {
+        throw new ForbiddenException('This question paper is locked and cannot be modified by faculty.');
+      }
+      if (dto?.status !== undefined && String(dto.status).toLowerCase() === 'locked') {
+        throw new ForbiddenException('Only examination cell staff can lock a question paper.');
+      }
+    } else if (
+      String(existing.status || '').toLowerCase() === 'locked' &&
+      (dto.questionsJson !== undefined || dto.questions !== undefined || dto.instructions !== undefined) &&
+      (dto.status === undefined || String(dto.status).toLowerCase() === 'locked')
+    ) {
+      throw new BadRequestException('Unlock the question paper before modifying its questions or instructions.');
+    }
+
+    const updated = await this.prisma.examQuestionPaper.update({
+      where: { id },
+      data: {
+        ...(dto.status !== undefined ? { status: dto.status } : {}),
+        ...(dto.instructions !== undefined ? { instructions: dto.instructions } : {}),
+        ...(dto.questionsJson !== undefined || dto.questions !== undefined
+          ? { questionsJson: dto.questionsJson ?? dto.questions }
+          : {}),
+      },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Question Papers',
+      action: 'UPDATE',
+      recordId: updated.id,
+      recordLabel: `${updated.subjectCode} ${updated.setLabel} (${updated.examName})`,
+      oldValue: existing.status,
+      newValue: updated.status,
+    });
+    return String(updated.status || '').toLowerCase() === 'locked'
+      ? { ...updated, questionsJson: null, questionsHidden: true }
+      : updated;
+  }
+
+  async deleteQuestionPaper(tenantId: string, id: string) {
+    const existing = await this.prisma.examQuestionPaper.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('Question paper not found.');
+    await this.prisma.examQuestionPaper.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Question Papers',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `${existing.subjectCode} ${existing.setLabel} (${existing.examName})`,
+    });
+    return { deleted: true, id };
+  }
+
+  async getExternalRegistrations(tenantId: string) {
+    return this.prisma.examExternalRegistration.findMany({
+      where: { tenantId },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createExternalRegistration(tenantId: string, dto: any) {
+    if (!dto?.studentName || !dto?.examName) {
+      throw new BadRequestException('Student name and exam name are required.');
+    }
+    const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('exam_ext_reg_seq')::bigint AS seq`;
+    const regNumber = `EXT-REG-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
+    const created = await this.prisma.examExternalRegistration.create({
+      data: {
+        tenantId,
+        regNumber,
+        studentName: String(dto.studentName).trim(),
+        rollNumber: dto.rollNumber || null,
+        universityName: dto.universityName || null,
+        examName: String(dto.examName).trim(),
+        subjectCodes: dto.subjectCodes || null,
+        feeAmount: Number(dto.feeAmount || 0),
+        paymentStatus: dto.paymentStatus || 'Pending',
+        status: dto.status || 'Registered',
+      },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'External Registrations',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `${created.regNumber}: ${created.studentName}`,
+    });
+    return created;
+  }
+
+  async updateExternalRegistration(tenantId: string, id: string, dto: any) {
+    const existing = await this.prisma.examExternalRegistration.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('External registration not found.');
+    const updated = await this.prisma.examExternalRegistration.update({
+      where: { id },
+      data: {
+        ...(dto.status !== undefined ? { status: dto.status } : {}),
+        ...(dto.paymentStatus !== undefined ? { paymentStatus: dto.paymentStatus } : {}),
+      },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'External Registrations',
+      action: 'UPDATE',
+      recordId: updated.id,
+      recordLabel: `${updated.regNumber}: ${updated.studentName}`,
+      oldValue: `${existing.status} / ${existing.paymentStatus}`,
+      newValue: `${updated.status} / ${updated.paymentStatus}`,
+    });
+    return updated;
+  }
+
+  async deleteExternalRegistration(tenantId: string, id: string) {
+    const existing = await this.prisma.examExternalRegistration.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('External registration not found.');
+    await this.prisma.examExternalRegistration.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'External Registrations',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `${existing.regNumber}: ${existing.studentName}`,
+    });
+    return { deleted: true, id };
+  }
+
+  async getExamFinanceRecords(tenantId: string) {
+    return this.prisma.examFinanceRecord.findMany({
+      where: { tenantId },
+      orderBy: [{ recordDate: 'desc' }, { createdAt: 'desc' }],
+    });
+  }
+
+  async createExamFinanceRecord(tenantId: string, dto: any) {
+    if (!dto?.examName || !dto?.category || !dto?.payeeName) {
+      throw new BadRequestException('Exam name, category, and payee name are required.');
+    }
+    if (dto?.amount === undefined || dto?.amount === null || dto?.amount === '') {
+      throw new BadRequestException('Amount is required.');
+    }
+    const parsedAmount = Number(dto.amount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+      throw new BadRequestException('Amount must be a valid non-negative number.');
+    }
+    const created = await this.prisma.examFinanceRecord.create({
+      data: {
+        tenantId,
+        examName: String(dto.examName).trim(),
+        category: String(dto.category).trim(),
+        payeeName: String(dto.payeeName).trim(),
+        amount: parsedAmount,
+        status: dto.status || 'Pending',
+        remarks: dto.remarks || null,
+        recordDate: dto.recordDate ? new Date(dto.recordDate) : new Date(),
+      },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Finance',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `${created.category}: ${created.payeeName} (${created.amount})`,
+    });
+    return created;
+  }
+
+  async updateExamFinanceRecord(tenantId: string, id: string, dto: any) {
+    const existing = await this.prisma.examFinanceRecord.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('Exam finance record not found.');
+    let parsedAmount: number | undefined;
+    if (dto?.amount !== undefined) {
+      if (dto.amount === null || dto.amount === '') {
+        throw new BadRequestException('Amount must be a valid non-negative number.');
+      }
+      parsedAmount = Number(dto.amount);
+      if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+        throw new BadRequestException('Amount must be a valid non-negative number.');
+      }
+    }
+    const updated = await this.prisma.examFinanceRecord.update({
+      where: { id },
+      data: {
+        ...(dto.examName !== undefined ? { examName: String(dto.examName).trim() } : {}),
+        ...(dto.category !== undefined ? { category: String(dto.category).trim() } : {}),
+        ...(dto.payeeName !== undefined ? { payeeName: String(dto.payeeName).trim() } : {}),
+        ...(parsedAmount !== undefined ? { amount: parsedAmount } : {}),
+        ...(dto.status !== undefined ? { status: dto.status } : {}),
+        ...(dto.remarks !== undefined ? { remarks: dto.remarks } : {}),
+      },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Finance',
+      action: 'UPDATE',
+      recordId: updated.id,
+      recordLabel: `${updated.category}: ${updated.payeeName} (${updated.amount})`,
+      oldValue: existing.status,
+      newValue: updated.status,
+    });
+    return updated;
+  }
+
+  async deleteExamFinanceRecord(tenantId: string, id: string) {
+    const existing = await this.prisma.examFinanceRecord.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('Exam finance record not found.');
+    await this.prisma.examFinanceRecord.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Finance',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `${existing.category}: ${existing.payeeName} (${existing.amount})`,
+    });
+    return { deleted: true, id };
+  }
+
+  async getGradingScales(tenantId: string, scheduleId?: string) {
+    return this.prisma.gradingScale.findMany({
+      where: {
+        tenantId,
+        ...(scheduleId ? { scheduleId } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async saveGradingScale(tenantId: string, dto: any) {
+    const rawBands = dto?.bandsJson || dto?.bands;
+    if (!Array.isArray(rawBands) || rawBands.length === 0) {
+      throw new BadRequestException('Grading scale bands array is required.');
+    }
+
+    const normalized = rawBands.map((b: any, idx: number) => {
+      const grade = String(b?.grade ?? '').trim();
+      const minPct = Number(b?.minPct);
+      if (!grade) {
+        throw new BadRequestException(`Grading band #${idx + 1} is missing a grade label.`);
+      }
+      if (!Number.isFinite(minPct) || minPct < 0 || minPct > 100) {
+        throw new BadRequestException(`Grading band "${grade}" has invalid minPct (${b?.minPct}); must be between 0 and 100.`);
+      }
+      return {
+        ...b,
+        grade,
+        minPct,
+        ...(b?.gradePoint !== undefined ? { gradePoint: Number(b.gradePoint) } : {}),
+      };
+    });
+
+    normalized.sort((a, b) => b.minPct - a.minPct);
+    for (let i = 1; i < normalized.length; i++) {
+      if (normalized[i].minPct === normalized[i - 1].minPct) {
+        throw new BadRequestException(`Duplicate or overlapping minPct (${normalized[i].minPct}%) between "${normalized[i - 1].grade}" and "${normalized[i].grade}".`);
+      }
+    }
+    if (normalized[normalized.length - 1].minPct !== 0) {
+      throw new BadRequestException('Grading scale bands must cover down to 0% (lowest band must have minPct = 0).');
+    }
+
+    const scaleName = String(dto?.name || 'Institutional Grading Scale').trim();
+    const scheduleId = dto?.scheduleId || null;
+    const regulationCode = dto?.regulationCode || null;
+    const existing = scheduleId
+      ? await this.prisma.gradingScale.findFirst({ where: { tenantId, scheduleId } })
+      : await this.prisma.gradingScale.findFirst({ where: { tenantId, scheduleId: null, name: scaleName } });
+
+    if (existing) {
+      return this.prisma.gradingScale.update({
+        where: { id: existing.id },
+        data: {
+          name: scaleName,
+          regulationCode,
+          bandsJson: normalized,
+          isDefault: Boolean(dto?.isDefault),
+        },
+      });
+    }
+    return this.prisma.gradingScale.create({
+      data: {
+        tenantId,
+        name: scaleName,
+        regulationCode,
+        scheduleId,
+        bandsJson: normalized,
+        isDefault: Boolean(dto?.isDefault),
+      },
+    });
   }
 }

@@ -275,7 +275,11 @@ export class FinanceService {
       throw new BadRequestException('Student, total amount, and due date are required.');
     }
 
-    const invNum = dto.invoiceNumber || `INV-${Date.now().toString().slice(-6)}`;
+    let invNum = dto.invoiceNumber;
+    if (!invNum) {
+      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('invoice_number_seq')::bigint AS seq`;
+      invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
+    }
     const total = Number(dto.totalAmount);
 
     const created = await this.prisma.studentInvoice.create({
@@ -353,7 +357,8 @@ export class FinanceService {
 
     const created = [];
     for (const student of students) {
-      const invNum = `INV-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('invoice_number_seq')::bigint AS seq`;
+      const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
       const inv = await this.prisma.studentInvoice.create({
         data: {
           tenantId,

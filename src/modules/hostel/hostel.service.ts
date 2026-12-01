@@ -649,14 +649,30 @@ export class HostelService {
             throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
           }
           const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+          const [activeYear, studentRow] = await Promise.all([
+            tx.academicYear.findFirst({
+              where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
+              orderBy: { startDate: 'desc' },
+              select: { name: true },
+            }),
+            tx.studentProfile.findFirst({
+              where: { id: req.studentId, tenantId },
+              select: { currentSemester: true },
+            }),
+          ]);
+          if (!activeYear) {
+            throw new BadRequestException('Set an active academic year first.');
+          }
+          const currentAcadYear = activeYear.name;
+          const currentSem = String(studentRow?.currentSemester || 1);
           const inv = await tx.studentInvoice.create({
             data: {
               tenantId,
               studentId: req.studentId,
               invoiceNumber: invNum,
               title: `Hostel Fee: ${roomLabel}`,
-              academicYear: '2026-2027',
-              semester: '1',
+              academicYear: currentAcadYear,
+              semester: currentSem,
               totalAmount: fee,
               paidAmount: 0,
               balanceAmount: fee,

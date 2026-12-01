@@ -24,6 +24,11 @@ export class TransportService {
   }
 
   async createVehicle(tenantId: string, dto: any) {
+    let gpsTrackingId = dto.gpsTrackingId || dto.gps_tracking_id;
+    if (!gpsTrackingId) {
+      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('transport_gps_seq')::bigint AS seq`;
+      gpsTrackingId = `GPS-BUS-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
+    }
     const created = await this.prisma.transportVehicle.create({
       data: {
         tenantId,
@@ -34,7 +39,7 @@ export class TransportService {
         fuelType: dto.fuelType || dto.fuel_type || 'Diesel',
         driverName: dto.driverName || dto.driver_name || null,
         driverPhone: dto.driverPhone || dto.driver_phone || null,
-        gpsTrackingId: dto.gpsTrackingId || dto.gps_tracking_id || `GPS-BUS-${Date.now().toString().slice(-4)}`,
+        gpsTrackingId,
         status: dto.status || 'In Service',
       },
     });
@@ -113,11 +118,16 @@ export class TransportService {
   }
 
   async createRoute(tenantId: string, dto: any) {
+    let routeNumber = dto.routeNumber || dto.route_number || dto.id;
+    if (!routeNumber) {
+      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('transport_route_seq')::bigint AS seq`;
+      routeNumber = `R-${String(Number(seqRows?.[0]?.seq || 1)).padStart(4, '0')}`;
+    }
     const created = await this.prisma.transportRoute.create({
       data: {
         tenantId,
         vehicleId: dto.vehicleId || dto.vehicle_id || null,
-        routeNumber: dto.routeNumber || dto.route_number || dto.id || `R-${Date.now().toString().slice(-2)}`,
+        routeNumber,
         routeName: dto.routeName || dto.name,
         startPoint: dto.startPoint || dto.start_point,
         endPoint: dto.endPoint || dto.end_point || 'Campus Main Terminal',
@@ -317,7 +327,12 @@ export class TransportService {
   }
 
   async createSubscription(tenantId: string, dto: any) {
-    const passNumber = dto.passNumber || dto.id || `BUS-PASS-${Date.now().toString().slice(-6)}`;
+    let passNumber = dto.passNumber || dto.id;
+    if (!passNumber) {
+      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('transport_pass_seq')::bigint AS seq`;
+      passNumber = `BUS-PASS-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
+    }
+    const rfidCardNo = dto.rfidCardNo || dto.rfid_card_no || null;
     const created = await this.prisma.transportSubscription.create({
       data: {
         tenant: { connect: { id: tenantId } },
@@ -325,7 +340,7 @@ export class TransportService {
         route: { connect: { id: dto.routeId || dto.route_id } },
         stop: { connect: { id: dto.stopId || dto.halt_id } },
         academicYear: dto.academicYear || '2026-2027',
-        rfidCardNo: dto.rfidCardNo || dto.rfid_card_no || `RFID-${Math.floor(1000 + Math.random() * 9000)}`,
+        rfidCardNo,
         feeStatus: dto.feeStatus || dto.fee_status || 'Paid',
         annualFee: Number(dto.annualFee || dto.annual_fee || 16000),
         validTill: dto.validTill || dto.valid_till ? new Date(dto.validTill || dto.valid_till) : new Date('2027-05-31'),

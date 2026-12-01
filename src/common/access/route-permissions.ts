@@ -137,7 +137,12 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRequirement> = {
 
   // ---------- Attendance ----------
   'GET attendance/records': need('acad_attendance', 'acad_student_analysis'),
-  'POST attendance/mark-batch': need('acad_attendance'),
+  'GET attendance/periods': need('acad_attendance', 'acad_student_analysis'),
+  'PATCH attendance/periods/:id': need('acad_attendance'),
+  'POST attendance/on-duty': need('acad_attendance'),
+  'GET attendance/shortage': need('acad_attendance', 'acad_student_analysis'),
+  'POST attendance/condonations': need('acad_attendance'),
+  'POST attendance/mark-batch': need('acad_attendance', 'hr_attendance'),
   'GET attendance/summary': need('acad_attendance', 'acad_student_analysis'),
 
   // ---------- Users, access groups, audit (auth) ----------
@@ -178,6 +183,24 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRequirement> = {
   'DELETE examinations/backlogs/:id': need('exam_backlogs'),
   'GET examinations/applications': need('exam_hallticket', 'exam_schedule'),
   'PATCH examinations/applications/:id/decide': need('exam_hallticket'),
+  'GET examinations/invigilation': need(EXAM),
+  'POST examinations/invigilation': need('exam_schedule'),
+  'PATCH examinations/invigilation/:id': need('exam_schedule'),
+  'DELETE examinations/invigilation/:id': need('exam_schedule'),
+  'GET examinations/papers': need(EXAM),
+  'POST examinations/papers': need('exam_schedule'),
+  'PATCH examinations/papers/:id': need('exam_schedule'),
+  'DELETE examinations/papers/:id': need('exam_schedule'),
+  'GET examinations/external-registrations': need(EXAM),
+  'POST examinations/external-registrations': need('exam_schedule'),
+  'PATCH examinations/external-registrations/:id': need('exam_schedule'),
+  'DELETE examinations/external-registrations/:id': need('exam_schedule'),
+  'GET examinations/finance': need(EXAM),
+  'POST examinations/finance': need('exam_schedule'),
+  'PATCH examinations/finance/:id': need('exam_schedule'),
+  'DELETE examinations/finance/:id': need('exam_schedule'),
+  'GET examinations/grading-scales': need(EXAM),
+  'POST examinations/grading-scales': need('exam_marks_entry', 'exam_schedule'),
 
   // ---------- Faculty workspace & staff profiles ----------
   'GET faculty/stats': need('acad_faculty', 'staff_view', 'hr_employees'),
@@ -454,6 +477,7 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRequirement> = {
   'DELETE staff/checklists/:id': need('staff_manage'),
   'GET staff/:id': need('staff_view', 'staff_manage', 'hr_employees', 'acad_faculty', 'hr_payroll', 'hr_leaves'),
   'PUT staff/:id': need('hr_employees'),
+  'POST staff/:id/reset-password': need('hr_employees', 'staff_manage', 'sys_users'),
   'DELETE staff/:id': need('hr_employees'),
 
   // ---------- Students & student self-service desk ----------
@@ -479,6 +503,11 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRequirement> = {
   'GET students/me/teachers': { self: true },
   'GET students': need(STUDENT_LOOKUP),
   'POST students': need('stu_manage'),
+  'GET students/parents': need(STUDENT_LOOKUP),
+  'GET students/:id/parents': need(STUDENT_LOOKUP),
+  'POST students/:id/parent': need('stu_manage'),
+  'POST students/:id/reset-password': need('stu_manage'),
+  'POST students/parents/:parentId/reset-password': need('stu_manage'),
   'GET students/:id': need(STUDENT_LOOKUP),
   'PUT students/:id': need('stu_manage'),
   'DELETE students/:id': need('stu_manage'),
@@ -549,8 +578,6 @@ export const SETTING_KEY_PERMISSIONS: Record<string, string[]> = {
   org_hr_settings: ['hr_employees'],
   org_hr_appraisals: ['hr_appraisals'],
   org_lms_courses: ['lms_courses'],
-  org_timetable_schedules: ['acad_timetable'],
-  timetable_templates: ['acad_timetable'],
   'unilms_correspondence_*': ['corr_send'],
 };
 

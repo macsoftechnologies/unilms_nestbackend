@@ -144,6 +144,7 @@ model Tenant {
   facultySubjectAllocations FacultySubjectAllocation[]
   classSessions             ClassSession[]
   periodAttendances         PeriodAttendance[]
+  attendanceCondonations    AttendanceCondonation[]
   continuousAssessments     ContinuousAssessment[]
   continuousAssessmentMarks ContinuousAssessmentMark[]
   lessonPlans               LessonPlan[]
@@ -188,6 +189,11 @@ model Tenant {
   lmsLessonProgress          LmsLessonProgress[]
   lmsCourseLicenses          LmsCourseLicense[]
   contentCreators            ContentCreator[]
+  examInvigilationDuties     ExamInvigilationDuty[]
+  examQuestionPapers         ExamQuestionPaper[]
+  examExternalRegistrations  ExamExternalRegistration[]
+  examFinanceRecords         ExamFinanceRecord[]
+  gradingScales              GradingScale[]
   auditLogs                  AuditLog[]
 
   @@index([code])
@@ -246,7 +252,7 @@ model User {
   notifications Notification[]
   studentProfile StudentProfile?
   staffProfile   StaffProfile?
-  parentProfile  ParentProfile?
+  parentProfiles ParentProfile[]
   storedFiles    StoredFile[]
 
   // Composite uniqueness rules (Golden Rules Section 2.2)
@@ -500,6 +506,7 @@ model Subject {
   courseOutcomes    CourseOutcome[]
   facultySubjectAllocations FacultySubjectAllocation[]
   classSessions             ClassSession[]
+  attendanceCondonations    AttendanceCondonation[]
   continuousAssessments     ContinuousAssessment[]
   lessonPlans               LessonPlan[]
   timetableSlots            TimetableSlot[]
@@ -755,6 +762,7 @@ model StudentProfile {
   libraryIssues       LibraryIssue[]
   libraryMembers      LibraryMember[]
   periodAttendances   PeriodAttendance[]
+  attendanceCondonations AttendanceCondonation[]
   continuousAssessmentMarks ContinuousAssessmentMark[]
   assignmentSubmissions     AssignmentSubmission[]
   lmsEnrollments      LmsCourseEnrollment[]
@@ -2022,9 +2030,12 @@ model PeriodAttendance {
   tenantId        String         @db.Uuid
   sessionId       String         @db.Uuid
   studentId       String         @db.Uuid
-  status          String         @default("PRESENT") @db.VarChar(20) // PRESENT, ABSENT, LATE, EXCUSED
-  remarks         String?        @db.VarChar(255)
-  createdAt       DateTime       @default(now())
+  status           String         @default("PRESENT") @db.VarChar(20) // PRESENT, ABSENT, LATE, ON_LEAVE, ON_DUTY
+  remarks          String?        @db.VarChar(255)
+  correctedBy      String?        @db.Uuid
+  correctedAt      DateTime?
+  correctionReason String?        @db.Text
+  createdAt        DateTime       @default(now())
 
   tenant          Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   session         ClassSession   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
@@ -2337,7 +2348,7 @@ model CbtExamSession {
 model ParentProfile {
   id          String         @id @default(uuid()) @db.Uuid
   tenantId    String         @db.Uuid
-  userId      String?        @unique @db.Uuid
+  userId      String?        @db.Uuid
   studentId   String         @db.Uuid
   fatherName  String         @db.VarChar(255)
   motherName  String?        @db.VarChar(255)
@@ -2354,6 +2365,7 @@ model ParentProfile {
 
   @@index([tenantId])
   @@index([studentId])
+  @@index([userId])
   @@map("parent_profiles")
 }
 
@@ -2959,4 +2971,130 @@ model ContentCreator {
 
   @@index([tenantId])
   @@map("content_creators")
+}
+
+model ExamInvigilationDuty {
+  id          String   @id @default(uuid()) @db.Uuid
+  tenantId    String   @db.Uuid
+  examName    String   @db.VarChar(255)
+  examDate    DateTime @db.Date
+  sessionSlot String   @default("FN") @db.VarChar(50)
+  hallRoom    String   @db.VarChar(100)
+  staffId     String?  @db.Uuid
+  facultyName String   @db.VarChar(255)
+  role        String   @default("Invigilator") @db.VarChar(100)
+  status      String   @default("Assigned") @db.VarChar(50)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, examDate])
+  @@map("exam_invigilation_duties")
+}
+
+model ExamQuestionPaper {
+  id              String   @id @default(uuid()) @db.Uuid
+  tenantId        String   @db.Uuid
+  examName        String   @db.VarChar(255)
+  subjectCode     String   @db.VarChar(100)
+  subjectName     String   @db.VarChar(255)
+  setLabel        String   @default("Set A") @db.VarChar(50)
+  setterUserId    String?  @db.Uuid
+  facultyName     String?  @db.VarChar(255)
+  maxMarks        Int      @default(100)
+  durationMinutes Int      @default(180)
+  instructions    String?  @db.Text
+  questionsJson   Json?
+  status          String   @default("Draft") @db.VarChar(50)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, subjectCode])
+  @@map("exam_question_papers")
+}
+
+model ExamExternalRegistration {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @db.Uuid
+  regNumber      String   @db.VarChar(100)
+  studentName    String   @db.VarChar(255)
+  rollNumber     String?  @db.VarChar(100)
+  universityName String?  @db.VarChar(255)
+  examName       String   @db.VarChar(255)
+  subjectCodes   String?  @db.Text
+  feeAmount      Decimal  @default(0) @db.Decimal(12, 2)
+  paymentStatus  String   @default("Pending") @db.VarChar(50)
+  status         String   @default("Registered") @db.VarChar(50)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, regNumber])
+  @@index([tenantId])
+  @@map("exam_external_registrations")
+}
+
+model ExamFinanceRecord {
+  id         String   @id @default(uuid()) @db.Uuid
+  tenantId   String   @db.Uuid
+  examName   String   @db.VarChar(255)
+  category   String   @db.VarChar(100)
+  payeeName  String   @db.VarChar(255)
+  amount     Decimal  @db.Decimal(12, 2)
+  status     String   @default("Pending") @db.VarChar(50)
+  remarks    String?  @db.Text
+  recordDate DateTime @default(now()) @db.Date
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@map("exam_finance_records")
+}
+
+model GradingScale {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @db.Uuid
+  name           String   @db.VarChar(255)
+  regulationCode String?  @db.VarChar(100)
+  scheduleId     String?  @db.Uuid
+  bandsJson      Json
+  isDefault      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, scheduleId])
+  @@index([tenantId, regulationCode])
+  @@map("grading_scales")
+}
+
+model AttendanceCondonation {
+  id               String         @id @default(uuid()) @db.Uuid
+  tenantId         String         @db.Uuid
+  studentId        String         @db.Uuid
+  subjectId        String         @db.Uuid
+  academicYear     String         @db.VarChar(50)
+  semester         String         @db.VarChar(50)
+  pctAtApproval    Decimal        @db.Decimal(5, 2)
+  reason           String         @db.Text
+  evidenceFileId   String?        @db.Uuid
+  approvedByUserId String         @db.Uuid
+  approvedAt       DateTime       @default(now())
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  tenant           Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student          StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  subject          Subject        @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, studentId, subjectId, academicYear, semester])
+  @@index([tenantId, studentId])
+  @@map("attendance_condonations")
 }

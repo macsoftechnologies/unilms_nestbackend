@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 import { AccessService } from '../../common/access/access.service';
 import { CLASS_TEACHER_GROUP_NAME } from '../../common/constants/standard-access-groups';
+import { getStudentAttendance, getAttendanceForStudents } from '../../common/helpers/attendance-calc.helper';
 
 @Injectable()
 export class FacultyService {
@@ -19,6 +20,10 @@ export class FacultyService {
   /** Rule values a college can change; used when the college has not set them yet. */
   static readonly DEFAULT_ACADEMIC_RULES = {
     attendanceThresholdPct: 75,
+    attendanceBasis: 'SUBJECT' as 'SUBJECT' | 'OVERALL',
+    condonationMinPct: 65,
+    onDutyCapPct: 10,
+    hallTicketOnShortage: 'BLOCK' as 'BLOCK' | 'PROVISIONAL',
     internalAssessment: { maxMarks: 25, weightage: 20 },
     assignment: {
       maxMarks: 10,
@@ -43,6 +48,10 @@ export class FacultyService {
     };
     return {
       attendanceThresholdPct: num(saved.attendanceThresholdPct, d.attendanceThresholdPct, 1, 100),
+      attendanceBasis: saved.attendanceBasis === 'OVERALL' ? 'OVERALL' : 'SUBJECT',
+      condonationMinPct: num(saved.condonationMinPct, d.condonationMinPct, 0, 100),
+      onDutyCapPct: num(saved.onDutyCapPct, d.onDutyCapPct, 0, 100),
+      hallTicketOnShortage: saved.hallTicketOnShortage === 'PROVISIONAL' ? 'PROVISIONAL' : 'BLOCK',
       internalAssessment: {
         maxMarks: num(saved.internalAssessment?.maxMarks, d.internalAssessment.maxMarks, 1, 1000),
         weightage: num(saved.internalAssessment?.weightage, d.internalAssessment.weightage, 0, 100),
@@ -730,7 +739,7 @@ export class FacultyService {
     return session;
   }
 
-  static readonly ATTENDANCE_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'EXCUSED', 'ON_LEAVE'];
+  static readonly ATTENDANCE_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'ON_LEAVE', 'ON_DUTY'];
 
   /**
    * Records a taught period with attendance. Faculty can only record for their own
@@ -801,9 +810,37 @@ export class FacultyService {
     });
     if (clash) throw new BadRequestException(`Attendance for period ${periodNumber} on this date is already recorded for this section.`);
 
-    // Same rule as the student and parent views: only PRESENT counts towards attendance %.
-    const presentCount = normalized.filter((a) => a.status === 'PRESENT').length;
-    const totalCount = normalized.length;
+    // Default students with an approved StudentLeaveRequest covering sessionDate to ON_LEAVE (unless explicitly marked PRESENT/LATE/ON_DUTY)
+    const sessionDayDate = new Date(Date.UTC(sessionDate.getUTCFullYear(), sessionDate.getUTCMonth(), sessionDate.getUTCDate()));
+    const approvedLeaves = ids.length > 0
+      ? await this.prisma.studentLeaveRequest.findMany({
+          where: {
+            tenantId,
+            studentId: { in: ids },
+            status: 'Approved',
+            fromDate: { lte: sessionDayDate },
+            toDate: { gte: sessionDayDate },
+          },
+          select: { studentId: true, reason: true },
+        })
+      : [];
+    const leaveByStudent = new Map<string, string>();
+    for (const lv of approvedLeaves) {
+      leaveByStudent.set(lv.studentId, lv.reason);
+    }
+    const finalAttendances = normalized.map((a) => {
+      if (leaveByStudent.has(a.studentId) && !['PRESENT', 'LATE', 'ON_DUTY'].includes(a.status)) {
+        return {
+          ...a,
+          status: 'ON_LEAVE',
+          remarks: a.remarks || `Approved Leave: ${leaveByStudent.get(a.studentId)}`.slice(0, 255),
+        };
+      }
+      return a;
+    });
+
+    const presentCount = finalAttendances.filter((a) => ['PRESENT', 'LATE', 'ON_DUTY'].includes(a.status)).length;
+    const totalCount = finalAttendances.length;
     const resolvedSectionId = alloc.sectionId;
     const resolvedCohortName = alloc.section
       ? alloc.section.cohort?.name
@@ -829,9 +866,9 @@ export class FacultyService {
         },
       });
 
-      if (normalized.length > 0) {
+      if (finalAttendances.length > 0) {
         await tx.periodAttendance.createMany({
-          data: normalized.map((att) => ({
+          data: finalAttendances.map((att) => ({
             tenantId,
             sessionId: session.id,
             studentId: att.studentId,
@@ -1459,12 +1496,19 @@ export class FacultyService {
       this.getAcademicRules(tenantId),
     ]);
     const threshold = rules.attendanceThresholdPct;
+    const attMap = await getAttendanceForStudents(
+      this.prisma,
+      tenantId,
+      students.map((s) => s.id),
+      { allowNoActiveYear: true },
+    );
 
     return students.map((s) => {
-      const totalAtt = s.periodAttendances.length;
-      const presentAtt = s.periodAttendances.filter((a) => String(a.status).toUpperCase() === 'PRESENT').length;
-      // No classes recorded yet → no percentage (shown as "No data"), never a made-up value.
-      const attendancePct = totalAtt > 0 ? Number(((presentAtt / totalAtt) * 100).toFixed(1)) : null;
+      const att = attMap.get(s.id);
+      const totalAtt = att?.overall.classesHeld ?? 0;
+      const presentAtt = att?.overall.present ?? 0;
+      // No classes recorded yet -> no percentage (shown as "No data"), never a made-up value.
+      const attendancePct = totalAtt > 0 ? att!.overall.percentage : null;
 
       const scores: Record<string, number> = {};
       s.continuousAssessmentMarks.forEach((m) => {
@@ -1483,7 +1527,8 @@ export class FacultyService {
         present: presentAtt,
         total: totalAtt,
         threshold_pct: threshold,
-        isDefaulter: attendancePct !== null && attendancePct < threshold,
+        isDefaulter: Boolean(att?.overall.shortage),
+        setupIssue: att?.setupIssue || null,
         scores,
       };
     });
@@ -1518,12 +1563,13 @@ export class FacultyService {
       throw new ForbiddenException('Only the class teacher, HOD or an administrator can send this warning.');
     }
 
-    const total = student.periodAttendances.length;
+    const att = await getStudentAttendance(this.prisma, tenantId, studentId);
+    const total = att.overall.classesHeld;
+    const present = att.overall.present;
     if (total === 0) throw new BadRequestException('No attendance has been recorded for this student yet.');
-    const present = student.periodAttendances.filter((a) => String(a.status).toUpperCase() === 'PRESENT').length;
-    const pct = Number(((present / total) * 100).toFixed(1));
-    const { attendanceThresholdPct } = await this.getAcademicRules(tenantId);
-    if (pct >= attendanceThresholdPct) {
+    const pct = att.overall.percentage;
+    const attendanceThresholdPct = att.rules.attendanceThresholdPct;
+    if (!att.overall.shortage) {
       throw new BadRequestException(`This student's attendance (${pct}%) is not below ${attendanceThresholdPct}%.`);
     }
 
@@ -2256,35 +2302,23 @@ export class FacultyService {
       if (decision === 'Approved') {
         const start = new Date(leave.fromDate);
         const end = new Date(leave.toDate);
-        for (
-          let d = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()));
-          d <= end;
-          d = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1))
-        ) {
-          const existingAttendance = await tx.attendanceRecord.findFirst({
-            where: {
-              tenantId,
-              entityType: 'student',
-              studentId: leave.studentId,
-              date: d,
+        const rangeStart = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate(), 0, 0, 0, 0));
+        const rangeEnd = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate(), 23, 59, 59, 999));
+
+        await tx.periodAttendance.updateMany({
+          where: {
+            tenantId,
+            studentId: leave.studentId,
+            status: 'ABSENT',
+            session: {
+              sessionDate: { gte: rangeStart, lte: rangeEnd },
             },
-            select: { id: true },
-          });
-          if (!existingAttendance) {
-            await tx.attendanceRecord.create({
-              data: {
-                tenantId,
-                date: d,
-                entityType: 'student',
-                studentId: leave.studentId,
-                sectionId: leave.student.sectionId || null,
-                status: 'ON_LEAVE',
-                remarks: `Approved Leave: ${leave.reason}`,
-                markedBy: staffName,
-              },
-            });
-          }
-        }
+          },
+          data: {
+            status: 'ON_LEAVE',
+            remarks: `Approved Leave: ${leave.reason}`.slice(0, 255),
+          },
+        });
       }
 
       if (leave.student.userId) {

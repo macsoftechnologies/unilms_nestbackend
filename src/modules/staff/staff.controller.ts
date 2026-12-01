@@ -172,6 +172,14 @@ export class StaffController {
     return this.staffService.update(tenantId, id, dto);
   }
 
+  @Post(':id/reset-password')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Issue a one-time login password for a staff member' })
+  async resetStaffPassword(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.staffService.resetStaffPassword(tenantId, id);
+  }
+
   @Delete(':id')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
   @ApiOperation({ summary: 'Delete staff member profile' })

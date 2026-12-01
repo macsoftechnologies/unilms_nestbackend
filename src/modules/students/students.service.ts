@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
+import * as crypto from 'crypto';
 import { Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
 import { assertStudentCapacity } from '../../common/subscription/subscription.policy';
@@ -137,18 +138,37 @@ export class StudentsService {
     // Subscription plan limit: block new students beyond the plan's maxStudents
     await assertStudentCapacity(this.prisma, tenantId, 1);
 
-    // Optionally create User auth account for LMS student portal access
-    let userId: string | null = null;
-    if (dto.createAuthAccount !== false) {
-      try {
-        const passwordHash = await bcrypt.hash(dto.password || 'Password@123', 10);
-        const user = await this.prisma.user.create({
+    // Create User auth account + StudentProfile atomically so a student is never saved without a login
+    let temporaryPassword: string | null = null;
+    const created = await this.prisma.$transaction(async (tx) => {
+      let userId: string | null = null;
+      if (dto.createAuthAccount !== false) {
+        if (email) {
+          const existingEmailUser = await tx.user.findFirst({
+            where: { tenantId, email: { equals: email, mode: 'insensitive' } },
+            select: { id: true },
+          });
+          if (existingEmailUser) {
+            throw new ConflictException(`Email '${email}' is already registered in this institution.`);
+          }
+        }
+        const existingRollUser = await tx.user.findFirst({
+          where: { tenantId, rollNumber: { equals: rollNumber, mode: 'insensitive' } },
+          select: { id: true },
+        });
+        if (existingRollUser) {
+          throw new ConflictException(`A login with roll number '${rollNumber}' already exists in this institution.`);
+        }
+        const plainPassword = dto.password ? String(dto.password) : crypto.randomBytes(6).toString('base64url');
+        const passwordHash = await bcrypt.hash(plainPassword, 10);
+        const user = await tx.user.create({
           data: {
             tenantId,
             role: Role.STUDENT,
             name: `${firstName} ${lastName || ''}`.trim(),
-            email: email || `${rollNumber.toLowerCase()}@campus.edu`,
+            email: email || null,
             passwordHash,
+            mustChangePassword: true,
             phone,
             rollNumber,
             program: dto.programName || dto.program_name || null,
@@ -156,38 +176,37 @@ export class StudentsService {
           },
         });
         userId = user.id;
-      } catch (err) {
-        // If user already exists or fails, proceed with profile creation
+        if (!dto.password) temporaryPassword = plainPassword;
       }
-    }
 
-    const created = await this.prisma.studentProfile.create({
-      data: {
-        tenantId,
-        userId,
-        rollNumber,
-        firstName,
-        lastName,
-        email,
-        phone,
-        programId: dto.programId || dto.program_id || null,
-        cohortId: dto.cohortId || dto.cohort_id || null,
-        sectionId: dto.sectionId || dto.section_id || null,
-        currentSemester: dto.currentSemester || dto.current_semester ? parseInt(dto.currentSemester || dto.current_semester, 10) : 1,
-        parentName: dto.parentName || dto.parent_name || null,
-        parentPhone: dto.parentPhone || dto.parent_phone || null,
-        parentEmail: dto.parentEmail || dto.parent_email || null,
-        gender: dto.gender || null,
-        dob: dto.dob ? new Date(dto.dob) : null,
-        bloodGroup: dto.bloodGroup || dto.blood_group || null,
-        address: dto.address || null,
-        status: dto.status || 'Active',
-      },
-      include: {
-        program: true,
-        cohort: true,
-        section: true,
-      },
+      return tx.studentProfile.create({
+        data: {
+          tenantId,
+          userId,
+          rollNumber,
+          firstName,
+          lastName,
+          email,
+          phone,
+          programId: dto.programId || dto.program_id || null,
+          cohortId: dto.cohortId || dto.cohort_id || null,
+          sectionId: dto.sectionId || dto.section_id || null,
+          currentSemester: dto.currentSemester || dto.current_semester ? parseInt(dto.currentSemester || dto.current_semester, 10) : 1,
+          parentName: dto.parentName || dto.parent_name || null,
+          parentPhone: dto.parentPhone || dto.parent_phone || null,
+          parentEmail: dto.parentEmail || dto.parent_email || null,
+          gender: dto.gender || null,
+          dob: dto.dob ? new Date(dto.dob) : null,
+          bloodGroup: dto.bloodGroup || dto.blood_group || null,
+          address: dto.address || null,
+          status: dto.status || 'Active',
+        },
+        include: {
+          program: true,
+          cohort: true,
+          section: true,
+        },
+      });
     });
     if (!dto._bulkImport) {
       await this.auditService?.log({
@@ -199,7 +218,10 @@ export class StudentsService {
         recordLabel: `Student: ${created.firstName} ${created.lastName || ''} (${created.rollNumber})`.trim(),
       });
     }
-    return created;
+    return {
+      ...created,
+      ...(temporaryPassword ? { temporaryPassword } : {}),
+    };
   }
 
   async bulkImport(tenantId: string, students: any[]) {
@@ -221,7 +243,13 @@ export class StudentsService {
         }
 
         const created = await this.create(tenantId, { ...s, _bulkImport: true });
-        results.push({ rollNumber, success: true, id: created.id, status: 'created' });
+        results.push({
+          rollNumber,
+          success: true,
+          id: created.id,
+          status: 'created',
+          ...(created.temporaryPassword ? { temporaryPassword: created.temporaryPassword } : {}),
+        });
       } catch (err: any) {
         results.push({ rollNumber: s.rollNumber || s.roll_number, success: false, error: err.message });
       }
@@ -304,8 +332,26 @@ export class StudentsService {
       throw new NotFoundException(`Student #${id} not found.`);
     }
 
-    const deleted = await this.prisma.studentProfile.delete({
-      where: { id },
+    const deleted = await this.prisma.$transaction(async (tx) => {
+      const removed = await tx.studentProfile.delete({
+        where: { id },
+      });
+      if (existing.userId) {
+        await tx.user.deleteMany({
+          where: { id: existing.userId, tenantId, role: Role.STUDENT },
+        });
+      }
+      if (existing.rollNumber) {
+        await tx.user.deleteMany({
+          where: {
+            tenantId,
+            role: Role.STUDENT,
+            rollNumber: { equals: existing.rollNumber, mode: 'insensitive' },
+            studentProfile: { is: null },
+          },
+        });
+      }
+      return removed;
     });
     await this.auditService?.log({
       tenantId,
@@ -911,7 +957,7 @@ export class StudentsService {
       cardId: `ID-${targetStudent.rollNumber}`,
       rollNumber: targetStudent.rollNumber,
       name: studentName,
-      email: targetStudent.email || `${targetStudent.rollNumber.toLowerCase()}@campus.edu`,
+      email: targetStudent.email || 'Not provided',
       phone: targetStudent.phone || 'N/A',
       bloodGroup: (targetStudent as any).bloodGroup || 'N/A',
       dob: (targetStudent as any).dob || 'N/A',
@@ -1204,5 +1250,272 @@ export class StudentsService {
     }
 
     return { teachers, setupIssue: null };
+  }
+
+  async listParents(tenantId: string, studentId?: string, user?: any) {
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const isAdmin =
+      role === 'SUPER_ADMIN' ||
+      role === 'CAMPUS_ADMIN' ||
+      Boolean(user?.isOrgAdmin) ||
+      role === 'STAFF';
+
+    let studentFilter: any = undefined;
+    if (!isAdmin && role === 'FACULTY') {
+      const userId = user?.id || user?.userId || user?.sub;
+      const staff = await this.prisma.staffProfile.findFirst({
+        where: {
+          tenantId,
+          OR: [
+            ...(userId ? [{ userId }] : []),
+            ...(user?.staffId ? [{ id: user.staffId }] : []),
+            ...(user?.email ? [{ email: user.email }] : []),
+          ],
+        },
+        select: { id: true },
+      });
+      if (!staff) return [];
+      const [allocs, hodDept] = await Promise.all([
+        this.prisma.facultySubjectAllocation.findMany({
+          where: { tenantId, staffId: staff.id },
+          select: { sectionId: true },
+        }),
+        this.prisma.department.findFirst({
+          where: { tenantId, headStaffId: staff.id },
+          select: { id: true },
+        }),
+      ]);
+      const sectionIds = Array.from(new Set(allocs.map((a) => a.sectionId).filter(Boolean) as string[]));
+      const orClauses: any[] = [];
+      if (sectionIds.length > 0) orClauses.push({ sectionId: { in: sectionIds } });
+      if (hodDept?.id) orClauses.push({ program: { departmentId: hodDept.id } });
+      if (orClauses.length === 0) return [];
+      studentFilter = orClauses.length === 1 ? orClauses[0] : { OR: orClauses };
+    }
+
+    return this.prisma.parentProfile.findMany({
+      where: {
+        tenantId,
+        ...(studentId ? { studentId } : {}),
+        ...(studentFilter ? { student: studentFilter } : {}),
+      },
+      include: {
+        student: {
+          select: {
+            id: true,
+            rollNumber: true,
+            firstName: true,
+            lastName: true,
+            program: { select: { name: true } },
+            section: { select: { name: true } },
+          },
+        },
+        user: { select: { id: true, email: true, status: true, mustChangePassword: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createParentForStudent(
+    tenantId: string,
+    studentId: string,
+    dto: {
+      fatherName?: string;
+      name?: string;
+      motherName?: string;
+      phone?: string;
+      email?: string;
+      occupation?: string;
+      relationship?: string;
+    },
+  ) {
+    const student = await this.prisma.studentProfile.findFirst({
+      where: { id: studentId, tenantId },
+    });
+    if (!student) throw new NotFoundException('Student not found in this institution.');
+
+    const fatherName = String(dto?.fatherName || dto?.name || '').trim();
+    const email = String(dto?.email || '').trim().toLowerCase();
+    const phone = String(dto?.phone || '').trim();
+    if (!fatherName || !email || !phone) {
+      throw new BadRequestException('Parent/guardian name, email, and phone are required.');
+    }
+
+    const { parent, temporaryPassword } = await this.prisma.$transaction(async (tx) => {
+      const existingLink = await tx.parentProfile.findFirst({
+        where: { tenantId, studentId: student.id, email: { equals: email, mode: 'insensitive' } },
+      });
+      if (existingLink) {
+        throw new ConflictException(`Parent "${email}" is already linked to this student.`);
+      }
+
+      let user = await tx.user.findFirst({
+        where: { tenantId, email: { equals: email, mode: 'insensitive' } },
+      });
+
+      let tempPwd: string | null = null;
+      if (!user) {
+        const plainPassword = crypto.randomBytes(6).toString('base64url');
+        const passwordHash = await bcrypt.hash(plainPassword, 10);
+        user = await tx.user.create({
+          data: {
+            tenantId,
+            role: Role.PARENT,
+            name: fatherName,
+            email,
+            phone,
+            passwordHash,
+            mustChangePassword: true,
+            studentId: student.id,
+          },
+        });
+        tempPwd = plainPassword;
+      } else if (user.role !== Role.PARENT) {
+        throw new ConflictException(`A non-parent account already uses email "${email}".`);
+      }
+
+      const createdParent = await tx.parentProfile.create({
+        data: {
+          tenantId,
+          userId: user.id,
+          studentId: student.id,
+          fatherName,
+          motherName: dto?.motherName ? String(dto.motherName).trim() : null,
+          phone,
+          email,
+          occupation: dto?.occupation ? String(dto.occupation).trim() : null,
+          relationship: String(dto?.relationship || 'Parent').trim(),
+        },
+        include: {
+          student: { select: { id: true, rollNumber: true, firstName: true, lastName: true } },
+        },
+      });
+
+      return { parent: createdParent, temporaryPassword: tempPwd };
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Parent Accounts',
+      action: 'CREATE',
+      recordId: parent.id,
+      recordLabel: `Parent ${fatherName} (${email}) linked to ${student.rollNumber}`,
+    });
+
+    return {
+      parent,
+      ...(temporaryPassword ? { temporaryPassword } : {}),
+    };
+  }
+
+  async resetStudentPassword(tenantId: string, studentId: string) {
+    const student = await this.prisma.studentProfile.findFirst({
+      where: { id: studentId, tenantId },
+    });
+    if (!student) throw new NotFoundException('Student not found in this institution.');
+
+    const plainPassword = crypto.randomBytes(6).toString('base64url');
+    const passwordHash = await bcrypt.hash(plainPassword, 10);
+
+    await this.prisma.$transaction(async (tx) => {
+      if (student.userId) {
+        await tx.user.update({
+          where: { id: student.userId },
+          data: { passwordHash, mustChangePassword: true },
+        });
+      } else {
+        if (student.email) {
+          const emailOwner = await tx.user.findFirst({
+            where: { tenantId, email: { equals: student.email, mode: 'insensitive' } },
+            include: { studentProfile: { select: { id: true } } },
+          });
+          if (emailOwner && (emailOwner.role !== Role.STUDENT || emailOwner.studentProfile)) {
+            throw new ConflictException(`Email '${student.email}' is already used by another account.`);
+          }
+        }
+        const existingRollUser = await tx.user.findFirst({
+          where: { tenantId, rollNumber: { equals: student.rollNumber, mode: 'insensitive' } },
+          include: { studentProfile: { select: { id: true } } },
+        });
+        if (existingRollUser) {
+          if (existingRollUser.role !== Role.STUDENT || existingRollUser.studentProfile) {
+            throw new ConflictException(`Roll number '${student.rollNumber}' is already linked to another login.`);
+          }
+          await tx.user.update({
+            where: { id: existingRollUser.id },
+            data: { passwordHash, mustChangePassword: true },
+          });
+          await tx.studentProfile.update({
+            where: { id: student.id },
+            data: { userId: existingRollUser.id },
+          });
+        } else {
+          const user = await tx.user.create({
+            data: {
+              tenantId,
+              role: Role.STUDENT,
+              name: `${student.firstName} ${student.lastName || ''}`.trim(),
+              email: student.email || null,
+              phone: student.phone || null,
+              rollNumber: student.rollNumber,
+              passwordHash,
+              mustChangePassword: true,
+            },
+          });
+          await tx.studentProfile.update({
+            where: { id: student.id },
+            data: { userId: user.id },
+          });
+        }
+      }
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Password Reset',
+      action: 'UPDATE',
+      recordId: student.id,
+      recordLabel: `One-time password reset for student ${student.rollNumber}`,
+    });
+
+    return {
+      studentId: student.id,
+      rollNumber: student.rollNumber,
+      temporaryPassword: plainPassword,
+    };
+  }
+
+  async resetParentPassword(tenantId: string, parentId: string) {
+    const parent = await this.prisma.parentProfile.findFirst({
+      where: { id: parentId, tenantId },
+    });
+    if (!parent || !parent.userId) {
+      throw new NotFoundException('Parent login account not found in this institution.');
+    }
+
+    const plainPassword = crypto.randomBytes(6).toString('base64url');
+    const passwordHash = await bcrypt.hash(plainPassword, 10);
+
+    await this.prisma.user.update({
+      where: { id: parent.userId },
+      data: { passwordHash, mustChangePassword: true },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Parent Password Reset',
+      action: 'UPDATE',
+      recordId: parent.id,
+      recordLabel: `One-time password reset for parent ${parent.email}`,
+    });
+
+    return {
+      parentId: parent.id,
+      email: parent.email,
+      temporaryPassword: plainPassword,
+    };
   }
 }

@@ -300,6 +300,62 @@ export class StudentsController {
     return this.studentsService.create(tenantId, dto);
   }
 
+  @Get('parents')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List registered parent/guardian accounts linked to students (faculty scoped to own sections)' })
+  async listParents(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('studentId') studentId?: string,
+  ) {
+    return this.studentsService.listParents(this.getTenantId(tenant, user), studentId, user);
+  }
+
+  @Get(':id/parents')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List parent/guardian accounts linked to a specific student (faculty scoped to own sections)' })
+  async listStudentParents(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    return this.studentsService.listParents(this.getTenantId(tenant, user), id, user);
+  }
+
+  @Post(':id/parent')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Create a parent/guardian login (with one-time password) and link to student' })
+  async createParentForStudent(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: any,
+  ) {
+    return this.studentsService.createParentForStudent(this.getTenantId(tenant, user), id, dto);
+  }
+
+  @Post(':id/reset-password')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Reset student login password to a new one-time password' })
+  async resetStudentPassword(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    return this.studentsService.resetStudentPassword(this.getTenantId(tenant, user), id);
+  }
+
+  @Post('parents/:parentId/reset-password')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Reset parent login password to a new one-time password' })
+  async resetParentPassword(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('parentId') parentId: string,
+  ) {
+    return this.studentsService.resetParentPassword(this.getTenantId(tenant, user), parentId);
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Get full 360-degree student profile' })
   async getStudentById(

@@ -1,6 +1,9 @@
-import { Injectable, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, BadRequestException, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { getAttendanceRules, getStudentAttendance, getAttendanceForStudents } from '../../common/helpers/attendance-calc.helper';
+
+const VALID_PERIOD_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'ON_LEAVE', 'ON_DUTY'];
 
 @Injectable()
 export class AttendanceService {
@@ -8,128 +11,6 @@ export class AttendanceService {
     private readonly prisma: PrismaService,
     @Optional() private readonly auditService?: AuditService,
   ) {}
-
-  async ensureSeedData(tenantId: string) {
-    return;
-    const recordCount = await this.prisma.attendanceRecord.count({ where: { tenantId } });
-    if (recordCount > 0) return;
-
-    // Check student count, seed realistic student roster if needed
-    let students = await this.prisma.studentProfile.findMany({ where: { tenantId } });
-    const cohort = await this.prisma.cohort.findFirst({ where: { tenantId } });
-    const section = await this.prisma.section.findFirst({ where: { tenantId } });
-    const subject = await this.prisma.subject.findFirst({ where: { tenantId } });
-    const staff = await this.prisma.staffProfile.findFirst({ where: { tenantId } });
-
-    if (students.length < 5) {
-      const demoStudents = [
-        { rollNumber: '26CSE101', firstName: 'Aditya', lastName: 'Verma', email: 'aditya.verma@campus.edu' },
-        { rollNumber: '26CSE102', firstName: 'Priya', lastName: 'Sharma', email: 'priya.sharma@campus.edu' },
-        { rollNumber: '26CSE103', firstName: 'Rahul', lastName: 'Deshmukh', email: 'rahul.deshmukh@campus.edu' },
-        { rollNumber: '26CSE104', firstName: 'Sneha', lastName: 'Patel', email: 'sneha.patel@campus.edu' },
-        { rollNumber: '26CSE105', firstName: 'Rohan', lastName: 'Joshi', email: 'rohan.joshi@campus.edu' },
-        { rollNumber: '26CSE106', firstName: 'Kavita', lastName: 'Rao', email: 'kavita.rao@campus.edu' },
-      ];
-
-      for (const ds of demoStudents) {
-        const existing = await this.prisma.studentProfile.findFirst({
-          where: { tenantId, rollNumber: ds.rollNumber },
-        });
-        if (!existing) {
-          // Create or link User
-          let user = await this.prisma.user.findFirst({ where: { tenantId, email: ds.email } });
-          if (!user) {
-            user = await this.prisma.user.create({
-              data: {
-                tenantId,
-                role: 'STUDENT' as any,
-                name: `${ds.firstName} ${ds.lastName}`,
-                email: ds.email,
-                passwordHash: '$2b$10$abcdefghijklmnopqrstuvwxyz1234567890',
-              },
-            });
-          }
-          await this.prisma.studentProfile.create({
-            data: {
-              tenantId,
-              userId: user.id,
-              rollNumber: ds.rollNumber,
-              firstName: ds.firstName,
-              lastName: ds.lastName,
-              email: ds.email,
-              cohortId: cohort?.id || null,
-              sectionId: section?.id || null,
-              status: 'Active',
-            },
-          });
-        }
-      }
-
-      students = await this.prisma.studentProfile.findMany({ where: { tenantId } });
-    }
-
-    // Seed attendance records for today and recent sessions
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    const yesterday = new Date(today);
-    yesterday.setDate(yesterday.getDate() - 1);
-
-    const statuses = ['PRESENT', 'PRESENT', 'PRESENT', 'PRESENT', 'LATE', 'ABSENT'];
-    const recordsToCreate = [];
-
-    // Today's session records
-    for (let i = 0; i < students.length; i++) {
-      const stu = students[i];
-      const status = statuses[i % statuses.length];
-      recordsToCreate.push({
-        tenantId,
-        date: today,
-        entityType: 'student',
-        studentId: stu.id,
-        sectionId: section?.id || null,
-        subjectId: subject?.id || null,
-        periodNumber: 1,
-        status,
-        remarks: status === 'ABSENT' ? 'Sick leave intimation' : status === 'LATE' ? 'Late arrival 10 min' : 'Present in hall',
-        markedBy: staff ? `${staff.firstName} ${staff.lastName || ''}`.trim() : 'Dr. Vikram Sengupta',
-      });
-    }
-
-    // Yesterday's session records for historical reports
-    for (let i = 0; i < students.length; i++) {
-      const stu = students[i];
-      const status = i === 4 ? 'ABSENT' : 'PRESENT';
-      recordsToCreate.push({
-        tenantId,
-        date: yesterday,
-        entityType: 'student',
-        studentId: stu.id,
-        sectionId: section?.id || null,
-        subjectId: subject?.id || null,
-        periodNumber: 2,
-        status,
-        remarks: 'Curriculum lecture session',
-        markedBy: staff ? `${staff.firstName} ${staff.lastName || ''}`.trim() : 'Dr. Vikram Sengupta',
-      });
-    }
-
-    // Staff attendance record
-    if (staff) {
-      recordsToCreate.push({
-        tenantId,
-        date: today,
-        entityType: 'staff',
-        staffId: staff.id,
-        periodNumber: 1,
-        status: 'PRESENT',
-        remarks: 'Biometric verified at 08:52 AM',
-        markedBy: 'Biometric Gateway',
-      });
-    }
-
-    await this.prisma.attendanceRecord.createMany({ data: recordsToCreate });
-  }
 
   async findAll(
     tenantId: string,
@@ -188,7 +69,7 @@ export class AttendanceService {
     tenantId: string,
     dto: {
       date?: string;
-      entityType?: 'student' | 'staff';
+      entityType?: 'student' | 'staff' | 'hostel';
       sectionId?: string;
       subjectId?: string;
       periodNumber?: number;
@@ -205,6 +86,13 @@ export class AttendanceService {
       }>;
     },
   ) {
+    const entityType = (dto.entityType || 'staff').toLowerCase();
+    if (entityType === 'student') {
+      throw new BadRequestException(
+        'Daily student attendance is retired. Use faculty period attendance (/faculty/sessions).',
+      );
+    }
+
     const rawDate = dto.date || dto.records?.[0]?.date || new Date().toISOString().split('T')[0];
     if (!rawDate || !dto.records || !Array.isArray(dto.records)) {
       throw new BadRequestException('Date and records array are required.');
@@ -212,10 +100,9 @@ export class AttendanceService {
 
     const date = new Date(rawDate);
     date.setHours(0, 0, 0, 0);
-    const entityType = dto.entityType || 'student';
 
     const operations = dto.records.map((rec) => {
-      const entityId = rec.id || rec.studentId || rec.staffId;
+      const entityId = rec.id || rec.staffId || rec.studentId;
       const status = (rec.status || 'PRESENT').toUpperCase();
 
       const data: any = {
@@ -224,13 +111,13 @@ export class AttendanceService {
         entityType,
         status,
         remarks: rec.remarks || null,
-        markedBy: dto.markedBy || 'Teacher / System',
+        markedBy: dto.markedBy || 'Admin / System',
         sectionId: dto.sectionId || rec.sectionId || null,
         subjectId: dto.subjectId || rec.subjectId || null,
         periodNumber: dto.periodNumber || null,
       };
 
-      if (entityType === 'student') {
+      if (entityType === 'hostel') {
         data.studentId = entityId;
       } else {
         data.staffId = entityId;
@@ -246,7 +133,7 @@ export class AttendanceService {
     await this.auditService?.log({
       tenantId,
       module: 'Attendance',
-      subModule: entityType === 'staff' ? 'Staff Attendance' : 'Student Roll Call',
+      subModule: entityType === 'hostel' ? 'Hostel Roll Call' : 'Staff Attendance',
       action: 'CREATE',
       recordId: `${entityType}-${rawDate}`,
       recordLabel: `Attendance marked (${entityType}) on ${rawDate}: ${present} present, ${absent} absent/other`,
@@ -262,54 +149,336 @@ export class AttendanceService {
     };
   }
 
+  async getPeriodRecords(
+    tenantId: string,
+    query: { sectionId?: string; subjectId?: string; studentId?: string; date?: string },
+  ) {
+    const sessionWhere: any = {};
+    if (query.sectionId && query.sectionId !== 'ALL') sessionWhere.sectionId = query.sectionId;
+    if (query.subjectId && query.subjectId !== 'ALL') sessionWhere.subjectId = query.subjectId;
+    if (query.date) {
+      const start = new Date(`${query.date}T00:00:00.000Z`);
+      const end = new Date(`${query.date}T23:59:59.999Z`);
+      if (!Number.isNaN(start.getTime())) {
+        sessionWhere.sessionDate = { gte: start, lte: end };
+      }
+    }
+
+    return this.prisma.periodAttendance.findMany({
+      where: {
+        tenantId,
+        ...(query.studentId ? { studentId: query.studentId } : {}),
+        ...(Object.keys(sessionWhere).length > 0 ? { session: sessionWhere } : {}),
+      },
+      include: {
+        student: {
+          select: { id: true, rollNumber: true, firstName: true, lastName: true, sectionId: true },
+        },
+        session: {
+          select: {
+            id: true,
+            sessionDate: true,
+            periodNumber: true,
+            topicTaught: true,
+            sectionId: true,
+            subjectId: true,
+            subject: { select: { id: true, code: true, name: true } },
+            section: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: [{ createdAt: 'desc' }],
+      take: 300,
+    });
+  }
+
+  async correctPeriodAttendance(tenantId: string, id: string, dto: any, user: any) {
+    const reason = String(dto?.reason || dto?.correctionReason || '').trim();
+    if (!reason) {
+      throw new BadRequestException('A correction reason is required.');
+    }
+    const nextStatus = String(dto?.status || '').toUpperCase();
+    if (!VALID_PERIOD_STATUSES.includes(nextStatus)) {
+      throw new BadRequestException(`Invalid status "${dto?.status}". Allowed: ${VALID_PERIOD_STATUSES.join(', ')}.`);
+    }
+
+    const existing = await this.prisma.periodAttendance.findFirst({
+      where: { id, tenantId },
+      include: {
+        student: { select: { rollNumber: true, firstName: true, lastName: true } },
+        session: { select: { subject: { select: { code: true } }, periodNumber: true, sessionDate: true } },
+      },
+    });
+    if (!existing) throw new NotFoundException('Period attendance record not found.');
+
+    const updated = await this.prisma.periodAttendance.update({
+      where: { id },
+      data: {
+        status: nextStatus,
+        correctedBy: user?.id || null,
+        correctedAt: new Date(),
+        correctionReason: reason,
+        remarks: `Corrected: ${reason}`.slice(0, 255),
+      },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Attendance',
+      subModule: 'Period Correction',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `${existing.student?.rollNumber || existing.studentId} (${existing.session?.subject?.code || ''} P${existing.session?.periodNumber || ''}): ${reason}`,
+      oldValue: existing.status,
+      newValue: nextStatus,
+      performedBy: user?.name || user?.email || 'Admin',
+    });
+
+    return updated;
+  }
+
+  async markOnDuty(tenantId: string, dto: any, user: any) {
+    const studentIds: string[] = Array.isArray(dto?.studentIds)
+      ? dto.studentIds.filter(Boolean).map(String)
+      : dto?.studentId
+        ? [String(dto.studentId)]
+        : [];
+    if (studentIds.length === 0) {
+      throw new BadRequestException('At least one studentId is required.');
+    }
+    const reason = String(dto?.reason || '').trim();
+    if (!reason) {
+      throw new BadRequestException('On-duty reason is required.');
+    }
+    if (!dto?.fromDate || !dto?.toDate) {
+      throw new BadRequestException('fromDate and toDate are required.');
+    }
+    const from = new Date(dto.fromDate);
+    const to = new Date(dto.toDate);
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from > to) {
+      throw new BadRequestException('Invalid date range.');
+    }
+    const rangeStart = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate(), 0, 0, 0, 0));
+    const rangeEnd = new Date(Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate(), 23, 59, 59, 999));
+
+    const sessionWhere: any = {
+      sessionDate: { gte: rangeStart, lte: rangeEnd },
+      ...(dto?.subjectId ? { subjectId: String(dto.subjectId) } : {}),
+    };
+
+    const result = await this.prisma.periodAttendance.updateMany({
+      where: {
+        tenantId,
+        studentId: { in: studentIds },
+        status: { in: ['ABSENT', 'ON_LEAVE'] },
+        session: sessionWhere,
+      },
+      data: {
+        status: 'ON_DUTY',
+        remarks: `On-Duty: ${reason}`.slice(0, 255),
+        correctedBy: user?.id || null,
+        correctedAt: new Date(),
+        correctionReason: `On-Duty: ${reason}`,
+      },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Attendance',
+      subModule: 'On-Duty',
+      action: 'UPDATE',
+      recordId: `${studentIds.length}-students`,
+      recordLabel: `Marked ON_DUTY (${result.count} period rows) for ${studentIds.length} student(s): ${reason}`,
+      newValue: `${dto.fromDate}..${dto.toDate}`,
+      performedBy: user?.name || user?.email || 'Admin',
+    });
+
+    return { updatedCount: result.count, studentCount: studentIds.length };
+  }
+
+  async getShortageReport(tenantId: string, query: { sectionId?: string; subjectId?: string }) {
+    const rules = await getAttendanceRules(this.prisma, tenantId);
+    const studentWhere: any = { tenantId, status: { in: ['Active', 'active'] } };
+    if (query.sectionId && query.sectionId !== 'ALL') {
+      studentWhere.sectionId = query.sectionId;
+    }
+
+    const students = await this.prisma.studentProfile.findMany({
+      where: studentWhere,
+      select: {
+        id: true,
+        rollNumber: true,
+        firstName: true,
+        lastName: true,
+        section: { select: { id: true, name: true } },
+      },
+      orderBy: [{ rollNumber: 'asc' }],
+    });
+
+    const attMap = await getAttendanceForStudents(
+      this.prisma,
+      tenantId,
+      students.map((s) => s.id),
+      {
+        subjectId: query.subjectId && query.subjectId !== 'ALL' ? query.subjectId : undefined,
+        allowNoActiveYear: true,
+      },
+    );
+
+    let setupIssue: 'NO_ACTIVE_ACADEMIC_YEAR' | null = null;
+    const items: any[] = [];
+    for (const s of students) {
+      const att = attMap.get(s.id);
+      if (!att) continue;
+      if (att.setupIssue && !setupIssue) setupIssue = att.setupIssue;
+      for (const sub of att.subjects) {
+        if (sub.classesHeld > 0 && (sub.shortage || sub.condoned || sub.condonationLapsed)) {
+          items.push({
+            studentId: s.id,
+            rollNumber: s.rollNumber,
+            studentName: `${s.firstName} ${s.lastName || ''}`.trim(),
+            sectionId: s.section?.id || null,
+            sectionName: s.section?.name || '—',
+            subjectId: sub.subjectId,
+            subjectCode: sub.subjectCode,
+            subjectName: sub.subjectName,
+            classesHeld: sub.classesHeld,
+            present: sub.present,
+            onDutyCredited: sub.onDutyCredited,
+            percentage: sub.percentage,
+            shortage: sub.shortage,
+            condonable: sub.condonable,
+            condoned: sub.condoned,
+            condonationLapsed: sub.condonationLapsed,
+            academicYear: att.academicYear,
+            semester: att.semester,
+          });
+        }
+      }
+    }
+
+    items.sort((a, b) => a.percentage - b.percentage);
+    return { rules, setupIssue, totalStudentsChecked: students.length, items };
+  }
+
+  async approveCondonation(tenantId: string, dto: any, user: any) {
+    const studentId = String(dto?.studentId || '').trim();
+    const subjectId = String(dto?.subjectId || '').trim();
+    const reason = String(dto?.reason || '').trim();
+    if (!studentId || !subjectId || !reason) {
+      throw new BadRequestException('studentId, subjectId, and reason are required.');
+    }
+
+    const att = await getStudentAttendance(this.prisma, tenantId, studentId, { subjectId });
+    const sub = att.subjects.find((s) => s.subjectId === subjectId);
+    if (!sub || sub.classesHeld === 0) {
+      throw new BadRequestException('No period attendance recorded for this student and subject.');
+    }
+    if (sub.percentage >= att.rules.attendanceThresholdPct) {
+      throw new BadRequestException(
+        `Student attendance (${sub.percentage}%) is already at or above ${att.rules.attendanceThresholdPct}%.`,
+      );
+    }
+    if (sub.percentage < att.rules.condonationMinPct) {
+      throw new BadRequestException(
+        `Student attendance (${sub.percentage}%) is below the condonation minimum (${att.rules.condonationMinPct}%).`,
+      );
+    }
+
+    const saved = await this.prisma.attendanceCondonation.upsert({
+      where: {
+        tenantId_studentId_subjectId_academicYear_semester: {
+          tenantId,
+          studentId,
+          subjectId,
+          academicYear: att.academicYear,
+          semester: att.semester,
+        },
+      },
+      update: {
+        pctAtApproval: sub.percentage,
+        reason,
+        evidenceFileId: dto?.evidenceFileId || null,
+        approvedByUserId: user?.id,
+        approvedAt: new Date(),
+      },
+      create: {
+        tenantId,
+        studentId,
+        subjectId,
+        academicYear: att.academicYear,
+        semester: att.semester,
+        pctAtApproval: sub.percentage,
+        reason,
+        evidenceFileId: dto?.evidenceFileId || null,
+        approvedByUserId: user?.id,
+      },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Attendance',
+      subModule: 'Condonation',
+      action: 'CREATE',
+      recordId: saved.id,
+      recordLabel: `Condoned ${sub.subjectCode || subjectId} at ${sub.percentage}%: ${reason}`,
+      newValue: `${sub.percentage}%`,
+      performedBy: user?.name || user?.email || 'Admin',
+    });
+
+    return saved;
+  }
+
   async getDashboardSummary(tenantId: string, dateStr?: string) {
     const targetDate = dateStr ? new Date(dateStr) : new Date();
-    targetDate.setHours(0, 0, 0, 0);
+    const dayStart = new Date(Date.UTC(targetDate.getUTCFullYear(), targetDate.getUTCMonth(), targetDate.getUTCDate(), 0, 0, 0, 0));
+    const dayEnd = new Date(Date.UTC(targetDate.getUTCFullYear(), targetDate.getUTCMonth(), targetDate.getUTCDate(), 23, 59, 59, 999));
 
-    const [totalStudents, totalStaff, todayRecords, allRecords] = await Promise.all([
+    const [totalStudents, totalStaff, todayPeriodAtt, allPeriodAtt, todayStaffRecords, allStaffRecords] = await Promise.all([
       this.prisma.studentProfile.count({ where: { tenantId, status: { in: ['Active', 'active'] } } }),
       this.prisma.staffProfile.count({ where: { tenantId, status: { in: ['active', 'Active'] } } }),
-      this.prisma.attendanceRecord.findMany({
-        where: {
-          tenantId,
-          date: targetDate,
-        },
+      this.prisma.periodAttendance.findMany({
+        where: { tenantId, session: { sessionDate: { gte: dayStart, lte: dayEnd } } },
+        select: { status: true },
+      }),
+      this.prisma.periodAttendance.findMany({
+        where: { tenantId },
+        select: { status: true },
+        take: 5000,
       }),
       this.prisma.attendanceRecord.findMany({
-        where: {
-          tenantId,
-        },
+        where: { tenantId, entityType: { equals: 'staff', mode: 'insensitive' }, date: dayStart },
+        select: { status: true },
+      }),
+      this.prisma.attendanceRecord.findMany({
+        where: { tenantId, entityType: { equals: 'staff', mode: 'insensitive' } },
+        select: { status: true },
+        take: 2000,
       }),
     ]);
 
-    const activeRecords = todayRecords.length > 0 ? todayRecords : allRecords;
-    const studentRecords = activeRecords.filter((r) => r.entityType?.toLowerCase() === 'student');
-    const studentPresent = studentRecords.filter((r) => r.status?.toUpperCase() === 'PRESENT').length;
-    const studentAbsent = studentRecords.filter((r) => r.status?.toUpperCase() === 'ABSENT').length;
-    const studentLate = studentRecords.filter((r) => r.status?.toUpperCase() === 'LATE').length;
+    const studentRows = todayPeriodAtt.length > 0 ? todayPeriodAtt : allPeriodAtt;
+    const studentPresent = studentRows.filter((r) => ['PRESENT', 'LATE', 'ON_DUTY'].includes(String(r.status).toUpperCase())).length;
+    const studentLate = studentRows.filter((r) => String(r.status).toUpperCase() === 'LATE').length;
+    const studentAbsent = studentRows.length - studentPresent;
 
-    const staffRecords = activeRecords.filter((r) => r.entityType?.toLowerCase() === 'staff');
-    const staffPresent = staffRecords.filter((r) => r.status?.toUpperCase() === 'PRESENT').length;
-    const staffAbsent = staffRecords.filter((r) => r.status?.toUpperCase() === 'ABSENT').length;
-    const staffLate = staffRecords.filter((r) => r.status?.toUpperCase() === 'LATE').length;
+    const staffRows = todayStaffRecords.length > 0 ? todayStaffRecords : allStaffRecords;
+    const staffPresent = staffRows.filter((r) => String(r.status).toUpperCase() === 'PRESENT').length;
+    const staffAbsent = staffRows.filter((r) => String(r.status).toUpperCase() === 'ABSENT').length;
+    const staffLate = staffRows.filter((r) => String(r.status).toUpperCase() === 'LATE').length;
 
-    const attendanceRate =
-      studentRecords.length > 0
-        ? Math.round((studentPresent / studentRecords.length) * 100)
-        : totalStudents > 0
-          ? Math.round((studentPresent / totalStudents) * 100)
-          : 0;
+    const attendanceRate = studentRows.length > 0 ? Math.round((studentPresent / studentRows.length) * 100) : 0;
 
     return {
-      date: targetDate.toISOString().split('T')[0],
-      totalRecords: activeRecords.length,
+      date: dayStart.toISOString().split('T')[0],
+      totalRecords: studentRows.length + staffRows.length,
       presentCount: studentPresent + staffPresent,
       absentCount: studentAbsent + staffAbsent,
       lateCount: studentLate + staffLate,
       attendanceRate,
       students: {
         total: totalStudents,
-        marked: studentRecords.length,
+        marked: studentRows.length,
         present: studentPresent,
         absent: studentAbsent,
         late: studentLate,
@@ -317,11 +486,11 @@ export class AttendanceService {
       },
       staff: {
         total: totalStaff,
-        marked: staffRecords.length,
+        marked: staffRows.length,
         present: staffPresent,
         absent: staffAbsent,
         late: staffLate,
-        percentage: staffRecords.length > 0 ? Math.round((staffPresent / staffRecords.length) * 100) : 0,
+        percentage: staffRows.length > 0 ? Math.round((staffPresent / staffRows.length) * 100) : 0,
       },
     };
   }

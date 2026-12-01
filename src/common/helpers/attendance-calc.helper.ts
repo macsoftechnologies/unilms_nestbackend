@@ -1,0 +1,390 @@
+import { BadRequestException } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+
+export interface AttendanceRulesConfig {
+  attendanceThresholdPct: number;
+  attendanceBasis: 'SUBJECT' | 'OVERALL';
+  condonationMinPct: number;
+  onDutyCapPct: number;
+  hallTicketOnShortage: 'BLOCK' | 'PROVISIONAL';
+}
+
+export interface SubjectAttendanceSummary {
+  subjectId: string;
+  subjectCode: string;
+  subjectName: string;
+  classesHeld: number;
+  presentBase: number;
+  onDutyRaw: number;
+  onDutyCredited: number;
+  present: number;
+  absent: number;
+  percentage: number;
+  shortage: boolean;
+  condonable: boolean;
+  condoned: boolean;
+  condonationLapsed: boolean;
+}
+
+export interface StudentAttendanceSummary {
+  studentId: string;
+  academicYear: string | null;
+  semester: string;
+  setupIssue: 'NO_ACTIVE_ACADEMIC_YEAR' | null;
+  rules: AttendanceRulesConfig;
+  subjects: SubjectAttendanceSummary[];
+  overall: {
+    classesHeld: number;
+    present: number;
+    onDutyCredited: number;
+    absent: number;
+    percentage: number;
+    shortage: boolean;
+    condonable: boolean;
+    condoned: boolean;
+  };
+}
+
+export interface AttendanceQueryOptions {
+  subjectId?: string;
+  from?: Date;
+  to?: Date;
+  allowNoActiveYear?: boolean;
+}
+
+export async function getAttendanceRules(
+  prisma: PrismaService,
+  tenantId: string,
+): Promise<AttendanceRulesConfig> {
+  const record = await prisma.platformSetting
+    .findUnique({ where: { key: `${tenantId}:acad_rules` } })
+    .catch(() => null);
+  const saved: any = record?.value && typeof record.value === 'object' ? record.value : {};
+  const num = (v: any, fallback: number, min = 0, max = 100) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
+  };
+  return {
+    attendanceThresholdPct: num(saved.attendanceThresholdPct, 75, 1, 100),
+    attendanceBasis: saved.attendanceBasis === 'OVERALL' ? 'OVERALL' : 'SUBJECT',
+    condonationMinPct: num(saved.condonationMinPct, 65, 0, 100),
+    onDutyCapPct: num(saved.onDutyCapPct, 10, 0, 100),
+    hallTicketOnShortage: saved.hallTicketOnShortage === 'PROVISIONAL' ? 'PROVISIONAL' : 'BLOCK',
+  };
+}
+
+export async function getActiveAcademicYear(
+  prisma: PrismaService,
+  tenantId: string,
+  allowNoActiveYear = false,
+): Promise<{ name: string; startDate: Date } | null> {
+  const activeYear = await prisma.academicYear.findFirst({
+    where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
+    orderBy: { startDate: 'desc' },
+    select: { name: true, startDate: true },
+  });
+  if (!activeYear && !allowNoActiveYear) {
+    throw new BadRequestException('Set an active academic year first.');
+  }
+  return activeYear || null;
+}
+
+export async function getStudentAcademicContext(
+  prisma: PrismaService,
+  tenantId: string,
+  studentId: string,
+): Promise<{ academicYear: string; semester: string; periodStart: Date }> {
+  const [activeYear, student] = await Promise.all([
+    getActiveAcademicYear(prisma, tenantId, false),
+    prisma.studentProfile
+      .findFirst({
+        where: { id: studentId, tenantId },
+        select: { currentSemester: true },
+      })
+      .catch(() => null),
+  ]);
+  return {
+    academicYear: activeYear!.name,
+    semester: String(student?.currentSemester || 1),
+    periodStart: activeYear!.startDate,
+  };
+}
+
+function emptyStudentSummary(
+  studentId: string,
+  academicYear: string | null,
+  semester: string,
+  rules: AttendanceRulesConfig,
+  setupIssue: 'NO_ACTIVE_ACADEMIC_YEAR' | null = null,
+): StudentAttendanceSummary {
+  return {
+    studentId,
+    academicYear,
+    semester,
+    setupIssue,
+    rules,
+    subjects: [],
+    overall: {
+      classesHeld: 0,
+      present: 0,
+      onDutyCredited: 0,
+      absent: 0,
+      percentage: 0,
+      shortage: false,
+      condonable: false,
+      condoned: false,
+    },
+  };
+}
+
+/**
+ * Batch single-source attendance calculation for many students in O(1) queries
+ * (rules + activeYear + students + periodAttendances + condonations).
+ */
+export async function getAttendanceForStudents(
+  prisma: PrismaService,
+  tenantId: string,
+  studentIds: string[],
+  options?: AttendanceQueryOptions,
+): Promise<Map<string, StudentAttendanceSummary>> {
+  const result = new Map<string, StudentAttendanceSummary>();
+  const uniqueIds = Array.from(new Set(studentIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return result;
+
+  const { subjectId, from, to, allowNoActiveYear = false } = options || {};
+
+  const [rules, activeYear, studentRows] = await Promise.all([
+    getAttendanceRules(prisma, tenantId),
+    getActiveAcademicYear(prisma, tenantId, allowNoActiveYear),
+    prisma.studentProfile.findMany({
+      where: { tenantId, id: { in: uniqueIds } },
+      select: { id: true, currentSemester: true },
+    }),
+  ]);
+
+  const semesterByStudent = new Map<string, string>();
+  for (const s of studentRows) {
+    semesterByStudent.set(s.id, String(s.currentSemester || 1));
+  }
+
+  if (!activeYear) {
+    for (const sid of uniqueIds) {
+      result.set(
+        sid,
+        emptyStudentSummary(sid, null, semesterByStudent.get(sid) || '1', rules, 'NO_ACTIVE_ACADEMIC_YEAR'),
+      );
+    }
+    return result;
+  }
+
+  const effectiveFrom = from ?? activeYear.startDate;
+  const effectiveTo = to ?? new Date();
+  const CHUNK_SIZE = 5000;
+
+  type AggRow = {
+    studentId: string;
+    subjectId: string;
+    status: string;
+    n: number;
+  };
+
+  const aggRows: AggRow[] = [];
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+    const chunkRows = subjectId
+      ? await prisma.$queryRaw<AggRow[]>`
+          SELECT pa."studentId"::text AS "studentId", cs."subjectId"::text AS "subjectId", UPPER(pa.status) AS status, COUNT(*)::int AS n
+          FROM period_attendances pa
+          JOIN class_sessions cs ON cs.id = pa."sessionId"
+          WHERE pa."tenantId" = ${tenantId}::uuid
+            AND pa."studentId" = ANY(${chunk}::uuid[])
+            AND cs."sessionDate" BETWEEN ${effectiveFrom} AND ${effectiveTo}
+            AND cs."subjectId" = ${subjectId}::uuid
+          GROUP BY 1, 2, 3
+        `
+      : await prisma.$queryRaw<AggRow[]>`
+          SELECT pa."studentId"::text AS "studentId", cs."subjectId"::text AS "subjectId", UPPER(pa.status) AS status, COUNT(*)::int AS n
+          FROM period_attendances pa
+          JOIN class_sessions cs ON cs.id = pa."sessionId"
+          WHERE pa."tenantId" = ${tenantId}::uuid
+            AND pa."studentId" = ANY(${chunk}::uuid[])
+            AND cs."sessionDate" BETWEEN ${effectiveFrom} AND ${effectiveTo}
+          GROUP BY 1, 2, 3
+        `;
+    aggRows.push(...chunkRows);
+  }
+
+  const distinctSubjectIds = Array.from(new Set(aggRows.map((r) => r.subjectId).filter(Boolean)));
+  const [subjectRows, condonationRows] = await Promise.all([
+    distinctSubjectIds.length > 0
+      ? prisma.subject.findMany({
+          where: { tenantId, id: { in: distinctSubjectIds } },
+          select: { id: true, code: true, name: true },
+        })
+      : Promise.resolve([]),
+    prisma.attendanceCondonation.findMany({
+      where: {
+        tenantId,
+        studentId: { in: uniqueIds },
+        academicYear: activeYear.name,
+        ...(subjectId ? { subjectId } : {}),
+      },
+      select: { studentId: true, subjectId: true, semester: true },
+    }),
+  ]);
+
+  const subjectMeta = new Map<string, { code: string; name: string }>();
+  for (const sub of subjectRows) {
+    subjectMeta.set(sub.id, { code: sub.code || '', name: sub.name || 'Subject' });
+  }
+
+  const condonedByStudent = new Map<string, Set<string>>();
+  for (const c of condonationRows) {
+    const stuSem = semesterByStudent.get(c.studentId) || '1';
+    if (String(c.semester) !== stuSem) continue;
+    let set = condonedByStudent.get(c.studentId);
+    if (!set) {
+      set = new Set<string>();
+      condonedByStudent.set(c.studentId, set);
+    }
+    set.add(c.subjectId);
+  }
+
+  const bucketsByStudent = new Map<
+    string,
+    Map<
+      string,
+      {
+        subjectId: string;
+        subjectCode: string;
+        subjectName: string;
+        classesHeld: number;
+        presentBase: number;
+        onDutyRaw: number;
+        absent: number;
+      }
+    >
+  >();
+
+  for (const row of aggRows) {
+    const subId = row.subjectId;
+    if (!subId) continue;
+    let stuMap = bucketsByStudent.get(row.studentId);
+    if (!stuMap) {
+      stuMap = new Map();
+      bucketsByStudent.set(row.studentId, stuMap);
+    }
+    let bucket = stuMap.get(subId);
+    if (!bucket) {
+      const meta = subjectMeta.get(subId);
+      bucket = {
+        subjectId: subId,
+        subjectCode: meta?.code || '',
+        subjectName: meta?.name || 'Subject',
+        classesHeld: 0,
+        presentBase: 0,
+        onDutyRaw: 0,
+        absent: 0,
+      };
+      stuMap.set(subId, bucket);
+    }
+    const cnt = Number(row.n || 0);
+    bucket.classesHeld += cnt;
+    const st = String(row.status || '').toUpperCase();
+    if (st === 'PRESENT' || st === 'LATE') {
+      bucket.presentBase += cnt;
+    } else if (st === 'ON_DUTY') {
+      bucket.onDutyRaw += cnt;
+    } else {
+      bucket.absent += cnt;
+    }
+  }
+
+  for (const sid of uniqueIds) {
+    const sem = semesterByStudent.get(sid) || '1';
+    const stuMap = bucketsByStudent.get(sid);
+    if (!stuMap || stuMap.size === 0) {
+      result.set(sid, emptyStudentSummary(sid, activeYear.name, sem, rules, null));
+      continue;
+    }
+
+    const condonedSet = condonedByStudent.get(sid) || new Set<string>();
+    const subjects: SubjectAttendanceSummary[] = Array.from(stuMap.values()).map((b) => {
+      const maxOd = (b.classesHeld * rules.onDutyCapPct) / 100;
+      const onDutyCredited = Math.min(b.onDutyRaw, maxOd);
+      const present = b.presentBase + onDutyCredited;
+      const percentage = b.classesHeld > 0 ? Number(((present / b.classesHeld) * 100).toFixed(2)) : 0;
+      const hasCondonation = condonedSet.has(b.subjectId);
+      const condoned = hasCondonation && percentage >= rules.condonationMinPct;
+      const condonationLapsed = hasCondonation && percentage < rules.condonationMinPct;
+      const belowThreshold = b.classesHeld > 0 && percentage < rules.attendanceThresholdPct;
+      const shortage = belowThreshold && !condoned;
+      const condonable = belowThreshold && !condoned && percentage >= rules.condonationMinPct;
+      return {
+        subjectId: b.subjectId,
+        subjectCode: b.subjectCode,
+        subjectName: b.subjectName,
+        classesHeld: b.classesHeld,
+        presentBase: b.presentBase,
+        onDutyRaw: b.onDutyRaw,
+        onDutyCredited: Number(onDutyCredited.toFixed(2)),
+        present: Number(present.toFixed(2)),
+        absent: b.absent,
+        percentage,
+        shortage,
+        condonable,
+        condoned,
+        condonationLapsed,
+      };
+    });
+
+    const totalHeld = subjects.reduce((s, x) => s + x.classesHeld, 0);
+    const totalPresent = subjects.reduce((s, x) => s + x.present, 0);
+    const totalOd = subjects.reduce((s, x) => s + x.onDutyCredited, 0);
+    const totalAbsent = subjects.reduce((s, x) => s + x.absent, 0);
+    const overallPct = totalHeld > 0 ? Number(((totalPresent / totalHeld) * 100).toFixed(2)) : 0;
+    const overallBelow = totalHeld > 0 && overallPct < rules.attendanceThresholdPct;
+    const allShortageCondoned = subjects.length > 0 && subjects.every((s) => !s.shortage);
+
+    result.set(sid, {
+      studentId: sid,
+      academicYear: activeYear.name,
+      semester: sem,
+      setupIssue: null,
+      rules,
+      subjects,
+      overall: {
+        classesHeld: totalHeld,
+        present: Number(totalPresent.toFixed(2)),
+        onDutyCredited: Number(totalOd.toFixed(2)),
+        absent: totalAbsent,
+        percentage: overallPct,
+        shortage:
+          rules.attendanceBasis === 'OVERALL'
+            ? overallBelow && !allShortageCondoned
+            : subjects.some((s) => s.shortage),
+        condonable: overallBelow && overallPct >= rules.condonationMinPct && !allShortageCondoned,
+        condoned: allShortageCondoned && overallBelow,
+      },
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Single source of truth for student attendance percentages, shortage, OD cap,
+ * and condonation status — computed exclusively from ClassSession + PeriodAttendance.
+ */
+export async function getStudentAttendance(
+  prisma: PrismaService,
+  tenantId: string,
+  studentId: string,
+  options?: AttendanceQueryOptions,
+): Promise<StudentAttendanceSummary> {
+  const map = await getAttendanceForStudents(prisma, tenantId, [studentId], options);
+  const entry = map.get(studentId);
+  if (entry) return entry;
+  const rules = await getAttendanceRules(prisma, tenantId);
+  return emptyStudentSummary(studentId, null, '1', rules, options?.allowNoActiveYear ? 'NO_ACTIVE_ACADEMIC_YEAR' : null);
+}

@@ -160,21 +160,36 @@ export async function computeStudentCgpaAndBacklogs(
 
   const latestMarks = Array.from(latestBySubject.values());
   const scheduleIds = Array.from(new Set(latestMarks.map((m) => m.scheduleId).filter(Boolean)));
-  const scaleKeys = scheduleIds.map((id) => `unilms_grading_scale_${id}`);
-
-  const scaleSettings =
-    scaleKeys.length > 0
-      ? await prisma.platformSetting.findMany({
-          where: { key: { in: scaleKeys } },
-          select: { key: true, value: true },
-        })
-      : [];
   const scaleBySchedule = new Map<string, GradingScaleConfig>();
-  for (const s of scaleSettings) {
-    const schedId = s.key.replace('unilms_grading_scale_', '');
-    const val = typeof s.value === 'string' ? JSON.parse(s.value) : s.value;
-    if (val && typeof val === 'object') {
-      scaleBySchedule.set(schedId, val as GradingScaleConfig);
+
+  if (scheduleIds.length > 0) {
+    const dbScales = await prisma.gradingScale.findMany({
+      where: { tenantId, scheduleId: { in: scheduleIds } },
+      select: { scheduleId: true, name: true, regulationCode: true, bandsJson: true },
+    });
+    for (const gs of dbScales) {
+      if (gs.scheduleId && Array.isArray(gs.bandsJson)) {
+        scaleBySchedule.set(gs.scheduleId, {
+          key: gs.regulationCode || gs.name,
+          bands: gs.bandsJson as unknown as GradingScaleBand[],
+        });
+      }
+    }
+
+    const missingScheduleIds = scheduleIds.filter((id) => !scaleBySchedule.has(id));
+    if (missingScheduleIds.length > 0) {
+      const scaleKeys = missingScheduleIds.map((id) => `unilms_grading_scale_${id}`);
+      const scaleSettings = await prisma.platformSetting.findMany({
+        where: { key: { in: scaleKeys } },
+        select: { key: true, value: true },
+      });
+      for (const s of scaleSettings) {
+        const schedId = s.key.replace('unilms_grading_scale_', '');
+        const val = typeof s.value === 'string' ? JSON.parse(s.value) : s.value;
+        if (val && typeof val === 'object') {
+          scaleBySchedule.set(schedId, val as GradingScaleConfig);
+        }
+      }
     }
   }
 

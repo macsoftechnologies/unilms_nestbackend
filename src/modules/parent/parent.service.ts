@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
 import { computeStudentCgpaAndBacklogs } from '../../common/helpers/student-academics.helper';
+import { getAttendanceRules, getStudentAttendance } from '../../common/helpers/attendance-calc.helper';
 
 @Injectable()
 export class ParentService {
@@ -59,9 +60,8 @@ export class ParentService {
 
   /** College attendance threshold (setting `acad_rules`), 75% when not set. */
   private async getAttendanceThreshold(tenantId: string): Promise<number> {
-    const rec = await this.prisma.platformSetting.findUnique({ where: { key: `${tenantId}:acad_rules` } }).catch(() => null);
-    const v = Number((rec?.value as any)?.attendanceThresholdPct);
-    return Number.isFinite(v) && v >= 1 && v <= 100 ? v : 75;
+    const rules = await getAttendanceRules(this.prisma, tenantId);
+    return rules.attendanceThresholdPct;
   }
 
   private async verifyWardAccess(tenantId: string, studentId: string, currentUser?: any) {
@@ -136,18 +136,10 @@ export class ParentService {
       throw new NotFoundException(`Student #${studentId} not found.`);
     }
 
-    // Derive calculated aggregates
-    const totalPeriodAtt = (student.periodAttendances || []).length;
-    const totalDailyAtt = (student.attendanceRecords || []).length;
-    const totalSessions = totalPeriodAtt + totalDailyAtt;
-
-    const presentPeriod = (student.periodAttendances || []).filter((a: any) => a.status.toUpperCase() === 'PRESENT').length;
-    const presentDaily = (student.attendanceRecords || []).filter((a: any) => a.status.toUpperCase() === 'PRESENT').length;
-    const presentCount = presentPeriod + presentDaily;
-
-    // No classes recorded yet → no percentage (never a made-up 100%).
-    const attendancePct = totalSessions > 0 ? Math.round((presentCount / totalSessions) * 100) : null;
-    const attendanceThresholdPct = await this.getAttendanceThreshold(tenantId);
+    const attSummary = await getStudentAttendance(this.prisma, tenantId, studentId, { allowNoActiveYear: true });
+    // No classes recorded yet -> no percentage (never a made-up 100%).
+    const attendancePct = attSummary.overall.classesHeld > 0 ? attSummary.overall.percentage : null;
+    const attendanceThresholdPct = attSummary.rules.attendanceThresholdPct;
 
     const totalMarksScored = (student.examMarks || []).reduce((sum: number, m: any) => sum + (Number(m.marksObtained) || 0), 0);
     const maxPossible = (student.examMarks || []).reduce((sum: number, m: any) => sum + (Number(m.maxMarks) || 100), 0);
@@ -169,26 +161,20 @@ export class ParentService {
       metrics: {
         attendancePct,
         attendanceThresholdPct,
+        attendanceSetupIssue: attSummary.setupIssue,
         academicPct,
         feePending: totalDue,
         activeRemarks: (student.parentRemarks || []).length,
       },
-      recentAttendance: [
-        ...(student.attendanceRecords || []).map((r: any) => ({
-          id: r.id,
-          date: r.date,
-          status: r.status,
-          subject: r.subject?.name || 'Core Curriculum',
-          markedBy: r.markedBy || 'Faculty',
-        })),
-        ...(student.periodAttendances || []).map((p: any) => ({
+      recentAttendance: (student.periodAttendances || [])
+        .map((p: any) => ({
           id: p.id,
           date: p.createdAt,
           status: p.status,
           subject: p.session?.subject?.name || 'Academic Lecture',
           markedBy: 'Faculty',
-        })),
-      ].slice(0, 10),
+        }))
+        .slice(0, 10),
       recentMarks: student.examMarks,
       feeInvoices: student.invoices,
       remarks: (student.parentRemarks || []).map((r: any) => ({
@@ -268,43 +254,28 @@ export class ParentService {
 
     if (!student) throw new NotFoundException('Student not found');
 
-    const dailyRecords = student.attendanceRecords || [];
     const periodRecords = student.periodAttendances || [];
+    const attSummary = await getStudentAttendance(this.prisma, tenantId, studentId, { allowNoActiveYear: true });
 
-    const totalSessions = dailyRecords.length + periodRecords.length;
-    const presentCount =
-      dailyRecords.filter((r) => r.status.toUpperCase() === 'PRESENT').length +
-      periodRecords.filter((r) => r.status.toUpperCase() === 'PRESENT').length;
-    const absentCount =
-      dailyRecords.filter((r) => r.status.toUpperCase() === 'ABSENT').length +
-      periodRecords.filter((r) => r.status.toUpperCase() === 'ABSENT').length;
-    const lateCount =
-      dailyRecords.filter((r) => r.status.toUpperCase() === 'LATE').length +
-      periodRecords.filter((r) => r.status.toUpperCase() === 'LATE').length;
+    const totalSessions = attSummary.overall.classesHeld;
+    const presentCount = attSummary.overall.present;
+    const absentCount = attSummary.overall.absent;
+    const lateCount = periodRecords.filter((r) => String(r.status).toUpperCase() === 'LATE').length;
+    const onDutyCount = periodRecords.filter((r) => String(r.status).toUpperCase() === 'ON_DUTY').length;
+    const onLeaveCount = periodRecords.filter((r) => String(r.status).toUpperCase() === 'ON_LEAVE').length;
 
-    const rate = totalSessions > 0 ? Math.round((presentCount / totalSessions) * 100) : 0;
-    const threshold = await this.getAttendanceThreshold(tenantId);
+    const rate = attSummary.overall.percentage;
+    const threshold = attSummary.rules.attendanceThresholdPct;
 
-    const records = [
-      ...dailyRecords.map((r) => ({
-        id: r.id,
-        date: r.date.toISOString().split('T')[0],
-        courseName: r.subject?.name || 'Core Curriculum',
-        courseCode: r.subject?.code || 'GEN',
-        topic: r.remarks || 'Classroom Lecture & Lab Session',
-        status: r.status,
-        markedBy: r.staff ? `${r.staff.firstName} ${r.staff.lastName || ''}`.trim() : (r.markedBy || 'Faculty'),
-      })),
-      ...periodRecords.map((p) => ({
-        id: p.id,
-        date: p.createdAt.toISOString().split('T')[0],
-        courseName: p.session?.subject?.name || 'Subject Session',
-        courseCode: p.session?.subject?.code || 'LEC',
-        topic: p.remarks || 'Period Roll-Call',
-        status: p.status,
-        markedBy: 'Faculty',
-      })),
-    ];
+    const records = periodRecords.map((p) => ({
+      id: p.id,
+      date: (p.session?.sessionDate || p.createdAt).toISOString().split('T')[0],
+      courseName: p.session?.subject?.name || 'Subject Session',
+      courseCode: p.session?.subject?.code || 'LEC',
+      topic: p.session?.topicTaught || p.remarks || 'Period Roll-Call',
+      status: p.status,
+      markedBy: 'Faculty',
+    }));
 
     return {
       student: {
@@ -321,9 +292,15 @@ export class ParentService {
         presentCount,
         absentCount,
         lateCount,
+        onDutyCount,
+        onLeaveCount,
         attendanceThresholdPct: threshold,
-        shortageStatus: totalSessions === 0 ? 'NO_DATA' : rate >= threshold ? 'ELIGIBLE' : 'SHORTAGE',
+        shortageStatus: totalSessions === 0 ? 'NO_DATA' : attSummary.overall.shortage ? 'SHORTAGE' : 'ELIGIBLE',
+        setupIssue: attSummary.setupIssue,
       },
+      setupIssue: attSummary.setupIssue,
+      subjects: attSummary.subjects,
+      rules: attSummary.rules,
       records,
     };
   }

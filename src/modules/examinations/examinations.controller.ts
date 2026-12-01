@@ -219,4 +219,130 @@ export class ExaminationsController {
     const tenantId = this.ensureTenant(tenant);
     return this.examsService.decideApplication(tenantId, user, id, dto);
   }
+
+  @Get('invigilation')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List examination invigilation duties' })
+  async getInvigilation(@CurrentTenant() tenant: Tenant) {
+    return this.examsService.getInvigilationDuties(this.ensureTenant(tenant));
+  }
+
+  @Post('invigilation')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Create examination invigilation duty' })
+  async createInvigilation(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
+    return this.examsService.createInvigilationDuty(this.ensureTenant(tenant), dto);
+  }
+
+  @Patch('invigilation/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Update examination invigilation duty status' })
+  async updateInvigilation(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
+    return this.examsService.updateInvigilationDuty(this.ensureTenant(tenant), id, dto);
+  }
+
+  @Delete('invigilation/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Delete examination invigilation duty' })
+  async deleteInvigilation(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
+    return this.examsService.deleteInvigilationDuty(this.ensureTenant(tenant), id);
+  }
+
+  @Get('papers')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List examination question papers (faculty scoped to assigned papers; locked questions hidden)' })
+  async getPapers(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    return this.examsService.getQuestionPapers(this.ensureTenant(tenant), user);
+  }
+
+  @Post('papers')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Create examination question paper' })
+  async createPaper(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    return this.examsService.createQuestionPaper(this.ensureTenant(tenant), dto, user);
+  }
+
+  @Patch('papers/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Update examination question paper (faculty restricted to own unlocked papers)' })
+  async updatePaper(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string, @Body() dto: any) {
+    return this.examsService.updateQuestionPaper(this.ensureTenant(tenant), id, dto, user);
+  }
+
+  @Delete('papers/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Delete examination question paper' })
+  async deletePaper(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
+    return this.examsService.deleteQuestionPaper(this.ensureTenant(tenant), id);
+  }
+
+  @Get('external-registrations')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'List external examination registrations' })
+  async getExternalRegistrations(@CurrentTenant() tenant: Tenant) {
+    return this.examsService.getExternalRegistrations(this.ensureTenant(tenant));
+  }
+
+  @Post('external-registrations')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Create external examination registration with sequence number' })
+  async createExternalRegistration(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
+    return this.examsService.createExternalRegistration(this.ensureTenant(tenant), dto);
+  }
+
+  @Patch('external-registrations/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Update external examination registration' })
+  async updateExternalRegistration(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
+    return this.examsService.updateExternalRegistration(this.ensureTenant(tenant), id, dto);
+  }
+
+  @Delete('external-registrations/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Delete external examination registration' })
+  async deleteExternalRegistration(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
+    return this.examsService.deleteExternalRegistration(this.ensureTenant(tenant), id);
+  }
+
+  @Get('finance')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'List examination finance & remuneration records' })
+  async getExamFinance(@CurrentTenant() tenant: Tenant) {
+    return this.examsService.getExamFinanceRecords(this.ensureTenant(tenant));
+  }
+
+  @Post('finance')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Create examination finance record' })
+  async createExamFinance(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
+    return this.examsService.createExamFinanceRecord(this.ensureTenant(tenant), dto);
+  }
+
+  @Patch('finance/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Update examination finance record' })
+  async updateExamFinance(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
+    return this.examsService.updateExamFinanceRecord(this.ensureTenant(tenant), id, dto);
+  }
+
+  @Delete('finance/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Delete examination finance record' })
+  async deleteExamFinance(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
+    return this.examsService.deleteExamFinanceRecord(this.ensureTenant(tenant), id);
+  }
+
+  @Get('grading-scales')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List grading scales (optionally filtered by scheduleId)' })
+  async getGradingScales(@CurrentTenant() tenant: Tenant, @Query('scheduleId') scheduleId?: string) {
+    return this.examsService.getGradingScales(this.ensureTenant(tenant), scheduleId);
+  }
+
+  @Post('grading-scales')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Save or update grading scale in database' })
+  async saveGradingScale(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
+    return this.examsService.saveGradingScale(this.ensureTenant(tenant), dto);
+  }
 }
