@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
 @Injectable()
 export class FinanceService {
@@ -282,13 +283,14 @@ export class FinanceService {
     }
     const total = Number(dto.totalAmount);
 
+    const academicYear = dto.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
     const created = await this.prisma.studentInvoice.create({
       data: {
         tenantId,
         studentId: dto.studentId,
         invoiceNumber: invNum,
         title: dto.title || 'Term Tuition & Academic Dues',
-        academicYear: dto.academicYear || '2026-2027',
+        academicYear,
         semester: dto.semester || 'Semester 1',
         totalAmount: total,
         paidAmount: 0,
@@ -355,6 +357,7 @@ export class FinanceService {
       return { count: 0, message: 'No enrolled students found matching target filter.' };
     }
 
+    const academicYear = dto.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
     const created = [];
     for (const student of students) {
       const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('invoice_number_seq')::bigint AS seq`;
@@ -365,7 +368,7 @@ export class FinanceService {
           studentId: student.id,
           invoiceNumber: invNum,
           title: dto.title || 'Term Tuition & Academic Package',
-          academicYear: dto.academicYear || '2026-2027',
+          academicYear,
           semester: dto.semester || 'Semester 1',
           totalAmount: Number(dto.totalAmount),
           paidAmount: 0,

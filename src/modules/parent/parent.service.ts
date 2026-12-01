@@ -3,7 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
 import { computeStudentCgpaAndBacklogs } from '../../common/helpers/student-academics.helper';
-import { getAttendanceRules, getStudentAttendance } from '../../common/helpers/attendance-calc.helper';
+import { getAttendanceRules, getStudentAttendance, getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
 @Injectable()
 export class ParentService {
@@ -341,11 +341,13 @@ export class ParentService {
         message: 'Pay at the accounts office or transfer to the institutional bank account below and collect your receipt from the accounts desk.',
         bankAccounts,
       },
-      invoices: invoices.map((inv) => ({
-        id: inv.id,
-        invoiceNumber: inv.invoiceNumber,
-        title: inv.title || 'Tuition & Academic Semester Fees',
-        academicYear: inv.academicYear || '2026-2027',
+      invoices: await (async () => {
+        const activeYear = await getActiveAcademicYear(this.prisma, tenantId, true);
+        return invoices.map((inv) => ({
+          id: inv.id,
+          invoiceNumber: inv.invoiceNumber,
+          title: inv.title || 'Tuition & Academic Semester Fees',
+          academicYear: inv.academicYear || activeYear?.name || '',
         semester: inv.semester || 'Semester 1',
         totalAmount: Number(inv.totalAmount),
         paidAmount: Number(inv.paidAmount),
@@ -353,7 +355,8 @@ export class ParentService {
         dueDate: inv.dueDate,
         status: inv.status,
         payments: inv.payments,
-      })),
+      }));
+      })(),
     };
   }
 

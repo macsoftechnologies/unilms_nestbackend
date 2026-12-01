@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
-import { getStudentAttendance } from '../../common/helpers/attendance-calc.helper';
+import { getStudentAttendance, getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
 @Injectable()
 export class ExaminationsService {
@@ -781,6 +781,7 @@ export class ExaminationsService {
       let invoiceId: string | null = null;
       const examFee = Number(exam?.examFee || 0);
       if (decision === 'Approved' && examFee > 0) {
+        const resolvedExamYear = exam?.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
         const invSeqRows = await tx.$queryRaw<Array<{ seq: bigint }>>`
           SELECT nextval('invoice_number_seq')::bigint AS seq
         `;
@@ -795,7 +796,7 @@ export class ExaminationsService {
             studentId: app.studentId!,
             invoiceNumber: invNum,
             title: `Exam Fee: ${app.examName}`,
-            academicYear: exam?.academicYear || '2026-2027',
+            academicYear: resolvedExamYear,
             semester: String(exam?.semester || '1'),
             totalAmount: examFee,
             paidAmount: 0,

@@ -3,7 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 import { AccessService } from '../../common/access/access.service';
 import { CLASS_TEACHER_GROUP_NAME } from '../../common/constants/standard-access-groups';
-import { getStudentAttendance, getAttendanceForStudents } from '../../common/helpers/attendance-calc.helper';
+import { getStudentAttendance, getAttendanceForStudents, getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
 @Injectable()
 export class FacultyService {
@@ -545,7 +545,7 @@ export class FacultyService {
     if (hodDepartmentId) {
       await this.verifyHodDepartmentAccess(tenantId, hodDepartmentId, data.staffId, data.subjectId);
     }
-    const academicYear = data.academicYear || '2026-2027';
+    const academicYear = data.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
     const duplicate = await this.prisma.facultySubjectAllocation.findFirst({
       where: {
         tenantId,

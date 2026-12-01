@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
 @Injectable()
 export class TransportService {
@@ -333,13 +334,14 @@ export class TransportService {
       passNumber = `BUS-PASS-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
     }
     const rfidCardNo = dto.rfidCardNo || dto.rfid_card_no || null;
+    const academicYear = dto.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
     const created = await this.prisma.transportSubscription.create({
       data: {
         tenant: { connect: { id: tenantId } },
         student: { connect: { id: dto.studentId || dto.student_id } },
         route: { connect: { id: dto.routeId || dto.route_id } },
         stop: { connect: { id: dto.stopId || dto.halt_id } },
-        academicYear: dto.academicYear || '2026-2027',
+        academicYear,
         rfidCardNo,
         feeStatus: dto.feeStatus || dto.fee_status || 'Paid',
         annualFee: Number(dto.annualFee || dto.annual_fee || 16000),
@@ -560,7 +562,7 @@ export class TransportService {
         studentId,
         routeId: route.id,
         stopId: dto?.stopId || null,
-        academicYear: String(dto?.academicYear || '2026-2027').trim(),
+        academicYear: dto?.academicYear ? String(dto.academicYear).trim() : (await getActiveAcademicYear(this.prisma, tenantId))!.name,
         reason: dto?.reason ? String(dto.reason).trim() : null,
         status: 'Pending',
       },
@@ -712,13 +714,14 @@ export class TransportService {
         const routeFee = Number(req.route?.annualFee ?? 0);
         const fee = routeFee > 0 ? routeFee : Number(stop.stopFee ?? 0);
 
+        const resolvedYear = req.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
         const sub = await tx.transportSubscription.create({
           data: {
             tenantId,
             studentId: req.studentId,
             routeId: req.routeId,
             stopId: stop.id,
-            academicYear: req.academicYear || '2026-2027',
+            academicYear: resolvedYear,
             passNumber,
             annualFee: fee,
             feeStatus: fee > 0 ? 'Invoiced' : 'Free',
@@ -742,7 +745,7 @@ export class TransportService {
               studentId: req.studentId,
               invoiceNumber: invNum,
               title: `Transport Pass (${passNumber}): Route ${req.route?.routeNumber}`,
-              academicYear: req.academicYear || '2026-2027',
+              academicYear: resolvedYear,
               semester: '1',
               totalAmount: fee,
               paidAmount: 0,
