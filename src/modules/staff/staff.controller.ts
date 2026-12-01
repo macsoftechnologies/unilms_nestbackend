@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Put,
+  Patch,
   Delete,
   Body,
   Param,
@@ -151,6 +152,33 @@ export class StaffController {
   async deleteChecklist(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
     return this.staffService.deleteChecklist(tenantId, id);
+  }
+
+  // ==========================================
+  // STAFF APPRAISALS
+  // ==========================================
+  @Get('appraisals')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
+  @ApiOperation({ summary: 'List staff performance appraisals' })
+  async getAppraisals(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.staffService.getAppraisals(tenantId, query);
+  }
+
+  @Post('appraisals')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Create staff performance appraisal' })
+  async createAppraisal(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.staffService.createAppraisal(tenantId, dto, user);
+  }
+
+  @Patch('appraisals/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Update staff performance appraisal (forward-only status; closed is read-only)' })
+  async updateAppraisal(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.staffService.updateAppraisal(tenantId, id, dto, user);
   }
 
   // ==========================================

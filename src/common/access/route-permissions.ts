@@ -404,6 +404,7 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRequirement> = {
   'GET obe/matrix/:subjectId': need('acad_obe', 'acad_attainment'),
   'POST obe/matrix/mapping': need('acad_obe'),
   'GET obe/attainment-report': need('acad_attainment', 'acad_obe', 'mis_academic_reports'),
+  'GET obe/po-attainment': need('acad_attainment', 'acad_obe', 'mis_academic_reports'),
 
   // ---------- Payroll ----------
   'GET payroll/runs': need('hr_payroll'),
@@ -465,6 +466,9 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRequirement> = {
   'GET staff': need('staff_view', 'staff_manage', 'hr_employees', 'acad_faculty', 'hr_payroll', 'hr_leaves'),
   'POST staff': need('hr_employees'),
   'POST staff/bulk-import': need('hr_employees'),
+  'GET staff/appraisals': need('staff_view', 'staff_manage', 'hr_employees'),
+  'POST staff/appraisals': need('staff_manage', 'hr_employees'),
+  'PATCH staff/appraisals/:id': need('staff_manage', 'hr_employees'),
   'GET staff/duties': need('staff_view', 'staff_manage'),
   'POST staff/duties': need('staff_manage'),
   'PUT staff/duties/:id': need('staff_manage'),
@@ -577,7 +581,6 @@ export const SETTING_KEY_PERMISSIONS: Record<string, string[]> = {
   org_assignment_submissions: ['lms_assignments'],
   'obe_*': ['acad_obe'],
   org_hr_settings: ['hr_employees'],
-  org_hr_appraisals: ['hr_appraisals'],
   org_lms_courses: ['lms_courses'],
   'unilms_correspondence_*': ['corr_send'],
 };

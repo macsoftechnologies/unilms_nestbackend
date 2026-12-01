@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
 export const STANDARD_ENGINEERING_OUTCOMES = [
   { code: 'PO1', title: 'Engineering Knowledge', description: 'Apply mathematics, natural sciences, and engineering fundamentals to solve complex engineering problems.' },
@@ -472,7 +473,8 @@ export class ObeService {
     return saved;
   }
 
-  async calculateAttainmentReport(tenantId: string, subjectId: string, academicYear: string, user?: any) {
+  async calculateAttainmentReport(tenantId: string, subjectId: string, academicYear?: string, user?: any) {
+    const resolvedYear = academicYear || (await getActiveAcademicYear(this.prisma, tenantId, false))!.name;
     const scope = await this.getFacultyObeScope(tenantId, user);
     if (scope && !scope.subjectIds.includes(subjectId)) {
       throw new ForbiddenException('You can only view attainment reports for your assigned subjects.');
@@ -514,10 +516,126 @@ export class ObeService {
     }));
 
     return {
-      academicYear,
+      academicYear: resolvedYear,
       overallAttainment,
       totalCos: cos.length,
       cos: coAttainments,
+    };
+  }
+
+  async calculatePoAttainment(tenantId: string, programId?: string, academicYear?: string, user?: any) {
+    const resolvedYear = academicYear || (await getActiveAcademicYear(this.prisma, tenantId, false))!.name;
+    const scope = await this.getFacultyObeScope(tenantId, user);
+
+    const subjectWhere: any = { tenantId };
+    if (programId) subjectWhere.programId = programId;
+    if (scope) subjectWhere.id = { in: scope.subjectIds };
+
+    const [pos, subjects] = await Promise.all([
+      this.prisma.programOutcome.findMany({
+        where: { tenantId, ...(programId ? { programId } : {}) },
+        orderBy: { code: 'asc' },
+      }),
+      this.prisma.subject.findMany({
+        where: subjectWhere,
+        select: { id: true, code: true, name: true },
+      }),
+    ]);
+
+    if (pos.length === 0 || subjects.length === 0) {
+      return { academicYear: resolvedYear, programId: programId || null, hasData: false, pos: [] };
+    }
+
+    const subjectIds = subjects.map((s) => s.id);
+    const [cos, marks] = await Promise.all([
+      this.prisma.courseOutcome.findMany({
+        where: { tenantId, subjectId: { in: subjectIds } },
+        include: { mappings: { include: { programOutcome: true } } },
+      }),
+      this.prisma.examMark.findMany({
+        where: {
+          tenantId,
+          schedule: {
+            subjectId: { in: subjectIds },
+            exam: { academicYear: resolvedYear },
+          },
+        },
+        select: {
+          marksObtained: true,
+          maxMarks: true,
+          schedule: { select: { subjectId: true } },
+        },
+      }),
+    ]);
+
+    // Compute real per-subject direct attainment % from ExamMarks (no fake default)
+    const marksBySubject = new Map<string, { obtained: number; max: number }>();
+    for (const m of marks) {
+      const subId = m.schedule?.subjectId;
+      if (!subId) continue;
+      const cur = marksBySubject.get(subId) || { obtained: 0, max: 0 };
+      cur.obtained += Number(m.marksObtained || 0);
+      cur.max += Number(m.maxMarks || 0);
+      marksBySubject.set(subId, cur);
+    }
+
+    // Aggregate CO-PO mapping strength per (subjectId, poId)
+    const poStrengthBySubject = new Map<string, Map<string, number>>();
+    for (const co of cos) {
+      let subMap = poStrengthBySubject.get(co.subjectId);
+      if (!subMap) {
+        subMap = new Map<string, number>();
+        poStrengthBySubject.set(co.subjectId, subMap);
+      }
+      for (const mp of co.mappings) {
+        const cur = subMap.get(mp.poId) || 0;
+        subMap.set(mp.poId, cur + Number(mp.correlationLevel || 0));
+      }
+    }
+
+    const poResults = pos.map((po) => {
+      let weightedSum = 0;
+      let totalWeight = 0;
+      let subjectCount = 0;
+
+      for (const subId of subjectIds) {
+        const mAgg = marksBySubject.get(subId);
+        if (!mAgg || mAgg.max <= 0) continue;
+        const strength = poStrengthBySubject.get(subId)?.get(po.id) || 0;
+        if (strength <= 0) continue;
+
+        const subPct = (mAgg.obtained / mAgg.max) * 100;
+        const subLevel = (subPct / 100) * 3; // 3-point NBA scale
+        weightedSum += subLevel * strength;
+        totalWeight += strength;
+        subjectCount += 1;
+      }
+
+      const direct = totalWeight > 0 ? Number((weightedSum / totalWeight).toFixed(2)) : null;
+      const directPct = direct !== null ? Number(((direct / 3) * 100).toFixed(1)) : null;
+      const indirect = null;
+      const total = direct;
+
+      return {
+        poId: po.id,
+        code: po.code,
+        title: po.title,
+        description: po.description,
+        direct,
+        directPct,
+        indirect,
+        total,
+        target: 2.0,
+        subjectCount,
+      };
+    });
+
+    const hasData = poResults.some((p) => p.direct !== null);
+    return {
+      academicYear: resolvedYear,
+      programId: programId || null,
+      hasData,
+      pos: hasData ? poResults : [],
     };
   }
 }

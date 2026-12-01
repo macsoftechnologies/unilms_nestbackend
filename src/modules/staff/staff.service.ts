@@ -114,7 +114,7 @@ export class StaffService {
     if (target.role === Role.CAMPUS_ADMIN || target.role === Role.SUPER_ADMIN) {
       throw new ForbiddenException('Only a campus administrator can create or reset an administrator login.');
     }
-    const ctx = await this.access.getContext(tenantId, target.id).catch(() => null);
+    const ctx = await this.access.getContext(tenantId, target.id);
     if (ctx?.isOrgAdmin) {
       throw new ForbiddenException('Only a campus administrator can create or reset an administrator login.');
     }
@@ -1227,5 +1227,165 @@ export class StaffService {
         },
       ],
     });
+  }
+
+  // ==========================================
+  // STAFF APPRAISALS (A15)
+  // ==========================================
+  private static readonly APPRAISAL_ORDER = ['Draft', 'Submitted', 'Reviewed', 'Closed'];
+
+  async getAppraisals(tenantId: string, query?: { cycle?: string; status?: string; staffId?: string }) {
+    const where: any = { tenantId };
+    if (query?.cycle) where.cycle = String(query.cycle);
+    if (query?.status && query.status !== 'All') where.status = String(query.status);
+    if (query?.staffId) where.staffId = String(query.staffId);
+
+    return this.prisma.staffAppraisal.findMany({
+      where,
+      include: {
+        staff: {
+          select: {
+            id: true,
+            employeeCode: true,
+            firstName: true,
+            lastName: true,
+            designation: true,
+            department: { select: { name: true } },
+          },
+        },
+      },
+      orderBy: [{ createdAt: 'desc' }],
+    });
+  }
+
+  async createAppraisal(tenantId: string, dto: any, actor?: any) {
+    const staffId = String(dto?.staffId || '').trim();
+    const cycle = String(dto?.cycle || '').trim();
+    if (!staffId || !cycle) {
+      throw new BadRequestException('staffId and appraisal cycle are required.');
+    }
+    const staff = await this.prisma.staffProfile.findFirst({
+      where: { id: staffId, tenantId },
+      select: { id: true, employeeCode: true, firstName: true, lastName: true },
+    });
+    if (!staff) throw new NotFoundException('Staff member not found.');
+
+    const status = dto?.status && StaffService.APPRAISAL_ORDER.includes(dto.status) ? dto.status : 'Draft';
+    if (status === 'Closed') {
+      throw new BadRequestException('New appraisals cannot be created directly as Closed.');
+    }
+
+    try {
+      const created = await this.prisma.staffAppraisal.create({
+        data: {
+          tenantId,
+          staffId,
+          cycle,
+          reviewerUserId: dto?.reviewerUserId || actor?.id || null,
+          selfScore: dto?.selfScore !== undefined && dto.selfScore !== '' ? Number(dto.selfScore) : null,
+          reviewerScore: dto?.reviewerScore !== undefined && dto.reviewerScore !== '' ? Number(dto.reviewerScore) : null,
+          finalRating: dto?.finalRating ? String(dto.finalRating).trim() : null,
+          strengths: dto?.strengths ? String(dto.strengths) : null,
+          improvements: dto?.improvements ? String(dto.improvements) : null,
+          status,
+          submittedAt: status === 'Submitted' || status === 'Reviewed' ? new Date() : null,
+          reviewedAt: status === 'Reviewed' ? new Date() : null,
+        },
+        include: {
+          staff: {
+            select: {
+              id: true,
+              employeeCode: true,
+              firstName: true,
+              lastName: true,
+              designation: true,
+              department: { select: { name: true } },
+            },
+          },
+        },
+      });
+
+      await this.auditService?.log({
+        tenantId,
+        module: 'HR & Staff',
+        subModule: 'Appraisals',
+        action: 'CREATE',
+        recordId: created.id,
+        recordLabel: `${staff.employeeCode} (${cycle}): ${status}`,
+        performedBy: actor?.name || actor?.email || 'HR Admin',
+      });
+      return created;
+    } catch (e: any) {
+      if (e?.code === 'P2002') {
+        throw new ConflictException(`An appraisal for ${staff.employeeCode} in cycle "${cycle}" already exists.`);
+      }
+      throw e;
+    }
+  }
+
+  async updateAppraisal(tenantId: string, id: string, dto: any, actor?: any) {
+    const existing = await this.prisma.staffAppraisal.findFirst({
+      where: { id, tenantId },
+      include: { staff: { select: { employeeCode: true } } },
+    });
+    if (!existing) throw new NotFoundException('Appraisal record not found.');
+    if (existing.status === 'Closed') {
+      throw new BadRequestException('Closed appraisals are read-only and cannot be edited.');
+    }
+
+    let nextStatus = existing.status;
+    if (dto?.status !== undefined && dto.status !== existing.status) {
+      const curIdx = StaffService.APPRAISAL_ORDER.indexOf(existing.status);
+      const nextIdx = StaffService.APPRAISAL_ORDER.indexOf(String(dto.status));
+      if (nextIdx === -1) {
+        throw new BadRequestException(`Invalid status "${dto.status}". Allowed: ${StaffService.APPRAISAL_ORDER.join(', ')}.`);
+      }
+      if (nextIdx < curIdx) {
+        throw new BadRequestException(
+          `Appraisal status can only move forward (${StaffService.APPRAISAL_ORDER.join(' -> ')}); cannot move from ${existing.status} to ${dto.status}.`,
+        );
+      }
+      nextStatus = String(dto.status);
+    }
+
+    const updated = await this.prisma.staffAppraisal.update({
+      where: { id },
+      data: {
+        ...(dto?.selfScore !== undefined ? { selfScore: dto.selfScore === '' || dto.selfScore === null ? null : Number(dto.selfScore) } : {}),
+        ...(dto?.reviewerScore !== undefined ? { reviewerScore: dto.reviewerScore === '' || dto.reviewerScore === null ? null : Number(dto.reviewerScore) } : {}),
+        ...(dto?.finalRating !== undefined ? { finalRating: dto.finalRating ? String(dto.finalRating).trim() : null } : {}),
+        ...(dto?.strengths !== undefined ? { strengths: dto.strengths } : {}),
+        ...(dto?.improvements !== undefined ? { improvements: dto.improvements } : {}),
+        status: nextStatus,
+        ...(nextStatus === 'Submitted' && !existing.submittedAt ? { submittedAt: new Date() } : {}),
+        ...(nextStatus === 'Reviewed' && !existing.reviewedAt ? { reviewedAt: new Date(), reviewerUserId: actor?.id || existing.reviewerUserId } : {}),
+      },
+      include: {
+        staff: {
+          select: {
+            id: true,
+            employeeCode: true,
+            firstName: true,
+            lastName: true,
+            designation: true,
+            department: { select: { name: true } },
+          },
+        },
+      },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'HR & Staff',
+      subModule: 'Appraisals',
+      action: 'UPDATE',
+      recordId: updated.id,
+      recordLabel: `${existing.staff?.employeeCode || existing.staffId} (${existing.cycle})`,
+      oldValue: existing.status,
+      newValue: nextStatus,
+      performedBy: actor?.name || actor?.email || 'HR Admin',
+    });
+
+    return updated;
   }
 }

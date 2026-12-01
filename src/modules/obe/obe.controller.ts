@@ -120,7 +120,23 @@ export class ObeController {
     return this.obeService.calculateAttainmentReport(
       this.getTenantId(tenant, user),
       subjectId,
-      academicYear || '2026-2027',
+      academicYear,
+      user,
+    );
+  }
+
+  @Get('po-attainment')
+  @ApiOperation({ summary: 'Compute Program-level PO Attainment aggregated across subjects' })
+  async getPoAttainment(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('programId') programId?: string,
+    @Query('academicYear') academicYear?: string,
+  ) {
+    return this.obeService.calculatePoAttainment(
+      this.getTenantId(tenant, user),
+      programId,
+      academicYear,
       user,
     );
   }

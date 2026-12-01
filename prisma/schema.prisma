@@ -73,6 +73,7 @@ model Tenant {
   payments            Payment[]
   notifications         Notification[]
   notificationBroadcasts NotificationBroadcast[]
+  staffAppraisals        StaffAppraisal[]
   departments         Department[]
   programs            Program[]
   academicYears       AcademicYear[]
@@ -927,6 +928,7 @@ model StaffProfile {
   tenant          Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   user            User?              @relation(fields: [userId], references: [id], onDelete: SetNull)
   department      Department?        @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  appraisals      StaffAppraisal[]
   leaveApplications LeaveApplication[]
   payslips        Payslip[]
   attendanceRecords AttendanceRecord[]
@@ -3120,4 +3122,29 @@ model AttendanceCondonation {
   @@unique([tenantId, studentId, subjectId, academicYear, semester])
   @@index([tenantId, studentId])
   @@map("attendance_condonations")
+}
+
+model StaffAppraisal {
+  id             String       @id @default(uuid()) @db.Uuid
+  tenantId       String       @db.Uuid
+  staffId        String       @db.Uuid
+  cycle          String       @db.VarChar(50)
+  reviewerUserId String?      @db.Uuid
+  selfScore      Decimal?     @db.Decimal(5, 2)
+  reviewerScore  Decimal?     @db.Decimal(5, 2)
+  finalRating    String?      @db.VarChar(50)
+  strengths      String?      @db.Text
+  improvements   String?      @db.Text
+  status         String       @default("Draft") @db.VarChar(30)
+  submittedAt    DateTime?
+  reviewedAt     DateTime?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  tenant         Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  staff          StaffProfile @relation(fields: [staffId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, staffId, cycle])
+  @@index([tenantId, cycle])
+  @@map("staff_appraisals")
 }
