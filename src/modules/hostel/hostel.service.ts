@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException, BadRequestException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
+import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
 @Injectable()
 export class HostelService {
@@ -115,6 +117,8 @@ export class HostelService {
   }
 
   async createRoom(tenantId: string, dto: any) {
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['hostel', dto.hostelId || dto.hostel_id, 'Hostel']]);
     const room = await this.prisma.hostelRoom.create({
       data: {
         tenantId,
@@ -650,11 +654,7 @@ export class HostelService {
           }
           const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invRawSeq)).padStart(6, '0')}`;
           const [activeYear, studentRow] = await Promise.all([
-            tx.academicYear.findFirst({
-              where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
-              orderBy: { startDate: 'desc' },
-              select: { name: true },
-            }),
+            getActiveAcademicYear(tx, tenantId, true),
             tx.studentProfile.findFirst({
               where: { id: req.studentId, tenantId },
               select: { currentSemester: true },

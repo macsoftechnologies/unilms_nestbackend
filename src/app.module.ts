@@ -38,6 +38,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { PlacementsModule } from './modules/placements/placements.module';
 import { FilesModule } from './modules/files/files.module';
 import { CareerModule } from './modules/career/career.module';
+import { HealthController } from './modules/health/health.controller';
 
 @Module({
   imports: [
@@ -75,7 +76,7 @@ import { CareerModule } from './modules/career/career.module';
     FilesModule,
     CareerModule,
   ],
-  controllers: [],
+  controllers: [HealthController],
   providers: [
     PrismaService,
     // 1. First: JWT Authentication Guard (Default-Deny)

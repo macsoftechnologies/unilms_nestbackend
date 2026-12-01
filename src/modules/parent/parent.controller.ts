@@ -154,6 +154,18 @@ export class ParentController {
     return this.parentService.getRemarks(tenantId, targetId, user);
   }
 
+  @Post('student/:id/remarks')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Class teacher / HOD / admin writes a remark for the student\'s parents' })
+  async addRemark(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: any,
+  ) {
+    return this.parentService.addRemarkForStudent(this.getTenantId(tenant, user), id, dto, user);
+  }
+
   @Get('student/:id/calendar')
   @ApiOperation({ summary: 'Get student academic calendar and event schedule' })
   async getCalendar(

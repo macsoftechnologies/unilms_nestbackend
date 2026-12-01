@@ -143,6 +143,13 @@ export class StudioController {
     return this.studio.archive(await this.studio.resolveActor(user), id);
   }
 
+  @Post('courses/:id/new-version')
+  @Roles('CREATOR', 'FACULTY', 'CAMPUS_ADMIN')
+  @ApiOperation({ summary: 'Start (or continue) a new version of a published course; the live course stays published' })
+  async startNewVersion(@CurrentUser() user: any, @Param('id') id: string) {
+    return this.studio.startNewVersion(await this.studio.resolveActor(user), id);
+  }
+
   @Post('courses/:id/reopen')
   @Roles('SUPER_ADMIN', 'CAMPUS_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Reviewer reopens a published / archived course for changes' })

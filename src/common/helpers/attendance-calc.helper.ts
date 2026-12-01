@@ -24,6 +24,10 @@ export interface SubjectAttendanceSummary {
   condonable: boolean;
   condoned: boolean;
   condonationLapsed: boolean;
+  /** Semester number of the subject (null if not set). */
+  subjectSemester: number | null;
+  /** True when the subject belongs to the student's current semester. */
+  inCurrentSemester: boolean;
 }
 
 export interface StudentAttendanceSummary {
@@ -73,20 +77,31 @@ export async function getAttendanceRules(
   };
 }
 
+/**
+ * The college's current academic year.
+ * Among years marked active, the one whose dates cover today wins; otherwise the
+ * most recent one that has already started. A year that starts in the future is
+ * never "current", so creating next year early does not switch anything.
+ * Accepts the Prisma client or a transaction client.
+ */
 export async function getActiveAcademicYear(
-  prisma: PrismaService,
+  prisma: Pick<PrismaService, 'academicYear'>,
   tenantId: string,
   allowNoActiveYear = false,
 ): Promise<{ name: string; startDate: Date } | null> {
-  const activeYear = await prisma.academicYear.findFirst({
+  const activeYears = await prisma.academicYear.findMany({
     where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
     orderBy: { startDate: 'desc' },
-    select: { name: true, startDate: true },
+    select: { name: true, startDate: true, endDate: true },
   });
-  if (!activeYear && !allowNoActiveYear) {
+  const now = new Date();
+  const covering = activeYears.find((y) => y.startDate <= now && y.endDate >= now);
+  const started = activeYears.find((y) => y.startDate <= now);
+  const chosen = covering || started || null;
+  if (!chosen && !allowNoActiveYear) {
     throw new BadRequestException('Set an active academic year first.');
   }
-  return activeYear || null;
+  return chosen ? { name: chosen.name, startDate: chosen.startDate } : null;
 }
 
 export async function getStudentAcademicContext(
@@ -219,7 +234,7 @@ export async function getAttendanceForStudents(
     distinctSubjectIds.length > 0
       ? prisma.subject.findMany({
           where: { tenantId, id: { in: distinctSubjectIds } },
-          select: { id: true, code: true, name: true },
+          select: { id: true, code: true, name: true, semester: true },
         })
       : Promise.resolve([]),
     prisma.attendanceCondonation.findMany({
@@ -233,9 +248,13 @@ export async function getAttendanceForStudents(
     }),
   ]);
 
-  const subjectMeta = new Map<string, { code: string; name: string }>();
+  const subjectMeta = new Map<string, { code: string; name: string; semester: number | null }>();
   for (const sub of subjectRows) {
-    subjectMeta.set(sub.id, { code: sub.code || '', name: sub.name || 'Subject' });
+    subjectMeta.set(sub.id, {
+      code: sub.code || '',
+      name: sub.name || 'Subject',
+      semester: typeof sub.semester === 'number' ? sub.semester : null,
+    });
   }
 
   const condonedByStudent = new Map<string, Set<string>>();
@@ -258,6 +277,7 @@ export async function getAttendanceForStudents(
         subjectId: string;
         subjectCode: string;
         subjectName: string;
+        subjectSemester: number | null;
         classesHeld: number;
         presentBase: number;
         onDutyRaw: number;
@@ -281,6 +301,7 @@ export async function getAttendanceForStudents(
         subjectId: subId,
         subjectCode: meta?.code || '',
         subjectName: meta?.name || 'Subject',
+        subjectSemester: meta?.semester ?? null,
         classesHeld: 0,
         presentBase: 0,
         onDutyRaw: 0,
@@ -335,16 +356,23 @@ export async function getAttendanceForStudents(
         condonable,
         condoned,
         condonationLapsed,
+        subjectSemester: b.subjectSemester ?? null,
+        inCurrentSemester: b.subjectSemester == null || String(b.subjectSemester) === String(sem),
       };
     });
 
-    const totalHeld = subjects.reduce((s, x) => s + x.classesHeld, 0);
-    const totalPresent = subjects.reduce((s, x) => s + x.present, 0);
-    const totalOd = subjects.reduce((s, x) => s + x.onDutyCredited, 0);
-    const totalAbsent = subjects.reduce((s, x) => s + x.absent, 0);
+    // The overall figure covers the current semester's subjects; earlier semesters of the
+    // year stay visible subject by subject. If no subject carries the current semester
+    // (semesters not set up), every subject counts.
+    const currentSubjects = subjects.filter((x) => x.inCurrentSemester);
+    const scope = currentSubjects.length > 0 ? currentSubjects : subjects;
+    const totalHeld = scope.reduce((s, x) => s + x.classesHeld, 0);
+    const totalPresent = scope.reduce((s, x) => s + x.present, 0);
+    const totalOd = scope.reduce((s, x) => s + x.onDutyCredited, 0);
+    const totalAbsent = scope.reduce((s, x) => s + x.absent, 0);
     const overallPct = totalHeld > 0 ? Number(((totalPresent / totalHeld) * 100).toFixed(2)) : 0;
     const overallBelow = totalHeld > 0 && overallPct < rules.attendanceThresholdPct;
-    const allShortageCondoned = subjects.length > 0 && subjects.every((s) => !s.shortage);
+    const allShortageCondoned = scope.length > 0 && scope.every((s) => !s.shortage);
 
     result.set(sid, {
       studentId: sid,
@@ -362,7 +390,7 @@ export async function getAttendanceForStudents(
         shortage:
           rules.attendanceBasis === 'OVERALL'
             ? overallBelow && !allShortageCondoned
-            : subjects.some((s) => s.shortage),
+            : scope.some((s) => s.shortage),
         condonable: overallBelow && overallPct >= rules.condonationMinPct && !allShortageCondoned,
         condoned: allShortageCondoned && overallBelow,
       },

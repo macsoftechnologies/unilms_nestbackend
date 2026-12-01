@@ -2209,6 +2209,8 @@ model LmsCourse {
   submittedAt  DateTime?
   reviewedAt   DateTime?
   publishedAt  DateTime?
+  // Set on a draft new version of a published course; on approval its content is applied to that course.
+  revisionOfId String?               @db.Uuid
   createdAt    DateTime              @default(now())
   updatedAt    DateTime              @updatedAt
 
@@ -2225,6 +2227,7 @@ model LmsCourse {
   @@index([category])
   @@index([creatorId])
   @@index([status])
+  @@index([revisionOfId])
   @@map("lms_courses")
 }
 
@@ -2234,6 +2237,8 @@ model LmsCourseModule {
   courseId  String            @db.Uuid
   title     String            @db.VarChar(255)
   order     Int               @default(1)
+  // In a new-version draft: the live module this one was copied from.
+  sourceModuleId String?      @db.Uuid
   createdAt DateTime          @default(now())
   updatedAt DateTime          @updatedAt
 
@@ -2260,6 +2265,8 @@ model LmsCourseLesson {
   textContent     String?         @db.Text
   quizJson        Json?
   order           Int             @default(1)
+  // In a new-version draft: the live lesson this one was copied from (keeps students' progress).
+  sourceLessonId  String?         @db.Uuid
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
 

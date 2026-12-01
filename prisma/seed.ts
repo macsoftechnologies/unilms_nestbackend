@@ -75,6 +75,19 @@ async function main() {
   // 2. Seed Initial Super Admin User
   const superAdminEmail = (process.env.SUPERADMIN_EMAIL || 'admin@superadmin.com').toLowerCase().trim();
   const superAdminPassword = process.env.SUPERADMIN_PASSWORD || 'password123';
+  // Production: never create the platform owner with the built-in email or a weak password.
+  if (process.env.NODE_ENV === 'production') {
+    const weak =
+      !process.env.SUPERADMIN_EMAIL ||
+      !process.env.SUPERADMIN_PASSWORD ||
+      superAdminPassword.length < 12 ||
+      ['password123', 'admin123', 'changeme'].includes(superAdminPassword.toLowerCase());
+    if (weak) {
+      throw new Error(
+        'Set SUPERADMIN_EMAIL and a strong SUPERADMIN_PASSWORD (12+ characters) before seeding a production database.',
+      );
+    }
+  }
   const defaultPassword = await bcrypt.hash(superAdminPassword, 10);
   const superAdmin = await prisma.superAdmin.upsert({
     where: { email: superAdminEmail },

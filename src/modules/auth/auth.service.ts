@@ -6,6 +6,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { LoginDto, SuperAdminLoginDto, RefreshTokenDto } from './dto/login.dto';
 import { Role } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
+import { createHash } from 'crypto';
 import { seedStandardAccessGroups, CLASS_TEACHER_GROUP_NAME } from '../../common/constants/standard-access-groups';
 import { AuditService } from '../../common/audit/audit.service';
 import { AccessService } from '../../common/access/access.service';
@@ -62,15 +63,25 @@ export class AuthService {
     return trimmed;
   }
 
-  private signTokens(payload: Record<string, any>) {
+  /** Short fingerprint of the stored password hash: changes whenever the password changes. */
+  private passwordVersion(passwordHash?: string | null): string {
+    return createHash('sha256').update(String(passwordHash || '')).digest('hex').slice(0, 16);
+  }
+
+  private signTokens(payload: Record<string, any>, passwordHash?: string | null) {
     const accessToken = this.jwtService.sign(payload, {
       secret: this.configService.get('JWT_SECRET'),
       expiresIn: this.configService.get('JWT_EXPIRES_IN', '15m'),
     });
-    const refreshToken = this.jwtService.sign(payload, {
-      secret: this.configService.get('JWT_REFRESH_SECRET'),
-      expiresIn: this.configService.get('JWT_REFRESH_EXPIRES_IN', '90d'),
-    });
+    // The refresh token carries the password fingerprint, so a password change or an
+    // admin reset ends every existing session at its next refresh.
+    const refreshToken = this.jwtService.sign(
+      { ...payload, pv: this.passwordVersion(passwordHash) },
+      {
+        secret: this.configService.get('JWT_REFRESH_SECRET'),
+        expiresIn: this.configService.get('JWT_REFRESH_EXPIRES_IN', '7d'),
+      },
+    );
     return { accessToken, refreshToken };
   }
 
@@ -159,7 +170,7 @@ export class AuthService {
       studentId: user.studentProfile?.id,
       staffId: user.staffProfile?.id,
     };
-    const { accessToken, refreshToken } = this.signTokens(payload);
+    const { accessToken, refreshToken } = this.signTokens(payload, user.passwordHash);
 
     await this.auditService?.log({
       tenantId: tenant.id,
@@ -281,6 +292,9 @@ export class AuthService {
 
     if (!user || (user.status && user.status.toLowerCase() !== 'active')) {
       throw new UnauthorizedException('User account is inactive or revoked.');
+    }
+    if (!decoded.pv || decoded.pv !== this.passwordVersion(user.passwordHash)) {
+      throw new UnauthorizedException('Your password was changed. Please log in again.');
     }
 
     // Do not mint new access tokens for institutions that are suspended, deleted or expired

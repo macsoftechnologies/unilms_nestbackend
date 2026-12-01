@@ -14,7 +14,8 @@ const VALID_PURPOSES = new Set(['material', 'submission', 'document', 'certifica
 
 @Injectable()
 export class FilesService {
-  private readonly storage: StorageProvider = new LocalDiskStorageProvider();
+  // UPLOAD_DIR: a persistent, backed-up volume in production (defaults to ./uploads).
+  private readonly storage: StorageProvider = new LocalDiskStorageProvider(process.env.UPLOAD_DIR || undefined);
 
   constructor(
     private readonly prisma: PrismaService,

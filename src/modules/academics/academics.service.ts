@@ -182,6 +182,8 @@ export class AcademicsService {
     if (existing) {
       throw new ConflictException(`Program with code "${code}" already exists.`);
     }
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['department', dto.departmentId, 'Department']]);
 
     const program = await this.prisma.program.create({
       data: {
@@ -230,6 +232,8 @@ export class AcademicsService {
   async updateProgram(tenantId: string, id: string, dto: any) {
     const program = await this.prisma.program.findFirst({ where: { id, tenantId } });
     if (!program) throw new NotFoundException(`Program not found.`);
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['department', dto.departmentId || program.departmentId, 'Department']]);
     const updated = await this.prisma.program.update({
       where: { id },
       data: {
@@ -287,14 +291,27 @@ export class AcademicsService {
       throw new ConflictException(`Academic year "${dto.name}" already exists.`);
     }
 
-    const created = await this.prisma.academicYear.create({
-      data: {
-        tenantId,
-        name: dto.name.trim(),
-        startDate: new Date(dto.startDate),
-        endDate: new Date(dto.endDate),
-        status: dto.status || 'active',
-      },
+    const startDate = new Date(dto.startDate);
+    const endDate = new Date(dto.endDate);
+    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || startDate >= endDate) {
+      throw new BadRequestException('Start date must be before end date.');
+    }
+    // A new year is active only if asked for, or if the college has no active year yet.
+    const hasActive = await this.prisma.academicYear.count({
+      where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
+    });
+    const status = String(dto.status || (hasActive ? 'inactive' : 'active')).toLowerCase();
+    const created = await this.prisma.$transaction(async (tx) => {
+      if (status === 'active') {
+        // Only one academic year is active at a time.
+        await tx.academicYear.updateMany({
+          where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
+          data: { status: 'inactive' },
+        });
+      }
+      return tx.academicYear.create({
+        data: { tenantId, name: dto.name.trim(), startDate, endDate, status },
+      });
     });
     await this.auditService?.log({
       tenantId,
@@ -310,14 +327,24 @@ export class AcademicsService {
   async updateAcademicYear(tenantId: string, id: string, dto: any) {
     const year = await this.prisma.academicYear.findFirst({ where: { id, tenantId } });
     if (!year) throw new NotFoundException(`Academic Year not found.`);
-    const updated = await this.prisma.academicYear.update({
-      where: { id },
-      data: {
-        name: dto.name ? dto.name.trim() : year.name,
-        startDate: dto.startDate ? new Date(dto.startDate) : year.startDate,
-        endDate: dto.endDate ? new Date(dto.endDate) : year.endDate,
-        status: dto.status || year.status,
-      },
+    const startDate = dto.startDate ? new Date(dto.startDate) : year.startDate;
+    const endDate = dto.endDate ? new Date(dto.endDate) : year.endDate;
+    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || startDate >= endDate) {
+      throw new BadRequestException('Start date must be before end date.');
+    }
+    const status = String(dto.status || year.status).toLowerCase();
+    const updated = await this.prisma.$transaction(async (tx) => {
+      if (status === 'active') {
+        // Only one academic year is active at a time.
+        await tx.academicYear.updateMany({
+          where: { tenantId, id: { not: id }, status: { equals: 'active', mode: 'insensitive' } },
+          data: { status: 'inactive' },
+        });
+      }
+      return tx.academicYear.update({
+        where: { id },
+        data: { name: dto.name ? dto.name.trim() : year.name, startDate, endDate, status },
+      });
     });
     await this.auditService?.logDiff({
       tenantId,
@@ -506,6 +533,8 @@ export class AcademicsService {
     }
 
     const regulationId = await this.resolveCohortRegulationId(tenantId, dto.regulationId || null);
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYearId, 'Academic year'], ['program', dto.programId, 'Program']]);
 
     const cohort = await this.prisma.cohort.create({
       data: {
@@ -552,6 +581,8 @@ export class AcademicsService {
         ? await this.resolveCohortRegulationId(tenantId, dto.regulationId)
         : null;
     }
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYearId !== undefined ? dto.academicYearId : cohort.academicYearId, 'Academic year'], ['program', dto.programId !== undefined ? dto.programId : cohort.programId, 'Program']]);
     const updated = await this.prisma.cohort.update({
       where: { id },
       data: {
@@ -1760,6 +1791,8 @@ export class AcademicsService {
       fileName = stored.originalName;
       fileUrl = null;
     }
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subject']]);
 
     const updated = await this.prisma.studyMaterial.update({
       where: { id },

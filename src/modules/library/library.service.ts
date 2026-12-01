@@ -1,5 +1,6 @@
 import { Injectable, BadRequestException, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 
 @Injectable()
@@ -136,6 +137,8 @@ export class LibraryService {
 
   async createBook(tenantId: string, dto: any) {
     const total = Number(dto.totalCopies || dto.total_copies || 1);
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['libraryCategory', dto.categoryId || dto.category_id || null, 'Library category']]);
     const created = await this.prisma.libraryBook.create({
       data: {
         tenantId,
@@ -169,6 +172,8 @@ export class LibraryService {
 
     const total = dto.totalCopies !== undefined ? Number(dto.totalCopies) : (dto.total_copies !== undefined ? Number(dto.total_copies) : undefined);
     const avail = dto.availableCopies !== undefined ? Number(dto.availableCopies) : (dto.available_copies !== undefined ? Number(dto.available_copies) : undefined);
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['libraryCategory', dto.categoryId || dto.category_id, 'Library category']]);
 
     const updated = await this.prisma.libraryBook.update({
       where: { id },
@@ -258,6 +263,8 @@ export class LibraryService {
 
     const defaultDue = new Date();
     defaultDue.setDate(defaultDue.getDate() + 14);
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['staffProfile', dto.staffId || dto.staff_id || null, 'Staff member'], ['studentProfile', dto.studentId || dto.student_id || null, 'Student']]);
 
     const issue = await this.prisma.libraryIssue.create({
       data: {

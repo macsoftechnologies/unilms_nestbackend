@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 import * as bcrypt from 'bcryptjs';
 import * as crypto from 'crypto';
 import { Role } from '@prisma/client';
@@ -84,10 +85,8 @@ export class AdmissionsService {
       }
     }
 
-    const currentYear = await this.prisma.academicYear.findFirst({
-      where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
-      orderBy: { startDate: 'desc' },
-    });
+    // No batch chosen: the college's current academic year (the batch decides the intake year otherwise).
+    const currentYear = await getActiveAcademicYear(this.prisma, tenantId, true);
     if (!currentYear) {
       throw new BadRequestException('No active academic year is configured for this institution. Set one up under Academics first.');
     }

@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 import * as bcrypt from 'bcryptjs';
 import * as crypto from 'crypto';
 import { Role } from '@prisma/client';
@@ -140,6 +141,8 @@ export class StudentsService {
 
     // Create User auth account + StudentProfile atomically so a student is never saved without a login
     let temporaryPassword: string | null = null;
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId || dto.cohort_id || null, 'Batch'], ['section', dto.sectionId || dto.section_id || null, 'Section'], ['program', dto.programId || dto.program_id || null, 'Program']]);
     const created = await this.prisma.$transaction(async (tx) => {
       let userId: string | null = null;
       if (dto.createAuthAccount !== false) {
@@ -282,6 +285,8 @@ export class StudentsService {
     if (!existing) {
       throw new NotFoundException(`Student #${id} not found.`);
     }
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undefined ? dto.cohortId : existing.cohortId, 'Batch'], ['section', dto.sectionId !== undefined ? dto.sectionId : existing.sectionId, 'Section'], ['program', dto.programId !== undefined ? dto.programId : existing.programId, 'Program']]);
 
     const updated = await this.prisma.studentProfile.update({
       where: { id },
@@ -769,6 +774,8 @@ export class StudentsService {
     if (!targetStudentId) {
       throw new BadRequestException('Student ID is required to submit feedback.');
     }
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null, 'Subject']]);
 
     const created = await this.prisma.studentFeedback.create({
       data: {
@@ -801,14 +808,16 @@ export class StudentsService {
   }
 
   async createAcademicNotice(tenantId: string, dto: any) {
+    const title = String(dto?.title || '').trim();
+    if (!title) throw new BadRequestException('Notice title is required.');
     const created = await this.prisma.academicNotice.create({
       data: {
         tenantId,
-        title: dto.title,
-        category: dto.category || 'All Students',
+        title: title.slice(0, 255),
+        category: String(dto.category || dto.targetAudience || 'All Students').slice(0, 100),
         tag: dto.tag || 'Official',
         tagColor: dto.tagColor || 'var(--primary)',
-        description: dto.description || '',
+        description: String(dto.description ?? dto.content ?? ''),
       },
     });
     await this.auditService?.log({
@@ -820,6 +829,47 @@ export class StudentsService {
       recordLabel: `Notice: ${created.title} (${created.category})`,
     });
     return created;
+  }
+
+  async updateAcademicNotice(tenantId: string, id: string, dto: any) {
+    const existing = await this.prisma.academicNotice.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('Notice not found.');
+    const data: any = {};
+    if (dto.title !== undefined) {
+      const title = String(dto.title || '').trim();
+      if (!title) throw new BadRequestException('Notice title is required.');
+      data.title = title.slice(0, 255);
+    }
+    if (dto.description !== undefined || dto.content !== undefined) data.description = String(dto.description ?? dto.content ?? '');
+    if (dto.category !== undefined || dto.targetAudience !== undefined) {
+      data.category = String(dto.category ?? dto.targetAudience).slice(0, 100);
+    }
+    if (dto.tag !== undefined) data.tag = String(dto.tag).slice(0, 50);
+    const updated = await this.prisma.academicNotice.update({ where: { id }, data });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Academic Notices',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `Notice: ${updated.title} (${updated.category})`,
+    });
+    return updated;
+  }
+
+  async deleteAcademicNotice(tenantId: string, id: string) {
+    const existing = await this.prisma.academicNotice.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('Notice not found.');
+    await this.prisma.academicNotice.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self-Service',
+      subModule: 'Academic Notices',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Notice: ${existing.title} (${existing.category})`,
+    });
+    return { deleted: true, id };
   }
 
   async getExamRegistrations(tenantId: string, studentId?: string) {

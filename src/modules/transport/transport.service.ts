@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
@@ -124,6 +125,8 @@ export class TransportService {
       const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('transport_route_seq')::bigint AS seq`;
       routeNumber = `R-${String(Number(seqRows?.[0]?.seq || 1)).padStart(4, '0')}`;
     }
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleId || dto.vehicle_id || null, 'Vehicle']]);
     const created = await this.prisma.transportRoute.create({
       data: {
         tenantId,
@@ -156,6 +159,8 @@ export class TransportService {
   async updateRoute(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.transportRoute.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Route not found in this institution');
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleId || dto.vehicle_id, 'Vehicle']]);
 
     const updated = await this.prisma.transportRoute.update({
       where: { id },
@@ -223,6 +228,8 @@ export class TransportService {
   }
 
   async createStop(tenantId: string, dto: any) {
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId || dto.route_id, 'Route']]);
     const created = await this.prisma.transportStop.create({
       data: {
         tenantId,
@@ -252,6 +259,8 @@ export class TransportService {
   async updateStop(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.transportStop.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Stop not found in this institution');
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId || dto.route_id, 'Route']]);
 
     const updated = await this.prisma.transportStop.update({
       where: { id },
@@ -330,11 +339,14 @@ export class TransportService {
   async createSubscription(tenantId: string, dto: any) {
     let passNumber = dto.passNumber || dto.id;
     if (!passNumber) {
-      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('transport_pass_seq')::bigint AS seq`;
-      passNumber = `BUS-PASS-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
+      // Same counter and format as passes issued from approved student requests.
+      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('transport_pass_number_seq')::bigint AS seq`;
+      passNumber = `PASS-${new Date().getUTCFullYear()}-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
     }
     const rfidCardNo = dto.rfidCardNo || dto.rfid_card_no || null;
     const academicYear = dto.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId || dto.route_id, 'Route'], ['transportStop', dto.stopId || dto.halt_id, 'Stop'], ['studentProfile', dto.studentId || dto.student_id, 'Student']]);
     const created = await this.prisma.transportSubscription.create({
       data: {
         tenant: { connect: { id: tenantId } },
@@ -369,6 +381,8 @@ export class TransportService {
   async updateSubscription(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.transportSubscription.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Subscription not found in this institution');
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId || dto.route_id, 'Route'], ['transportStop', dto.stopId || dto.halt_id, 'Stop']]);
 
     const updated = await this.prisma.transportSubscription.update({
       where: { id },
@@ -433,6 +447,8 @@ export class TransportService {
   }
 
   async createLog(tenantId: string, dto: any) {
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleId || dto.vehicle_id, 'Vehicle']]);
     const created = await this.prisma.transportLog.create({
       data: {
         tenantId,
@@ -461,6 +477,8 @@ export class TransportService {
   async updateLog(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.transportLog.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Log not found in this institution');
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleId || dto.vehicle_id, 'Vehicle']]);
 
     const updated = await this.prisma.transportLog.update({
       where: { id },

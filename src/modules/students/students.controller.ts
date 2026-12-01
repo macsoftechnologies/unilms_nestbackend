@@ -219,7 +219,7 @@ export class StudentsController {
   }
 
   @Post('portal/notices')
-  @Roles('CAMPUS_ADMIN', 'FACULTY', 'SUPER_ADMIN')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
   @ApiOperation({ summary: 'Publish academic notice or circular' })
   async createAcademicNotice(
     @CurrentTenant() tenant: Tenant,
@@ -228,6 +228,25 @@ export class StudentsController {
   ) {
     const tenantId = this.getTenantId(tenant, user);
     return this.studentsService.createAcademicNotice(tenantId, dto);
+  }
+
+  @Patch('portal/notices/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Edit an academic notice or circular' })
+  async updateAcademicNotice(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: any,
+  ) {
+    return this.studentsService.updateAcademicNotice(this.getTenantId(tenant, user), id, dto);
+  }
+
+  @Delete('portal/notices/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Delete an academic notice or circular' })
+  async deleteAcademicNotice(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
+    return this.studentsService.deleteAcademicNotice(this.getTenantId(tenant, user), id);
   }
 
   @Get('portal/exam-registrations')

@@ -10,11 +10,13 @@ import {
   HttpCode,
   HttpStatus,
   UnauthorizedException,
+  UseGuards,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { AuthService } from './auth.service';
 import { LoginDto, SuperAdminLoginDto, RefreshTokenDto } from './dto/login.dto';
 import { Public } from '../../common/decorators/public.decorator';
+import { RateLimit, RateLimitGuard } from '../../common/security/rate-limit.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -45,6 +47,8 @@ export class AuthController {
 
   @Public()
   @Post('login')
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ name: 'login', windowSeconds: 900, perIdentifier: 10, perAddress: 100 })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Multi-Tenant Campus Login (Student, Faculty, Staff, Parent)' })
   @ApiResponse({ status: 200, description: 'User authenticated successfully' })
@@ -54,6 +58,8 @@ export class AuthController {
 
   @Public()
   @Post('superadmin/login')
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ name: 'sa-login', windowSeconds: 900, perIdentifier: 5, perAddress: 30 })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Global Super Admin Login' })
   @ApiResponse({ status: 200, description: 'Super Admin authenticated successfully' })
@@ -63,6 +69,8 @@ export class AuthController {
 
   @Public()
   @Post('creator/login')
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ name: 'creator-login', windowSeconds: 900, perIdentifier: 10, perAddress: 60 })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Content creator login (platform account, no institution)' })
   async creatorLogin(@Body() dto: SuperAdminLoginDto) {
@@ -71,6 +79,8 @@ export class AuthController {
 
   @Public()
   @Post('refresh')
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ name: 'refresh', windowSeconds: 300, perIdentifier: 60, perAddress: 600 })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Refresh Access Token using long-lived Refresh Token' })
   async refresh(@Body() dto: RefreshTokenDto) {
@@ -151,6 +161,8 @@ export class AuthController {
   }
 
   @Post('change-password')
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ name: 'change-password', windowSeconds: 900, perIdentifier: 10, perAddress: 50 })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Change your own password' })
   async changePassword(@CurrentUser() user: any, @Body() body: any) {

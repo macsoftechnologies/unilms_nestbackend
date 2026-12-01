@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { getStaffSectionScope } from '../../common/helpers/staff-section-scope.helper';
 import { AuditService } from '../../common/audit/audit.service';
 import { AccessService } from '../../common/access/access.service';
 import { CLASS_TEACHER_GROUP_NAME } from '../../common/constants/standard-access-groups';
@@ -2361,7 +2362,7 @@ export class FacultyService {
     return updated;
   }
 
-  async getApprovedStudentLeavesForDate(tenantId: string, dateStr?: string) {
+  async getApprovedStudentLeavesForDate(tenantId: string, dateStr?: string, user?: any) {
     const raw = dateStr || new Date().toISOString().slice(0, 10);
     const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
     const target = m
@@ -2374,8 +2375,18 @@ export class FacultyService {
         fromDate: { lte: target },
         toDate: { gte: target },
       },
-      select: { studentId: true, sessions: true, reason: true },
+      select: { studentId: true, sessions: true, reason: true, student: { select: { sectionId: true } } },
     });
-    return rows;
+
+    // Faculty see leave only for students in sections they teach, class-teach or head (HOD).
+    // The leave reason (often medical) is shown only to the class teacher, the HOD and admins.
+    const scope = await getStaffSectionScope(this.prisma, tenantId, user);
+    return rows
+      .filter((r) => scope.unrestricted || (r.student?.sectionId && scope.viewSectionIds.has(r.student.sectionId)))
+      .map((r) => {
+        const canSeeReason =
+          scope.unrestricted || (r.student?.sectionId ? scope.correctSectionIds.has(r.student.sectionId) : false);
+        return { studentId: r.studentId, sessions: r.sessions, ...(canSeeReason ? { reason: r.reason } : {}) };
+      });
   }
 }

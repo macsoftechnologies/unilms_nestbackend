@@ -1,7 +1,10 @@
-import { Injectable, BadRequestException, NotFoundException, Optional } from '@nestjs/common';
+import { ForbiddenException, Injectable, BadRequestException, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getAttendanceRules, getStudentAttendance, getAttendanceForStudents } from '../../common/helpers/attendance-calc.helper';
+
+import { getStaffSectionScope } from '../../common/helpers/staff-section-scope.helper';
 
 const VALID_PERIOD_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'ON_LEAVE', 'ON_DUTY'];
 
@@ -101,6 +104,21 @@ export class AttendanceService {
     const date = new Date(rawDate);
     date.setHours(0, 0, 0, 0);
 
+    // Linked records must belong to this institution: section, subject and every person marked.
+    await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subject'], ['section', dto.sectionId, 'Section']]);
+    const personIds = Array.from(
+      new Set(dto.records.map((rec: any) => rec.id || rec.staffId || rec.studentId).filter(Boolean).map(String)),
+    ) as string[];
+    if (personIds.length > 0) {
+      const found =
+        entityType === 'hostel'
+          ? await this.prisma.studentProfile.count({ where: { tenantId, id: { in: personIds } } })
+          : await this.prisma.staffProfile.count({ where: { tenantId, id: { in: personIds } } });
+      if (found !== personIds.length) {
+        throw new BadRequestException('Some people in this attendance list are not in your institution.');
+      }
+    }
+
     const operations = dto.records.map((rec) => {
       const entityId = rec.id || rec.staffId || rec.studentId;
       const status = (rec.status || 'PRESENT').toUpperCase();
@@ -122,7 +140,6 @@ export class AttendanceService {
       } else {
         data.staffId = entityId;
       }
-
       return this.prisma.attendanceRecord.create({ data });
     });
 
@@ -152,9 +169,21 @@ export class AttendanceService {
   async getPeriodRecords(
     tenantId: string,
     query: { sectionId?: string; subjectId?: string; studentId?: string; date?: string },
+    user?: any,
   ) {
     const sessionWhere: any = {};
     if (query.sectionId && query.sectionId !== 'ALL') sessionWhere.sectionId = query.sectionId;
+    // Faculty see only the sections they teach, are class teacher of, or head (HOD).
+    const scope = await getStaffSectionScope(this.prisma, tenantId, user);
+    if (!scope.unrestricted) {
+      const allowed = Array.from(scope.viewSectionIds);
+      if (sessionWhere.sectionId) {
+        if (!scope.viewSectionIds.has(sessionWhere.sectionId)) return [];
+      } else {
+        if (allowed.length === 0) return [];
+        sessionWhere.sectionId = { in: allowed };
+      }
+    }
     if (query.subjectId && query.subjectId !== 'ALL') sessionWhere.subjectId = query.subjectId;
     if (query.date) {
       const start = new Date(`${query.date}T00:00:00.000Z`);
@@ -206,10 +235,19 @@ export class AttendanceService {
       where: { id, tenantId },
       include: {
         student: { select: { rollNumber: true, firstName: true, lastName: true } },
-        session: { select: { subject: { select: { code: true } }, periodNumber: true, sessionDate: true } },
+        session: { select: { subject: { select: { code: true } }, periodNumber: true, sessionDate: true, sectionId: true } },
       },
     });
     if (!existing) throw new NotFoundException('Period attendance record not found.');
+
+    // Class teachers may correct their own section, HODs any section in their department.
+    const scope = await getStaffSectionScope(this.prisma, tenantId, user);
+    if (!scope.unrestricted) {
+      const sectionId = existing.session?.sectionId || '';
+      if (!sectionId || !scope.correctSectionIds.has(sectionId)) {
+        throw new ForbiddenException('Only the class teacher of this section or the HOD can correct this attendance.');
+      }
+    }
 
     const updated = await this.prisma.periodAttendance.update({
       where: { id },

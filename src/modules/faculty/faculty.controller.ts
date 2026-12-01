@@ -469,7 +469,7 @@ export class FacultyController {
     @Query('date') date?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.getApprovedStudentLeavesForDate(tenantId, date);
+    return this.facultyService.getApprovedStudentLeavesForDate(tenantId, date, user);
   }
 
   @Patch('student-leaves/:id/decide')

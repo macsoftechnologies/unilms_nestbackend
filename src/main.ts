@@ -5,6 +5,8 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { json, urlencoded } from 'express';
+import { securityHeaders } from './common/security/security-headers';
+import { checkProductionEnv } from './common/security/env-check';
 
 // Ensure BigInt (e.g. ActivityLog ID) serializes cleanly to JSON string
 (BigInt.prototype as any).toJSON = function () {
@@ -12,11 +14,24 @@ import { json, urlencoded } from 'express';
 };
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  // Refuse to start in production with missing or weak secrets / open CORS.
+  checkProductionEnv();
+  const isProduction = process.env.NODE_ENV === 'production';
 
-  // Increase payload size limit to support base64 logos and institutional assets
-  app.use(json({ limit: '50mb' }));
-  app.use(urlencoded({ extended: true, limit: '50mb' }));
+  const app = await NestFactory.create(AppModule);
+  const http = app.getHttpAdapter().getInstance();
+  http.disable('x-powered-by');
+  // Behind a load balancer / reverse proxy, trust it for the client address (rate limits use it).
+  if (process.env.TRUST_PROXY) {
+    const hops = Number(process.env.TRUST_PROXY);
+    http.set('trust proxy', Number.isFinite(hops) ? hops : process.env.TRUST_PROXY);
+  }
+  app.use(securityHeaders(isProduction));
+
+  // Request body limit (base64 logos and institutional assets fit well within this).
+  const bodyLimit = process.env.BODY_LIMIT || '10mb';
+  app.use(json({ limit: bodyLimit }));
+  app.use(urlencoded({ extended: true, limit: bodyLimit }));
 
   // CORS Configuration: Dynamic whitelist supporting development, production domains, and env overrides
   const envAllowed = process.env.ALLOWED_ORIGINS
@@ -27,6 +42,11 @@ async function bootstrap() {
     origin: (origin, callback) => {
       // Allow requests with no origin (mobile clients, curl, server-to-server)
       if (!origin) return callback(null, true);
+
+      // Production: only the exact origins listed in ALLOWED_ORIGINS.
+      if (isProduction) {
+        return callback(null, envAllowed.includes(origin));
+      }
 
       const isAllowed =
         /^https?:\/\/(?:[a-zA-Z0-9-]+\.)*localhost:5173$/.test(origin) ||
@@ -88,12 +108,18 @@ async function bootstrap() {
     .addApiKey({ type: 'apiKey', name: 'X-Tenant-Code', in: 'header' }, 'X-Tenant-Code')
     .build();
 
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('api/docs', app, document);
+  // API docs are for development; in production only when SWAGGER_ENABLED=true.
+  const swaggerEnabled = !isProduction || String(process.env.SWAGGER_ENABLED).toLowerCase() === 'true';
+  if (swaggerEnabled) {
+    const document = SwaggerModule.createDocument(app, config);
+    SwaggerModule.setup('api/docs', app, document);
+  }
 
   const port = process.env.PORT || 3000;
   await app.listen(port, '0.0.0.0');
   console.log(`🚀 UniLMS Backend running on: http://localhost:${port}/api/v1`);
-  console.log(`📑 Interactive Swagger Docs: http://localhost:${port}/api/docs`);
+  if (swaggerEnabled) {
+    console.log(`📑 Interactive Swagger Docs: http://localhost:${port}/api/docs`);
+  }
 }
 bootstrap();

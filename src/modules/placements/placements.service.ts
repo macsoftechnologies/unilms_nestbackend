@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, Optional } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import {
   computeStudentCgpaAndBacklogs,
@@ -251,6 +252,8 @@ export class PlacementsService {
 
     const ctcNumeric = dto.ctcNumeric ? parseFloat(String(dto.ctcNumeric)) : (dto.ctc ? parseFloat(String(dto.ctc)) : 0);
     const eligibilities = this.normalizeEligibilities(dto);
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyId, 'Recruiter']]);
 
     const created = await this.prisma.$transaction(async (tx) => {
       const drive = await tx.placementDrive.create({
@@ -317,6 +320,8 @@ export class PlacementsService {
       Array.isArray(dto?.programIds) ||
       Array.isArray(dto?.cohortIds);
     const eligibilities = hasEligInput ? this.normalizeEligibilities(dto) : [];
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyId || existing.companyId, 'Recruiter']]);
 
     const updated = await this.prisma.$transaction(async (tx) => {
       await tx.placementDrive.update({
@@ -729,6 +734,29 @@ export class PlacementsService {
       throw new NotFoundException('Placement application not found for your account.');
     }
     return this.updateApplicationStage(tenantId, applicationId, { status: clean });
+  }
+
+  /**
+   * The student's own reply to an offer, by offer id. Campus offers follow their drive
+   * application; off-campus offers (no application) are updated directly. Either way the
+   * one-offer rule and "reply only once" rules apply.
+   */
+  async respondToOfferById(tenantId: string, studentId: string, offerId: string, decision?: string, user?: any) {
+    const clean = String(decision || '').trim();
+    if (clean !== 'Accepted' && clean !== 'Declined') {
+      throw new BadRequestException('Offer response must be Accepted or Declined.');
+    }
+    const offer = await this.prisma.placementOffer.findFirst({
+      where: { id: offerId, tenantId, studentId },
+      select: { id: true, applicationId: true },
+    });
+    if (!offer) {
+      throw new NotFoundException('Offer not found for your account.');
+    }
+    if (offer.applicationId) {
+      return this.respondToOffer(tenantId, studentId, offer.applicationId, clean);
+    }
+    return this.updateOffer(tenantId, offer.id, { status: clean }, user);
   }
 
   async exportShortlistCsv(tenantId: string, driveId: string): Promise<string> {

@@ -106,6 +106,26 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Increment a counter that expires after ttlSeconds (set on first increment).
+   * Returns the new count, or null when Redis is not available.
+   */
+  async incrWithTtl(key: string, ttlSeconds: number): Promise<number | null> {
+    if (!this.isReady || !this.client) {
+      return null;
+    }
+    try {
+      const count = await this.client.incr(key);
+      if (count === 1) {
+        await this.client.expire(key, ttlSeconds);
+      }
+      return count;
+    } catch (err: any) {
+      this.logger.warn(`Redis INCR failed for key "${key}": ${err.message}.`);
+      return null;
+    }
+  }
+
   async del(key: string): Promise<void> {
     if (!this.isReady || !this.client) {
       return;

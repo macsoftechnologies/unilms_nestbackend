@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
@@ -32,6 +33,8 @@ export class FinanceService {
     if (!dto.programId || !dto.name || !dto.academicYear || !dto.totalAmount) {
       throw new BadRequestException('Program, structure name, academic year, and total amount are required.');
     }
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Program']]);
 
     const created = await this.prisma.feeStructure.create({
       data: {
@@ -284,6 +287,8 @@ export class FinanceService {
     const total = Number(dto.totalAmount);
 
     const academicYear = dto.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['studentProfile', dto.studentId, 'Student']]);
     const created = await this.prisma.studentInvoice.create({
       data: {
         tenantId,
@@ -362,6 +367,8 @@ export class FinanceService {
     for (const student of students) {
       const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('invoice_number_seq')::bigint AS seq`;
       const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
+      // Linked records must belong to this institution.
+      await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Program']]);
       const inv = await this.prisma.studentInvoice.create({
         data: {
           tenantId,

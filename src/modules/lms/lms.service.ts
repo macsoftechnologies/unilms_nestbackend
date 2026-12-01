@@ -448,8 +448,13 @@ export class LmsService {
   }
 
   async licenseCourseToTenant(courseId: string, targetTenantId: string, assignedBy?: string) {
-    const course = await this.prisma.lmsCourse.findUnique({ where: { id: courseId }, select: { id: true } });
+    const course = await this.prisma.lmsCourse.findUnique({ where: { id: courseId }, select: { id: true, status: true } });
     if (!course) throw new NotFoundException('Course not found.');
+    if (course.status !== 'Published') {
+      throw new BadRequestException('Only a published course can be licensed to a college.');
+    }
+    const target = await this.prisma.tenant.count({ where: { id: String(targetTenantId || '') } });
+    if (!target) throw new NotFoundException('College not found.');
     return this.prisma.lmsCourseLicense.upsert({
       where: { courseId_tenantId: { courseId, tenantId: targetTenantId } },
       create: { courseId, tenantId: targetTenantId, assignedBy: assignedBy || 'Super Admin', status: 'Active' },

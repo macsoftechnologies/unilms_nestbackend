@@ -1,5 +1,7 @@
-import { Injectable, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { getStaffSectionScope } from '../../common/helpers/staff-section-scope.helper';
+import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
 import { computeStudentCgpaAndBacklogs } from '../../common/helpers/student-academics.helper';
@@ -203,12 +205,63 @@ export class ParentService {
       remark: r.remark,
       isRead: r.isRead,
       createdAt: r.createdAt,
-      facultyName: r.staff ? `${r.staff.firstName} ${r.staff.lastName || ''}`.trim() : 'Proctor Faculty',
-      facultyPhone: r.staff?.phone || '+91 98765 43210',
+      facultyName: r.staff ? `${r.staff.firstName} ${r.staff.lastName || ''}`.trim() : '—',
+      facultyPhone: r.staff?.phone || null,
     }));
   }
 
+  /**
+   * A class teacher (own section), HOD (own department) or admin writes a remark for a
+   * student's parents. The parents get an in-app notice.
+   */
+  async addRemarkForStudent(tenantId: string, studentId: string, dto: any, user: any) {
+    const remark = String(dto?.remark || '').trim();
+    if (remark.length < 3) throw new BadRequestException('Write the remark (at least 3 characters).');
+    const category = String(dto?.category || 'ACADEMIC').toUpperCase();
+    if (!['ACADEMIC', 'ATTENDANCE', 'DISCIPLINE', 'COMMENDATION'].includes(category)) {
+      throw new BadRequestException('Category must be Academic, Attendance, Discipline or Commendation.');
+    }
+    const student = await this.prisma.studentProfile.findFirst({
+      where: { id: studentId, tenantId },
+      select: { id: true, sectionId: true, firstName: true, lastName: true },
+    });
+    if (!student) throw new NotFoundException('Student not found.');
+    const scope = await getStaffSectionScope(this.prisma, tenantId, user);
+    if (!scope.unrestricted && (!student.sectionId || !scope.correctSectionIds.has(student.sectionId))) {
+      throw new ForbiddenException('Only the class teacher of this section or the HOD can write remarks for parents.');
+    }
+    const userId = user?.id || user?.userId || user?.sub;
+    const staff = userId
+      ? await this.prisma.staffProfile.findFirst({ where: { tenantId, userId }, select: { id: true } })
+      : null;
+    if (!staff) throw new BadRequestException('Your account has no staff profile, so remarks cannot be signed.');
+
+    const created = await this.createRemark(tenantId, { studentId: student.id, staffId: staff.id, category, remark: remark.slice(0, 2000) });
+
+    const parents = await this.prisma.parentProfile.findMany({
+      where: { tenantId, studentId: student.id, userId: { not: null } },
+      select: { userId: true },
+    });
+    const parentUserIds = Array.from(new Set(parents.map((p) => p.userId).filter(Boolean))) as string[];
+    if (parentUserIds.length) {
+      await this.prisma.notification
+        .createMany({
+          data: parentUserIds.map((uid) => ({
+            tenantId,
+            userId: uid,
+            title: 'New remark from college',
+            message: `${category.charAt(0) + category.slice(1).toLowerCase()} remark for ${`${student.firstName} ${student.lastName || ''}`.trim()}.`,
+            type: 'info',
+          })),
+        })
+        .catch(() => null);
+    }
+    return created;
+  }
+
   async createRemark(tenantId: string, dto: any) {
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['staffProfile', dto.staffId, 'Staff member'], ['studentProfile', dto.studentId, 'Student']]);
     const created = await this.prisma.parentRemark.create({
       data: {
         tenant: { connect: { id: tenantId } },

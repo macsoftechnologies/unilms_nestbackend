@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
@@ -188,6 +189,8 @@ export class ObeService {
     if (scope && !scope.subjectIds.includes(dto.subjectId)) {
       throw new ForbiddenException('You can only define Course Outcomes for your assigned subjects.');
     }
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subject']]);
 
     const created = await this.prisma.courseOutcome.create({
       data: {
@@ -326,6 +329,8 @@ export class ObeService {
     if (scope && !scope.programIds.includes(dto.programId)) {
       throw new ForbiddenException('You can only create Program Outcomes for your own programs.');
     }
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Program']]);
 
     const created = await this.prisma.programOutcome.create({
       data: {
@@ -446,6 +451,8 @@ export class ObeService {
       }
     }
     const level = Math.max(1, Math.min(3, parseInt(String(dto.correlationLevel), 10) || 2));
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Course outcome'], ['programOutcome', dto.poId, 'Program outcome']]);
 
     const saved = await this.prisma.coPoMapping.upsert({
       where: {

@@ -54,11 +54,11 @@ export class AttendanceController {
     @Query('date') date?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.attendanceService.getPeriodRecords(tenantId, { sectionId, subjectId, studentId, date });
+    return this.attendanceService.getPeriodRecords(tenantId, { sectionId, subjectId, studentId, date }, user);
   }
 
   @Patch('periods/:id')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Correct one student period attendance status with mandatory reason' })
   async correctPeriod(
     @CurrentTenant() tenant: Tenant,

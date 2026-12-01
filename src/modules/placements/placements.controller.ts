@@ -245,6 +245,20 @@ export class PlacementsController {
     return this.placementsService.updateOffer(tenantId, id, dto, user);
   }
 
+  @Patch('offers/:id/respond')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Student accepts or declines their own offer (campus or off-campus)' })
+  async respondToOfferById(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return this.placementsService.respondToOfferById(tenantId, user.studentId, id, dto?.decision, user);
+  }
+
   @Delete('offers/:id')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
   @ApiOperation({ summary: 'Revoke placement offer' })

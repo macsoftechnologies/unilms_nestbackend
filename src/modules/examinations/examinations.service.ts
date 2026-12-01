@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getStudentAttendance, getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
@@ -38,15 +39,8 @@ export class ExaminationsService {
     }
     let academicYear = dto.academicYear;
     if (!academicYear) {
-      const activeYear = await this.prisma.academicYear.findFirst({
-        where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
-        orderBy: { startDate: 'desc' },
-        select: { name: true },
-      });
-      if (!activeYear) {
-        throw new BadRequestException('Set an active academic year first.');
-      }
-      academicYear = activeYear.name;
+      const activeYear = await getActiveAcademicYear(this.prisma, tenantId);
+      academicYear = activeYear!.name;
     }
 
     const created = await this.prisma.exam.create({
@@ -161,6 +155,8 @@ export class ExaminationsService {
     if (!dto.examId || !dto.subjectId || !dto.date || !dto.startTime || !dto.endTime) {
       throw new BadRequestException('Exam, subject, date, startTime, and endTime are required.');
     }
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['subject', dto.subjectId, 'Subject']]);
 
     const created = await this.prisma.examSchedule.create({
       data: {
@@ -508,6 +504,8 @@ export class ExaminationsService {
     if (!dto.studentId || !dto.subjectId) {
       throw new BadRequestException('Student ID and Subject ID are required');
     }
+// Linked records must belong to this institution.
+await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subject'], ['exam', dto.examId || null, 'Exam'], ['studentProfile', dto.studentId, 'Student']]);
 
     const created = await this.prisma.examBacklog.create({
       data: {
@@ -879,6 +877,8 @@ export class ExaminationsService {
     if (!dto?.examName || !dto?.hallRoom || !dto?.facultyName) {
       throw new BadRequestException('Exam name, hall/room, and faculty name are required.');
     }
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['staffProfile', dto.staffId || null, 'Staff member']]);
     const created = await this.prisma.examInvigilationDuty.create({
       data: {
         tenantId,

@@ -222,6 +222,11 @@ export class StudioService {
         })
       : [];
     const doneMap = new Map(completed.map((c: any) => [c.courseId, c._count._all]));
+    const liveIds = Array.from(new Set(courses.map((c) => c.revisionOfId).filter(Boolean))) as string[];
+    const liveRows = liveIds.length
+      ? await this.prisma.lmsCourse.findMany({ where: { id: { in: liveIds } }, select: { id: true, title: true } })
+      : [];
+    const titleById = new Map(liveRows.map((r) => [r.id, { id: r.id, title: r.title }]));
     return courses.map((c) => ({
       id: c.id,
       title: c.title,
@@ -239,17 +244,172 @@ export class StudioService {
       completions: doneMap.get(c.id) || 0,
       updatedAt: c.updatedAt,
       publishedAt: c.publishedAt,
+      revisionOfId: c.revisionOfId,
+      revisionOf: c.revisionOfId ? titleById.get(c.revisionOfId) || null : null,
     }));
   }
 
   async getCourse(actor: StudioActor, id: string) {
     const course = await this.getViewable(actor, id);
+    const openRevision =
+      course.status === 'Published'
+        ? await this.prisma.lmsCourse.findFirst({
+            where: { revisionOfId: course.id, status: { in: ['Draft', 'Changes requested', 'In review'] } },
+            select: { id: true, status: true },
+          })
+        : null;
+    const revisionOf = course.revisionOfId
+      ? await this.prisma.lmsCourse.findUnique({ where: { id: course.revisionOfId }, select: { id: true, title: true } })
+      : null;
     return {
       ...course,
       editable: this.ownsCourse(actor, course) && EDITABLE.has(course.status),
       canReview: this.canReviewCourse(actor, course),
+      canStartNewVersion: this.ownsCourse(actor, course) && course.status === 'Published' && !course.revisionOfId,
+      openRevision,
+      revisionOf,
     };
   }
+
+  /**
+   * Start (or continue) a new version of a published course. The live course stays published;
+   * the author edits a draft copy, which goes through review and is applied on approval.
+   */
+  async startNewVersion(actor: StudioActor, id: string) {
+    const course = await this.loadCourse(id);
+    if (!this.ownsCourse(actor, course)) throw new ForbiddenException('You can only change your own courses.');
+    if (course.status !== 'Published') throw new BadRequestException('Only a published course can get a new version.');
+    if (course.revisionOfId) throw new BadRequestException('This is already a new version of another course.');
+    const open = await this.prisma.lmsCourse.findFirst({
+      where: { revisionOfId: id, status: { in: ['Draft', 'Changes requested', 'In review'] } },
+    });
+    if (open) return open;
+
+    const draft = await this.prisma.$transaction(async (tx) => {
+      const copy = await tx.lmsCourse.create({
+        data: {
+          tenantId: course.tenantId,
+          title: course.title,
+          slug: `${course.slug}-v${Date.now().toString(36)}`.slice(0, 255),
+          description: course.description,
+          category: course.category,
+          level: course.level,
+          thumbnail: course.thumbnail,
+          instructorId: course.instructorId,
+          creatorId: course.creatorId,
+          authorUserId: course.authorUserId,
+          status: 'Draft',
+          isPublished: false,
+          revisionOfId: course.id,
+        },
+      });
+      for (const m of course.modules) {
+        const mod = await tx.lmsCourseModule.create({
+          data: { tenantId: m.tenantId, courseId: copy.id, title: m.title, order: m.order, sourceModuleId: m.id },
+        });
+        for (const l of m.lessons) {
+          await tx.lmsCourseLesson.create({
+            data: {
+              tenantId: l.tenantId,
+              moduleId: mod.id,
+              title: l.title,
+              contentType: l.contentType,
+              videoUrl: l.videoUrl,
+              videoProvider: l.videoProvider,
+              videoRef: l.videoRef,
+              durationSec: l.durationSec,
+              durationMinutes: l.durationMinutes,
+              textContent: l.textContent,
+              quizJson: l.quizJson === null ? undefined : (l.quizJson as any),
+              order: l.order,
+              sourceLessonId: l.id,
+            },
+          });
+        }
+      }
+      return copy;
+    });
+    await this.audit(course.tenantId, 'CREATE', draft.id, `New version started: ${course.title}`);
+    return draft;
+  }
+
+  /**
+   * Apply an approved new version to its live course: course details, modules and lessons are
+   * updated in place (same ids, so students keep their progress), new ones are added and removed
+   * ones deleted. The draft copy is then removed. The live course never stops being published.
+   */
+  private async applyNewVersion(revision: Awaited<ReturnType<StudioService['loadCourse']>>, note: string | null) {
+    const liveId = revision.revisionOfId as string;
+    const live = await this.loadCourse(liveId);
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      await tx.lmsCourse.update({
+        where: { id: liveId },
+        data: {
+          title: revision.title,
+          description: revision.description,
+          category: revision.category,
+          level: revision.level,
+          thumbnail: revision.thumbnail,
+          reviewNote: note,
+          reviewedAt: now,
+        },
+      });
+
+      const liveModuleIds = new Set(live.modules.map((m) => m.id));
+      const liveLessonIds = new Set(live.modules.flatMap((m) => m.lessons.map((l) => l.id)));
+      const moduleMap = new Map<string, string>();
+      for (const m of revision.modules) {
+        if (m.sourceModuleId && liveModuleIds.has(m.sourceModuleId)) {
+          await tx.lmsCourseModule.update({ where: { id: m.sourceModuleId }, data: { title: m.title, order: m.order } });
+          moduleMap.set(m.id, m.sourceModuleId);
+        } else {
+          const created = await tx.lmsCourseModule.create({
+            data: { tenantId: live.tenantId, courseId: liveId, title: m.title, order: m.order },
+          });
+          moduleMap.set(m.id, created.id);
+        }
+      }
+
+      const keptLessons = new Set<string>();
+      for (const m of revision.modules) {
+        const targetModuleId = moduleMap.get(m.id) as string;
+        for (const l of m.lessons) {
+          const data = {
+            moduleId: targetModuleId,
+            title: l.title,
+            contentType: l.contentType,
+            videoUrl: l.videoUrl,
+            videoProvider: l.videoProvider,
+            videoRef: l.videoRef,
+            durationSec: l.durationSec,
+            durationMinutes: l.durationMinutes,
+            textContent: l.textContent,
+            quizJson: l.quizJson === null ? undefined : (l.quizJson as any),
+            order: l.order,
+          };
+          if (l.sourceLessonId && liveLessonIds.has(l.sourceLessonId) && !keptLessons.has(l.sourceLessonId)) {
+            await tx.lmsCourseLesson.update({ where: { id: l.sourceLessonId }, data });
+            keptLessons.add(l.sourceLessonId);
+          } else {
+            await tx.lmsCourseLesson.create({ data: { ...data, tenantId: live.tenantId } });
+          }
+        }
+      }
+
+      const removedLessons = Array.from(liveLessonIds).filter((lid) => !keptLessons.has(lid));
+      if (removedLessons.length) await tx.lmsCourseLesson.deleteMany({ where: { id: { in: removedLessons } } });
+      const keptModules = new Set(moduleMap.values());
+      const removedModules = Array.from(liveModuleIds).filter((mid) => !keptModules.has(mid));
+      if (removedModules.length) await tx.lmsCourseModule.deleteMany({ where: { id: { in: removedModules } } });
+
+      await tx.lmsCourse.delete({ where: { id: revision.id } });
+    });
+    await this.invalidate(liveId);
+    await this.invalidate(revision.id);
+    return this.prisma.lmsCourse.findUnique({ where: { id: liveId } });
+  }
+
 
   private cleanCourseFields(dto: any, partial: boolean) {
     const out: any = {};
@@ -538,6 +698,24 @@ export class StudioService {
     if (decision !== 'approve' && decision !== 'changes') throw new BadRequestException('Decision must be approve or changes.');
     if (decision === 'changes' && note.length < 5) throw new BadRequestException('Tell the author what to change.');
     const now = new Date();
+    if (decision === 'approve' && course.revisionOfId) {
+      const live = await this.applyNewVersion(course, note || null);
+      await this.audit(course.tenantId, 'APPROVE', course.revisionOfId, `New version published: ${course.title}`);
+      if (course.authorUserId && course.tenantId) {
+        await this.prisma.notification
+          .create({
+            data: {
+              tenantId: course.tenantId,
+              userId: course.authorUserId,
+              title: 'New course version published',
+              message: `The new version of "${course.title}" is now live.`,
+              type: 'lms',
+            },
+          })
+          .catch(() => null);
+      }
+      return live;
+    }
     const updated = await this.prisma.lmsCourse.update({
       where: { id },
       data:
