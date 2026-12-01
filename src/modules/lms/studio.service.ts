@@ -9,6 +9,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { RedisService } from '../../common/redis/redis.service';
 import { AuditService } from '../../common/audit/audit.service';
 import { AccessService } from '../../common/access/access.service';
+import { notifyCreator, notifySuperAdmins } from '../../common/helpers/platform-notify.helper';
 
 /**
  * Course Studio: authoring and review of LMS courses.
@@ -652,8 +653,16 @@ export class StudioService {
     return this.prisma.lmsCourse.update({ where: { id }, data: { status: 'Draft' } });
   }
 
-  private async notifyReviewers(course: { tenantId: string | null; creatorId: string | null; title: string }) {
-    if (course.creatorId || !course.tenantId) return; // Super Admin sees the review queue in their console.
+  private async notifyReviewers(course: { tenantId: string | null; creatorId: string | null; title: string; creator?: { name: string } | null }) {
+    if (course.creatorId || !course.tenantId) {
+      await notifySuperAdmins(
+        this.prisma,
+        'Course awaiting review',
+        `"${course.title}"${course.creator?.name ? ` by ${course.creator.name}` : ''} was submitted for review.`,
+        'lms',
+      );
+      return;
+    }
     const admins = await this.prisma.user.findMany({
       where: { tenantId: course.tenantId, role: 'CAMPUS_ADMIN', status: 'active' },
       select: { id: true },
@@ -701,6 +710,7 @@ export class StudioService {
     if (decision === 'approve' && course.revisionOfId) {
       const live = await this.applyNewVersion(course, note || null);
       await this.audit(course.tenantId, 'APPROVE', course.revisionOfId, `New version published: ${course.title}`);
+      await notifyCreator(this.prisma, course.creatorId, 'New course version published', `The new version of "${course.title}" is now live.`, 'lms');
       if (course.authorUserId && course.tenantId) {
         await this.prisma.notification
           .create({
@@ -725,6 +735,13 @@ export class StudioService {
     });
     await this.invalidate(id);
     await this.audit(course.tenantId, decision === 'approve' ? 'APPROVE' : 'REJECT', id, `Course ${decision === 'approve' ? 'published' : 'sent back'}: ${course.title}`);
+    await notifyCreator(
+      this.prisma,
+      course.creatorId,
+      decision === 'approve' ? 'Course published' : 'Course needs changes',
+      decision === 'approve' ? `"${course.title}" is now published.` : `"${course.title}": ${note}`,
+      decision === 'approve' ? 'lms' : 'warning',
+    );
     if (course.authorUserId && course.tenantId) {
       await this.prisma.notification
         .create({
@@ -757,11 +774,20 @@ export class StudioService {
     const course = await this.loadCourse(id);
     if (!this.canReviewCourse(actor, course)) throw new ForbiddenException('Only the reviewer can reopen a course.');
     if (!['Published', 'Archived'].includes(course.status)) throw new BadRequestException('Only a published or archived course can be reopened.');
+    const reason = String(dto?.note || '').trim() || 'Reopened for changes.';
     const updated = await this.prisma.lmsCourse.update({
       where: { id },
-      data: { status: 'Changes requested', isPublished: false, reviewNote: String(dto?.note || '').trim() || 'Reopened for changes.' },
+      data: { status: 'Changes requested', isPublished: false, reviewNote: reason },
     });
     await this.invalidate(id);
+    const title = 'Course reopened for changes';
+    const message = `"${course.title}" is hidden from students until it is approved again. ${reason}`;
+    await notifyCreator(this.prisma, course.creatorId, title, message, 'warning');
+    if (course.authorUserId && course.tenantId) {
+      await this.prisma.notification
+        .create({ data: { tenantId: course.tenantId, userId: course.authorUserId, title, message, type: 'warning' } })
+        .catch(() => null);
+    }
     return updated;
   }
 
@@ -787,6 +813,21 @@ export class StudioService {
     });
     await this.invalidate(courseId);
     await this.audit(tenantId, 'CREATE', licence.id, `Course licensed: ${course.title}`);
+    await notifyCreator(this.prisma, course.creatorId, 'Course licensed to a college', `"${course.title}" is now available to ${tenant.name}.`, 'lms');
+    const admins = await this.prisma.user.findMany({ where: { tenantId, role: 'CAMPUS_ADMIN', status: 'active' }, select: { id: true }, take: 20 });
+    if (admins.length) {
+      await this.prisma.notification
+        .createMany({
+          data: admins.map((a) => ({
+            tenantId,
+            userId: a.id,
+            title: 'New LMS course available',
+            message: `"${course.title}" has been added to your college's course library.`,
+            type: 'lms',
+          })),
+        })
+        .catch(() => null);
+    }
     return licence;
   }
 
@@ -796,6 +837,9 @@ export class StudioService {
     if (!lic) throw new NotFoundException('Licence not found.');
     const updated = await this.prisma.lmsCourseLicense.update({ where: { id: licenceId }, data: { status: 'Revoked' } });
     await this.invalidate(lic.courseId);
+    const course = await this.prisma.lmsCourse.findUnique({ where: { id: lic.courseId }, select: { title: true, creatorId: true } });
+    const college = await this.prisma.tenant.findUnique({ where: { id: lic.tenantId }, select: { name: true } });
+    await notifyCreator(this.prisma, course?.creatorId, 'Course licence ended', `"${course?.title || 'Your course'}" is no longer available to ${college?.name || 'a college'}.`, 'info');
     return updated;
   }
 

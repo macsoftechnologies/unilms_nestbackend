@@ -5,6 +5,7 @@ import {
   ADMIN_GROUP_NAME,
   CLASS_TEACHER_GROUP_NAME,
   FACULTY_GROUP_NAME,
+  HOD_GROUP_NAME,
   STANDARD_ACCESS_GROUPS,
   seedStandardAccessGroups,
 } from '../constants/standard-access-groups';
@@ -22,6 +23,9 @@ export interface AccessContext {
 }
 
 const CONTEXT_TTL_MS = 30_000;
+const TEACHING_GROUP_NAMES = new Set(
+  [FACULTY_GROUP_NAME, CLASS_TEACHER_GROUP_NAME, HOD_GROUP_NAME].map((n) => n.toLowerCase()),
+);
 const LEGACY_MIGRATION_MARKER = 'system:rbac_v2_migrated';
 
 /** Old login rule: guess a starting group from the job title. Used only for accounts that had none. */
@@ -104,7 +108,11 @@ export class AccessService implements OnModuleInit {
       Boolean(adminEmail) && String(user.email || '').trim().toLowerCase() === adminEmail && user.role === 'CAMPUS_ADMIN';
     const groups = user.accessGroups.map((m) => m.group);
     const isOrgAdmin = isPrimaryAdmin || groups.some((g) => g.isAdminGroup);
-    const permissions = new Set<string>(isOrgAdmin ? ALL_PERMISSION_IDS : groups.flatMap((g) => g.permissions || []));
+    // Teaching groups (Faculty, Class Teacher, HOD) describe a person's teaching role; their work runs
+    // through the faculty routes, which are scoped to the person's own subjects, sections and department.
+    // They never unlock admin (desk) screens. Only other groups — Exam Cell, Librarian, HR, … — do.
+    const deskGroups = groups.filter((g) => !TEACHING_GROUP_NAMES.has(String(g.name || '').trim().toLowerCase()));
+    const permissions = new Set<string>(isOrgAdmin ? ALL_PERMISSION_IDS : deskGroups.flatMap((g) => g.permissions || []));
 
     const ctx: AccessContext = {
       userId: user.id,

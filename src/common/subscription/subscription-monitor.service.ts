@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RedisService } from '../redis/redis.service';
+import { notifySuperAdmins } from '../helpers/platform-notify.helper';
 import {
   DAY_MS,
   getGraceDays,
@@ -91,6 +92,9 @@ export class SubscriptionMonitorService implements OnApplicationBootstrap, OnMod
               );
               if (sent) {
                 summary.reminders++;
+                if (threshold <= 7) {
+                  await notifySuperAdmins(this.prisma, `${tenant.name}: subscription ends in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`, `${tenant.name} (${tenant.code}) ends on ${endLabel}. Follow up on renewal.`, 'warning');
+                }
                 await this.activity(tenant.id, 'Expiry Reminder Sent', `${tenant.name} (${tenant.code}): ${title}.`, 'info');
               }
             }
@@ -107,6 +111,7 @@ export class SubscriptionMonitorService implements OnApplicationBootstrap, OnMod
             );
             if (sent) {
               summary.graceNotices++;
+              await notifySuperAdmins(this.prisma, `${tenant.name}: in grace period`, `${tenant.name} (${tenant.code}) ended on ${endLabel}. Access stops after ${graceLabel} unless renewed.`, 'warning');
               await this.activity(tenant.id, 'Grace Period Started', `${tenant.name} (${tenant.code}) subscription ended ${endLabel}; grace until ${graceLabel}.`, 'warning');
             }
           } else {
@@ -123,6 +128,7 @@ export class SubscriptionMonitorService implements OnApplicationBootstrap, OnMod
               'danger',
             );
             await this.activity(tenant.id, 'Tenant Subscription Expired', `${tenant.name} (${tenant.code}) marked EXPIRED after ${graceDays}-day grace period (ended ${endLabel}).`, 'warning');
+            await notifySuperAdmins(this.prisma, `${tenant.name}: subscription expired`, `${tenant.name} (${tenant.code}) is now expired and its access is paused.`, 'danger');
             summary.expired++;
           }
         } catch (err: any) {
