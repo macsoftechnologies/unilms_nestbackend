@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 
@@ -8,6 +8,42 @@ export class FrontOfficeService {
     private readonly prisma: PrismaService,
     @Optional() private readonly auditService?: AuditService,
   ) {}
+
+  private nextNumberFromCodes(codes: string[], prefix: string, startAt: number, pad: number): string {
+    let maxSeq = startAt - 1;
+    for (const c of codes) {
+      if (c && c.startsWith(prefix)) {
+        const suffix = Number.parseInt(c.slice(prefix.length), 10);
+        if (!Number.isNaN(suffix) && suffix > maxSeq) maxSeq = suffix;
+      }
+    }
+    return `${prefix}${String(maxSeq + 1).padStart(pad, '0')}`;
+  }
+
+  private async resolveProgram(tenantId: string, programId?: string | null, programName?: string | null) {
+    if (programId) {
+      const prog = await this.prisma.program.findFirst({ where: { id: programId, tenantId } });
+      if (!prog) throw new BadRequestException('Selected program does not belong to this institution.');
+      return prog;
+    }
+    const trimmed = (programName || '').trim();
+    if (!trimmed || trimmed === '-- Undecided --' || trimmed.toLowerCase() === 'undecided') {
+      return null;
+    }
+    const matched = await this.prisma.program.findFirst({
+      where: {
+        tenantId,
+        OR: [
+          { name: { equals: trimmed, mode: 'insensitive' } },
+          { code: { equals: trimmed, mode: 'insensitive' } },
+        ],
+      },
+    });
+    if (!matched) {
+      throw new BadRequestException(`Program "${trimmed}" does not exist in this institution. Select a valid program or Undecided.`);
+    }
+    return matched;
+  }
 
   // ==========================================
   // DASHBOARD TELEMETRY STATS
@@ -72,8 +108,13 @@ export class FrontOfficeService {
   }
 
   async createVisitor(tenantId: string, dto: any) {
-    const count = await this.prisma.visitorPass.count({ where: { tenantId } });
-    const passNumber = dto.passNumber || `GP-${new Date().getFullYear()}-${String(count + 101).padStart(3, '0')}`;
+    const year = new Date().getFullYear();
+    const prefix = `GP-${year}-`;
+    const existingPasses = await this.prisma.visitorPass.findMany({
+      where: { tenantId, passNumber: { startsWith: prefix } },
+      select: { passNumber: true },
+    });
+    const passNumber = dto.passNumber || this.nextNumberFromCodes(existingPasses.map(p => p.passNumber), prefix, 101, 3);
 
     const created = await this.prisma.visitorPass.create({
       data: {
@@ -354,13 +395,27 @@ export class FrontOfficeService {
         ...(query?.status && query.status !== 'All' ? { status: query.status } : {}),
         ...(query?.source && query.source !== 'All' ? { enquirySource: query.source } : {})
       },
+      include: {
+        programRef: {
+          select: { id: true, name: true, code: true }
+        }
+      },
       orderBy: { createdAt: 'desc' }
     });
   }
 
   async createEnquiry(tenantId: string, dto: any) {
-    const count = await this.prisma.frontOfficeEnquiry.count({ where: { tenantId } });
-    const enquiryNumber = dto.enquiryNumber || `ENQ-${new Date().getFullYear()}-${String(count + 201).padStart(3, '0')}`;
+    const year = new Date().getFullYear();
+    const prefix = `ENQ-${year}-`;
+    const existingEnqs = await this.prisma.frontOfficeEnquiry.findMany({
+      where: { tenantId, enquiryNumber: { startsWith: prefix } },
+      select: { enquiryNumber: true }
+    });
+    const enquiryNumber = dto.enquiryNumber || this.nextNumberFromCodes(existingEnqs.map(e => e.enquiryNumber), prefix, 201, 3);
+
+    const rawProgramId = dto.programId || (dto.program_id && /^[0-9a-f-]{36}$/i.test(dto.program_id) ? dto.program_id : null);
+    const rawProgramName = dto.program || (!rawProgramId ? dto.program_id : null);
+    const matchedProg = await this.resolveProgram(tenantId, rawProgramId, rawProgramName);
 
     const created = await this.prisma.frontOfficeEnquiry.create({
       data: {
@@ -370,13 +425,15 @@ export class FrontOfficeService {
         parentName: dto.parentName || dto.parent_name || null,
         mobile: dto.mobile,
         email: dto.email || null,
-        program: dto.program || dto.program_id || 'General Enquiry',
+        programId: matchedProg?.id || null,
+        program: matchedProg?.name || 'Undecided',
         enquirySource: dto.enquirySource || dto.enquiry_source || 'Walk-In',
         assignedCounsellor: dto.assignedCounsellor || dto.assigned_counsellor || null,
         status: dto.status || 'New',
         remarks: dto.remarks || null,
         followups: dto.followups || []
-      }
+      },
+      include: { programRef: { select: { id: true, name: true, code: true } } }
     });
     await this.auditService?.log({
       tenantId,
@@ -395,6 +452,17 @@ export class FrontOfficeService {
     });
     if (!existing) throw new NotFoundException('Enquiry record not found');
 
+    let nextProgramId = existing.programId;
+    let nextProgramName = existing.program;
+    const rawProgramId = dto.programId !== undefined ? dto.programId : (dto.program_id && /^[0-9a-f-]{36}$/i.test(dto.program_id) ? dto.program_id : undefined);
+    const rawProgramName = dto.program !== undefined ? dto.program : (!rawProgramId && dto.program_id !== undefined ? dto.program_id : undefined);
+
+    if (rawProgramId !== undefined || rawProgramName !== undefined) {
+      const matchedProg = await this.resolveProgram(tenantId, rawProgramId || null, rawProgramName || null);
+      nextProgramId = matchedProg?.id || null;
+      nextProgramName = matchedProg?.name || 'Undecided';
+    }
+
     const updated = await this.prisma.frontOfficeEnquiry.update({
       where: { id: existing.id },
       data: {
@@ -402,13 +470,15 @@ export class FrontOfficeService {
         ...(dto.parentName || dto.parent_name !== undefined ? { parentName: dto.parentName || dto.parent_name } : {}),
         ...(dto.mobile ? { mobile: dto.mobile } : {}),
         ...(dto.email !== undefined ? { email: dto.email } : {}),
-        ...(dto.program || dto.program_id ? { program: dto.program || dto.program_id } : {}),
+        programId: nextProgramId,
+        program: nextProgramName,
         ...(dto.enquirySource || dto.enquiry_source ? { enquirySource: dto.enquirySource || dto.enquiry_source } : {}),
         ...(dto.assignedCounsellor || dto.assigned_counsellor !== undefined ? { assignedCounsellor: dto.assignedCounsellor || dto.assigned_counsellor } : {}),
         ...(dto.status ? { status: dto.status } : {}),
         ...(dto.remarks !== undefined ? { remarks: dto.remarks } : {}),
         ...(dto.followups !== undefined ? { followups: dto.followups } : {})
-      }
+      },
+      include: { programRef: { select: { id: true, name: true, code: true } } }
     });
     await this.auditService?.logDiff({
       tenantId,
@@ -457,30 +527,63 @@ export class FrontOfficeService {
   }
 
   async convertToLead(tenantId: string, id: string) {
-    const enquiry = await this.prisma.frontOfficeEnquiry.findFirst({
-      where: { id, tenantId }
-    });
-    if (!enquiry) throw new NotFoundException('Enquiry not found');
-
-    // 1. Create Lead in Module 02 Admissions
-    const lead = await this.prisma.lead.create({
-      data: {
-        tenantId,
-        fullName: enquiry.studentName,
-        phone: enquiry.mobile,
-        email: enquiry.email || null,
-        source: enquiry.enquirySource || 'Walk-In',
-        programName: enquiry.program,
-        status: 'new',
-        assignedTo: enquiry.assignedCounsellor || null,
-        notes: `Converted from Front Office Enquiry (${enquiry.enquiryNumber}). Parent: ${enquiry.parentName || 'N/A'}. Remarks: ${enquiry.remarks || 'None'}`
+    const { enquiry, updated, lead } = await this.prisma.$transaction(async (tx) => {
+      const enquiry = await tx.frontOfficeEnquiry.findFirst({
+        where: { id, tenantId }
+      });
+      if (!enquiry) throw new NotFoundException('Enquiry not found');
+      if (String(enquiry.status).toLowerCase() === 'converted') {
+        throw new ConflictException(`Enquiry ${enquiry.enquiryNumber} has already been converted to a Lead.`);
       }
-    });
 
-    // 2. Mark Enquiry as Converted
-    const updated = await this.prisma.frontOfficeEnquiry.update({
-      where: { id: enquiry.id },
-      data: { status: 'Converted' }
+      const claimed = await tx.frontOfficeEnquiry.updateMany({
+        where: { id: enquiry.id, tenantId, status: { not: 'Converted' } },
+        data: { status: 'Converted' },
+      });
+      if (claimed.count === 0) {
+        throw new ConflictException(`Enquiry ${enquiry.enquiryNumber} has already been converted to a Lead.`);
+      }
+
+      let programId = enquiry.programId;
+      let programName = enquiry.program;
+      if (programId) {
+        const prog = await tx.program.findFirst({ where: { id: programId, tenantId } });
+        if (prog) programName = prog.name;
+        else programId = null;
+      } else if (programName) {
+        const prog = await tx.program.findFirst({
+          where: {
+            tenantId,
+            OR: [
+              { name: { equals: programName.trim(), mode: 'insensitive' } },
+              { code: { equals: programName.trim(), mode: 'insensitive' } },
+            ],
+          },
+        });
+        if (prog) {
+          programId = prog.id;
+          programName = prog.name;
+        }
+      }
+
+      // 1. Create Lead in Module 02 Admissions carrying the programId link
+      const lead = await tx.lead.create({
+        data: {
+          tenantId,
+          fullName: enquiry.studentName,
+          phone: enquiry.mobile,
+          email: enquiry.email || null,
+          source: enquiry.enquirySource || 'Walk-In',
+          programId,
+          programName,
+          status: 'New',
+          assignedTo: enquiry.assignedCounsellor || null,
+          notes: `Converted from Front Office Enquiry (${enquiry.enquiryNumber}). Parent: ${enquiry.parentName || 'N/A'}. Remarks: ${enquiry.remarks || 'None'}`
+        }
+      });
+
+      const updated = await tx.frontOfficeEnquiry.findUnique({ where: { id: enquiry.id } });
+      return { enquiry, updated, lead };
     });
 
     await this.auditService?.log({

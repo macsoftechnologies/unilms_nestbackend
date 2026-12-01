@@ -17,15 +17,14 @@ export class LeavesService {
 
     const where: any = { tenantId };
 
-    // Scoping: If user is FACULTY, restrict strictly to their own leaves
+    // Scoping: faculty and staff without leave-approval rights see only their own leaves
     const role = (currentUser?.role || '').toUpperCase().replace(/-/g, '_');
-    if (role === 'FACULTY' && currentUser?.id) {
+    if ((role === 'FACULTY' || role === 'STAFF') && currentUser?.id) {
       const staffRecord = await this.prisma.staffProfile.findFirst({
         where: { tenantId, userId: currentUser.id },
       });
-      if (staffRecord) {
-        where.staffId = staffRecord.id;
-      }
+      // No employee record: nothing of theirs to show (never everyone's leaves).
+      where.staffId = staffRecord ? staffRecord.id : '00000000-0000-0000-0000-000000000000';
     } else if (query?.staffId && query.staffId !== 'ALL' && query.staffId !== 'All') {
       where.staffId = query.staffId;
     }

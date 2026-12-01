@@ -1,11 +1,14 @@
 import { Injectable, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { AccessService } from '../../common/access/access.service';
+import { CLASS_TEACHER_GROUP_NAME } from '../../common/constants/standard-access-groups';
 
 @Injectable()
 export class FacultyService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly access: AccessService,
     @Optional() private readonly auditService?: AuditService,
   ) {}
 
@@ -446,11 +449,11 @@ export class FacultyService {
     let accessGroups: string[] = [];
     let settingSections: string[] = [];
     if (userId) {
-      const [groupSetting, ctSetting] = await Promise.all([
-        this.prisma.platformSetting.findUnique({ where: { key: `${tenantId}:user_access_group:${userId}` } }).catch(() => null),
+      const [groups, ctSetting] = await Promise.all([
+        this.access.getUserGroups(tenantId, userId).catch(() => []),
         this.prisma.platformSetting.findUnique({ where: { key: `${tenantId}:user_class_teacher:${userId}` } }).catch(() => null),
       ]);
-      if (Array.isArray(groupSetting?.value)) accessGroups = groupSetting.value as string[];
+      accessGroups = groups.map((g) => g.name);
       if (Array.isArray(ctSetting?.value)) settingSections = ctSetting.value as string[];
     }
 
@@ -536,17 +539,7 @@ export class FacultyService {
     isClassTeacher?: boolean,
   ) {
     if (!staffUserId || !isClassTeacher) return;
-    const groupKey = `${tenantId}:user_access_group:${staffUserId}`;
-    const existingGroup = await this.prisma.platformSetting.findUnique({ where: { key: groupKey } }).catch(() => null);
-    const groups = Array.isArray(existingGroup?.value) ? [...(existingGroup.value as string[])] : ['Faculty / Teaching Staff'];
-    if (!groups.some((g) => String(g).toLowerCase() === 'class teacher')) {
-      groups.push('Class Teacher');
-      await this.prisma.platformSetting.upsert({
-        where: { key: groupKey },
-        update: { value: groups },
-        create: { key: groupKey, value: groups },
-      });
-    }
+    await this.access.addUserGroupByName(tenantId, staffUserId, CLASS_TEACHER_GROUP_NAME);
     if (cohortName) {
       const ctKey = `${tenantId}:user_class_teacher:${staffUserId}`;
       const existingCt = await this.prisma.platformSetting.findUnique({ where: { key: ctKey } }).catch(() => null);

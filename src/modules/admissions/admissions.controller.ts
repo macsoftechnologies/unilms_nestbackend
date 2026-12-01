@@ -44,6 +44,12 @@ export class AdmissionsController {
     return this.admissionsService.updateLead(this.ensureTenant(tenant), id, dto);
   }
 
+  @Post('leads/:id/convert')
+  @ApiOperation({ summary: 'Convert admissions lead to formal application atomically' })
+  async convertLeadToApplication(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
+    return this.admissionsService.convertLeadToApplication(this.ensureTenant(tenant), id, dto);
+  }
+
   @Delete('leads/:id')
   @ApiOperation({ summary: 'Delete lead' })
   async deleteLead(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
@@ -71,6 +77,16 @@ export class AdmissionsController {
     @Body('status') status: string,
   ) {
     return this.admissionsService.updateApplicationStatus(this.ensureTenant(tenant), id, status);
+  }
+
+  @Patch('applications/:id')
+  @ApiOperation({ summary: 'Update application academic details & info' })
+  async updateApplication(
+    @CurrentTenant() tenant: Tenant,
+    @Param('id') id: string,
+    @Body() dto: any,
+  ) {
+    return this.admissionsService.updateApplication(this.ensureTenant(tenant), id, dto);
   }
 
   @Post('applications/:id/offer-letter')

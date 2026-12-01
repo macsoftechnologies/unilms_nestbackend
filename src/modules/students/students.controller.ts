@@ -22,13 +22,41 @@ export class StudentsController {
     return id;
   }
 
-  private resolveStudentId(user: any, requestedStudentId?: string): string {
-    const role = (user?.role || '').toUpperCase().replace(/-/g, '_');
+  /**
+   * Whose self-service records a call may see:
+   *  - a student: only their own;
+   *  - a parent: only a child linked to their parent account;
+   *  - faculty: only when they also hold the desk permission for this register;
+   *  - administrators / staff with the permission: everyone, or the student asked for.
+   */
+  private async resolveStudentId(tenantId: string, user: any, requestedStudentId?: string): Promise<string> {
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
     if (role === 'STUDENT') {
       if (!user?.studentId) {
         throw new ForbiddenException('Student profile not linked to user account.');
       }
       return user.studentId;
+    }
+    if (role === 'PARENT') {
+      const wards = await this.prisma.parentProfile.findMany({
+        where: {
+          tenantId,
+          OR: [{ userId: user?.id || '__none__' }, ...(user?.email ? [{ email: user.email }] : [])],
+        },
+        select: { studentId: true },
+      });
+      const ids = wards.map((w) => w.studentId).filter(Boolean) as string[];
+      if (requestedStudentId) {
+        if (!ids.includes(requestedStudentId)) {
+          throw new ForbiddenException('This student is not linked to your parent account.');
+        }
+        return requestedStudentId;
+      }
+      if (ids.length === 1) return ids[0];
+      throw new ForbiddenException(ids.length ? 'Choose which child to view.' : 'No student is linked to your parent account.');
+    }
+    if (role === 'FACULTY' && !user?.actingAsAdmin && !user?.isOrgAdmin) {
+      throw new ForbiddenException('This register belongs to the student services desk.');
     }
     return requestedStudentId || user?.studentId || '';
   }
@@ -43,7 +71,7 @@ export class StudentsController {
     @Query('studentId') studentId?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = this.resolveStudentId(user, studentId);
+    const effectiveStudentId = await this.resolveStudentId(tenantId, user, studentId);
     return this.studentsService.getSelfServiceSummary(tenantId, effectiveStudentId);
   }
 
@@ -55,7 +83,7 @@ export class StudentsController {
     @Query('studentId') studentId?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = this.resolveStudentId(user, studentId);
+    const effectiveStudentId = await this.resolveStudentId(tenantId, user, studentId);
     return this.studentsService.getDigitalId(tenantId, effectiveStudentId);
   }
 
@@ -67,7 +95,7 @@ export class StudentsController {
     @Query('studentId') studentId?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = this.resolveStudentId(user, studentId);
+    const effectiveStudentId = await this.resolveStudentId(tenantId, user, studentId);
     return this.studentsService.getCertificateRequests(tenantId, effectiveStudentId);
   }
 
@@ -79,7 +107,7 @@ export class StudentsController {
     @Body() dto: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = this.resolveStudentId(user, dto?.studentId);
+    const effectiveStudentId = await this.resolveStudentId(tenantId, user, dto?.studentId);
     return this.studentsService.createCertificateRequest(tenantId, { ...dto, studentId: effectiveStudentId });
   }
 
@@ -91,7 +119,7 @@ export class StudentsController {
     @Query('studentId') studentId?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = this.resolveStudentId(user, studentId);
+    const effectiveStudentId = await this.resolveStudentId(tenantId, user, studentId);
     return this.studentsService.getComplaints(tenantId, effectiveStudentId);
   }
 
@@ -103,7 +131,7 @@ export class StudentsController {
     @Body() dto: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = this.resolveStudentId(user, dto?.studentId);
+    const effectiveStudentId = await this.resolveStudentId(tenantId, user, dto?.studentId);
     return this.studentsService.createComplaint(tenantId, { ...dto, studentId: effectiveStudentId });
   }
 
@@ -128,7 +156,7 @@ export class StudentsController {
     @Query('studentId') studentId?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = this.resolveStudentId(user, studentId);
+    const effectiveStudentId = await this.resolveStudentId(tenantId, user, studentId);
     return this.studentsService.getFeedbacks(tenantId, effectiveStudentId);
   }
 
@@ -140,7 +168,7 @@ export class StudentsController {
     @Body() dto: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = this.resolveStudentId(user, dto?.studentId);
+    const effectiveStudentId = await this.resolveStudentId(tenantId, user, dto?.studentId);
     return this.studentsService.createFeedback(tenantId, { ...dto, studentId: effectiveStudentId });
   }
 
@@ -171,7 +199,7 @@ export class StudentsController {
     @Query('studentId') studentId?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = this.resolveStudentId(user, studentId);
+    const effectiveStudentId = await this.resolveStudentId(tenantId, user, studentId);
     return this.studentsService.getExamRegistrations(tenantId, effectiveStudentId);
   }
 
@@ -183,7 +211,7 @@ export class StudentsController {
     @Body() dto: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = this.resolveStudentId(user, dto?.studentId);
+    const effectiveStudentId = await this.resolveStudentId(tenantId, user, dto?.studentId);
     return this.studentsService.createExamRegistration(tenantId, { ...dto, studentId: effectiveStudentId });
   }
 
@@ -218,11 +246,15 @@ export class StudentsController {
     @CurrentUser() user: any,
     @Param('id') id: string,
   ) {
-    const role = (user?.role || '').toUpperCase().replace(/-/g, '_');
-    if (role === 'STUDENT' && user?.studentId && user.studentId !== id) {
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const tenantId = this.getTenantId(tenant, user);
+    if (role === 'STUDENT' && user?.studentId !== id) {
       throw new ForbiddenException('Access denied: students may only view their own profile.');
     }
-    const tenantId = this.getTenantId(tenant, user);
+    if (role === 'PARENT') {
+      // Throws unless this student is linked to the parent account.
+      await this.resolveStudentId(tenantId, user, id);
+    }
     return this.studentsService.findById(tenantId, id);
   }
 

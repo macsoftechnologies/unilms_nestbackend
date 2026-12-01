@@ -3,11 +3,14 @@ import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
 import { Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
+import { AccessService, defaultGroupForDesignation } from '../../common/access/access.service';
+import { assertPasswordStrength } from '../auth/auth.service';
 
 @Injectable()
 export class StaffService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly access: AccessService,
     @Optional() private readonly auditService?: AuditService,
   ) { }
 
@@ -103,6 +106,9 @@ export class StaffService {
     if (!employeeCode || !firstName || !email) {
       throw new BadRequestException('Employee code, first name, and email are required.');
     }
+    if (dto.createAuthAccount && dto.password) {
+      assertPasswordStrength(dto.password);
+    }
 
     const existing = await this.prisma.staffProfile.findUnique({
       where: {
@@ -146,7 +152,7 @@ export class StaffService {
     try {
       const staffTypeLower = (dto.staffType || dto.staff_type || 'Teaching').toString().toLowerCase();
       const isTeaching = staffTypeLower === 'teaching' || staffTypeLower === 'faculty';
-      let userRole: Role = isTeaching ? Role.FACULTY : Role.CAMPUS_ADMIN;
+      let userRole: Role = isTeaching ? Role.FACULTY : Role.STAFF;
 
       const existingUser = await this.prisma.user.findFirst({
         where: {
@@ -176,6 +182,7 @@ export class StaffService {
             name: `${firstName} ${lastName || ''}`.trim(),
             email: email.toLowerCase(),
             passwordHash: dto.createAuthAccount && dto.password ? await bcrypt.hash(dto.password, 10) : 'PENDING_IT_PROVISIONING',
+            mustChangePassword: Boolean(dto.createAuthAccount && dto.password),
             phone: normalizedPhone,
             employeeCode,
             department: resolvedDeptName,
@@ -185,28 +192,9 @@ export class StaffService {
         });
         userId = user.id;
 
-        // Teaching faculty always start with Faculty / Teaching Staff; extra roles (HOD / Class Teacher) are added later in Users
-        let defaultGroup = 'Faculty / Teaching Staff';
-        if (!isTeaching) {
-          const des = (designation || '').toLowerCase();
-          if (des.includes('hr')) defaultGroup = 'HR Operations Executive';
-          else if (/\bit\b/.test(des) || des.includes('system') || des.includes('administrator') || des.includes('network')) defaultGroup = 'IT Systems & User Security Desk';
-          else if (des.includes('account') || des.includes('fee')) defaultGroup = 'Accounts Officer / Fee Cashier';
-          else if (des.includes('admiss')) defaultGroup = 'Admissions Counselor';
-          else if (des.includes('exam')) defaultGroup = 'Examinations Assistant';
-          else if (des.includes('hostel') || des.includes('warden')) defaultGroup = 'Hostel Warden';
-          else if (des.includes('transport')) defaultGroup = 'Transport Supervisor';
-          else if (des.includes('librar')) defaultGroup = 'Librarian / Library Assistant';
-          else if (des.includes('placement')) defaultGroup = 'Training & Placement Officer (TPO)';
-          else defaultGroup = 'Front Office / Reception Desk';
-        }
-
-        const settingKey = `${tenantId}:user_access_group:${user.id}`;
-        await this.prisma.platformSetting.upsert({
-          where: { key: settingKey },
-          create: { key: settingKey, value: [defaultGroup] },
-          update: { value: [defaultGroup] },
-        });
+        // Starting access group from the job title; the IT desk / admin can change it in Users.
+        const startingGroup = defaultGroupForDesignation(designation, userRole);
+        if (startingGroup) await this.access.addUserGroupByName(tenantId, user.id, startingGroup);
       }
     } catch (e) {
       // Continue profile creation even if auth shell creation hit conflict

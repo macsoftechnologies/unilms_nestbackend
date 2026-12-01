@@ -1,6 +1,7 @@
-import { Injectable, ForbiddenException } from '@nestjs/common';
+import { Injectable, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { getAuditContext } from './audit-context';
+import { AccessService } from '../access/access.service';
 
 export type AuditAction =
   | 'CREATE'
@@ -55,7 +56,10 @@ function clamp(str: string | null | undefined, max: number): string | null {
 
 @Injectable()
 export class AuditService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly access?: AccessService,
+  ) {}
 
   private resolvePerformer(explicit?: string | null): string {
     const ctx = getAuditContext();
@@ -180,70 +184,19 @@ export class AuditService {
     if (!user) {
       throw new ForbiddenException('Authentication required to view audit trails.');
     }
-
     const roleUpper = String(user.role || '').toUpperCase().replace(/-/g, '_');
-
-    // Super Admin, primary tenant root, or JWT-verified full Org Admin
     if (roleUpper === 'SUPER_ADMIN' || Boolean(user.isOrgAdmin)) {
       return;
     }
-
     if (!tenantId) {
       throw new ForbiddenException('Tenant context required to inspect audit trails.');
     }
-
-    // Look up user's assigned Access Groups from DB
-    let userGroups: string[] = Array.isArray(user.accessGroups) ? user.accessGroups : [];
     const userId = user.userId || user.sub || user.id;
-    if (userId) {
-      try {
-        const setting = await this.prisma.platformSetting.findUnique({
-          where: { key: `${tenantId}:user_access_group:${userId}` },
-        });
-        if (setting && Array.isArray(setting.value)) {
-          userGroups = setting.value as string[];
-        }
-      } catch {}
-    }
-
-    const hasFullAdminGroup = userGroups.some((g) => {
-      const str = String(g || '').trim().toLowerCase();
-      return (
-        str === 'admin / college administrator' ||
-        str === 'college administrator' ||
-        str === 'super admin'
-      );
-    });
-    if (hasFullAdminGroup) {
+    if (this.access && userId && (await this.access.hasAnyPermission(tenantId, userId, ['sys_audit_logs']))) {
       return;
     }
-
-    // Check if any assigned AccessGroup explicitly includes `sys_audit_logs`
-    if (userGroups.length > 0) {
-      try {
-        const dbGroups = await this.prisma.accessGroup.findMany({
-          where: {
-            tenantId,
-            name: { in: userGroups.map((g) => String(g)) },
-          },
-        });
-        for (const grp of dbGroups) {
-          const desc = grp.description || '';
-          const match = desc.match(/<!--PERMS:(.*?)-->/);
-          if (match && match[1]) {
-            try {
-              const perms = JSON.parse(match[1]);
-              if (Array.isArray(perms) && perms.includes('sys_audit_logs')) {
-                return;
-              }
-            } catch {}
-          }
-        }
-      } catch {}
-    }
-
     throw new ForbiddenException(
-      'Access denied: requires Organization Administrator role or the "sys_audit_logs" permission in an assigned Access Group.',
+      'Access denied: requires an institution administrator or the "Inspect audit trails" permission in one of your access groups.',
     );
   }
 

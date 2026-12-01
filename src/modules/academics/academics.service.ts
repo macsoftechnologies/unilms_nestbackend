@@ -1,6 +1,8 @@
-import { Injectable, NotFoundException, ConflictException, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { seedStandardAccessGroups } from '../../common/constants/standard-access-groups';
+import { AccessService } from '../../common/access/access.service';
+import { ALL_PERMISSION_IDS, sanitizePermissions } from '../../common/access/permission-catalog';
 import { STANDARD_PROGRAM_OUTCOMES, getStandardOutcomesForProgram } from '../obe/obe.service';
 import { AuditService } from '../../common/audit/audit.service';
 import { assertSameTenant } from '../../common/tenant-scope';
@@ -9,6 +11,7 @@ import { assertSameTenant } from '../../common/tenant-scope';
 export class AcademicsService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly access: AccessService,
     @Optional() private readonly auditService?: AuditService,
   ) { }
 
@@ -555,6 +558,11 @@ export class AcademicsService {
   async createSection(tenantId: string, dto: any) {
     let cohortId = dto.cohortId;
 
+    if (cohortId) {
+      const validCohort = await this.prisma.cohort.findFirst({ where: { id: cohortId, tenantId } });
+      if (!validCohort) throw new BadRequestException('Selected cohort does not belong to this institution.');
+    }
+
     if (dto.programId && !cohortId) {
       let cohort = await this.prisma.cohort.findFirst({
         where: { tenantId, programId: dto.programId },
@@ -647,6 +655,10 @@ export class AcademicsService {
     if (!sec) throw new NotFoundException(`Section not found.`);
 
     const targetCohortId = dto.cohortId || sec.cohortId;
+    if (dto.cohortId && dto.cohortId !== sec.cohortId) {
+      const validCohort = await this.prisma.cohort.findFirst({ where: { id: dto.cohortId, tenantId } });
+      if (!validCohort) throw new BadRequestException('Target cohort does not belong to this institution.');
+    }
     const sectionName = (dto.name !== undefined ? dto.name : sec.name).trim();
 
     if (sectionName) {
@@ -707,8 +719,12 @@ export class AcademicsService {
   async getSubjects(tenantId: string) {
     const subs = await this.prisma.subject.findMany({
       where: { tenantId },
-      include: { department: true },
-      orderBy: { code: 'asc' },
+      include: {
+        department: true,
+        program: true,
+        regulation: true,
+      },
+      orderBy: [{ semester: 'asc' }, { code: 'asc' }],
     });
 
     const settingKey = `subject_adv_${tenantId}`;
@@ -735,18 +751,62 @@ export class AcademicsService {
   }
 
   async createSubject(tenantId: string, dto: any) {
-    const code = dto.code.toUpperCase().trim();
-    const existing = await this.prisma.subject.findUnique({
-      where: { tenantId_code: { tenantId, code } },
+    const code = (dto.code || '').toUpperCase().trim();
+    if (!code) throw new BadRequestException('Subject code is required.');
+
+    const programId: string = dto.programId || '';
+    const regulationId: string = dto.regulationId || '';
+    if (!programId) {
+      throw new BadRequestException('Program is required when creating a subject.');
+    }
+    if (!regulationId) {
+      throw new BadRequestException('Academic regulation is required when creating a subject.');
+    }
+
+    const prog = await this.prisma.program.findFirst({ where: { id: programId, tenantId } });
+    if (!prog) throw new BadRequestException('Selected program does not belong to this institution.');
+
+    if (dto.departmentId && dto.departmentId !== prog.departmentId) {
+      throw new BadRequestException('Selected department does not match the selected program.');
+    }
+    const departmentId = prog.departmentId;
+
+    const reg = await this.prisma.regulation.findFirst({ where: { id: regulationId, tenantId } });
+    if (!reg) throw new BadRequestException('Selected regulation does not belong to this institution.');
+
+    const semester = dto.semester !== undefined && dto.semester !== null && dto.semester !== ''
+      ? Number(dto.semester)
+      : 1;
+    const configuredSemesters = await this.prisma.semester.findMany({
+      where: { tenantId },
+      select: { sequence: true },
+    });
+    const maxAllowedSem = (prog as any).totalSemesters
+      ? Number((prog as any).totalSemesters)
+      : Math.max(12, ...configuredSemesters.map((s) => s.sequence || 0));
+    if (!Number.isInteger(semester) || semester < 1 || semester > maxAllowedSem) {
+      throw new BadRequestException(`Semester must be an integer between 1 and ${maxAllowedSem}.`);
+    }
+
+    const existing = await this.prisma.subject.findFirst({
+      where: {
+        tenantId,
+        programId,
+        regulationId,
+        code,
+      },
     });
     if (existing) {
-      throw new ConflictException(`Subject with code "${code}" already exists in this institution.`);
+      throw new ConflictException(`Subject with code "${code}" already exists for this program and regulation.`);
     }
 
     const created = await this.prisma.subject.create({
       data: {
         tenantId,
-        departmentId: dto.departmentId || null,
+        departmentId,
+        programId,
+        regulationId,
+        semester,
         code,
         name: dto.name,
         shortName: dto.shortName || null,
@@ -755,7 +815,7 @@ export class AcademicsService {
         sessions: dto.sessions ? Number(dto.sessions) : 45,
         status: 'active',
       },
-      include: { department: true },
+      include: { department: true, program: true, regulation: true },
     });
 
     // Save advanced syllabus settings
@@ -826,18 +886,68 @@ export class AcademicsService {
       update: { value: advMap },
     });
 
+    const nextProgramId = dto.programId !== undefined ? dto.programId : sub.programId;
+    const nextRegulationId = dto.regulationId !== undefined ? dto.regulationId : sub.regulationId;
+    const nextSemester = dto.semester !== undefined && dto.semester !== null && dto.semester !== '' ? Number(dto.semester) : (sub.semester || 1);
+    const nextCode = dto.code ? dto.code.toUpperCase().trim() : sub.code;
+
+    if (!nextProgramId) {
+      throw new BadRequestException('Program is required for a subject.');
+    }
+    if (!nextRegulationId) {
+      throw new BadRequestException('Academic regulation is required for a subject.');
+    }
+
+    const prog = await this.prisma.program.findFirst({ where: { id: nextProgramId, tenantId } });
+    if (!prog) throw new BadRequestException('Selected program does not belong to this institution.');
+
+    if (dto.departmentId && dto.departmentId !== prog.departmentId) {
+      throw new BadRequestException('Selected department does not match the selected program.');
+    }
+    const nextDepartmentId = prog.departmentId;
+
+    const reg = await this.prisma.regulation.findFirst({ where: { id: nextRegulationId, tenantId } });
+    if (!reg) throw new BadRequestException('Selected regulation does not belong to this institution.');
+
+    const configuredSemesters = await this.prisma.semester.findMany({
+      where: { tenantId },
+      select: { sequence: true },
+    });
+    const maxAllowedSem = (prog as any).totalSemesters
+      ? Number((prog as any).totalSemesters)
+      : Math.max(12, ...configuredSemesters.map((s) => s.sequence || 0));
+    if (!Number.isInteger(nextSemester) || nextSemester < 1 || nextSemester > maxAllowedSem) {
+      throw new BadRequestException(`Semester must be an integer between 1 and ${maxAllowedSem}.`);
+    }
+
+    const dup = await this.prisma.subject.findFirst({
+      where: {
+        tenantId,
+        programId: nextProgramId,
+        regulationId: nextRegulationId,
+        code: nextCode,
+        id: { not: id },
+      },
+    });
+    if (dup) {
+      throw new ConflictException(`Subject with code "${nextCode}" already exists for this program and regulation.`);
+    }
+
     const updated = await this.prisma.subject.update({
       where: { id },
       data: {
-        departmentId: dto.departmentId || sub.departmentId,
-        code: dto.code ? dto.code.toUpperCase().trim() : sub.code,
+        departmentId: nextDepartmentId,
+        programId: nextProgramId,
+        regulationId: nextRegulationId,
+        semester: nextSemester,
+        code: nextCode,
         name: dto.name || sub.name,
         shortName: dto.shortName !== undefined ? dto.shortName : sub.shortName,
         credits: dto.credits ? Number(dto.credits) : sub.credits,
         type: dto.type || sub.type,
         sessions: dto.sessions !== undefined ? Number(dto.sessions) : sub.sessions,
       },
-      include: { department: true },
+      include: { department: true, program: true, regulation: true },
     });
     await this.auditService?.logDiff({
       tenantId,
@@ -848,7 +958,7 @@ export class AcademicsService {
       recordLabel: `Subject: ${updated.code} - ${updated.name}`,
       before: sub,
       after: updated,
-      fields: ['departmentId', 'code', 'name', 'shortName', 'credits', 'type', 'sessions'],
+      fields: ['departmentId', 'programId', 'regulationId', 'semester', 'code', 'name', 'shortName', 'credits', 'type', 'sessions'],
     });
     return updated;
   }
@@ -872,21 +982,74 @@ export class AcademicsService {
   // --- ACCESS GROUPS (RBAC) ---
   async getAccessGroups(tenantId: string) {
     await seedStandardAccessGroups(this.prisma, tenantId);
-    return this.prisma.accessGroup.findMany({
+    const groups = await this.prisma.accessGroup.findMany({
       where: { tenantId },
-      orderBy: { createdAt: 'asc' },
+      orderBy: [{ isSystem: 'desc' }, { createdAt: 'asc' }],
+      include: { _count: { select: { members: true } } },
     });
+    return groups.map((g) => this.presentAccessGroup(g));
   }
 
-  async createAccessGroup(tenantId: string, dto: any) {
+  private presentAccessGroup(g: any) {
+    const perms = g.isAdminGroup ? [] : sanitizePermissions(g.permissions);
+    return {
+      id: g.id,
+      tenantId: g.tenantId,
+      name: g.name,
+      description: g.description || '',
+      permissions: perms,
+      permissionsCount: g.isAdminGroup ? ALL_PERMISSION_IDS.length : perms.length,
+      usersCount: g._count?.members ?? 0,
+      isSystem: Boolean(g.isSystem),
+      isAdminGroup: Boolean(g.isAdminGroup),
+      createdBy: g.createdBy || 'System',
+      createdAt: g.createdAt,
+      updatedAt: g.updatedAt,
+    };
+  }
+
+  /**
+   * Rules for anyone who is not an institution administrator (holders of "Create and edit
+   * access groups"): they may not touch the admin group or a group they belong to, and may
+   * not hand out user-management or access-group rights.
+   */
+  private async assertCanEditAccessGroup(tenantId: string, actor: any, group: { id?: string; isAdminGroup?: boolean } | null, permissions: string[]) {
+    const role = String(actor?.role || '').toUpperCase();
+    if (role === 'SUPER_ADMIN' || actor?.isOrgAdmin) return;
+    if (group?.isAdminGroup) {
+      throw new ForbiddenException('Only an institution administrator can change the administrator group.');
+    }
+    if (permissions.some((p) => p === 'sys_users' || p === 'sys_access_groups')) {
+      throw new ForbiddenException('Only an institution administrator can give user-management or access-group rights.');
+    }
+    const actorId = actor?.userId || actor?.id;
+    if (group?.id && actorId) {
+      const member = await this.prisma.userAccessGroup.findFirst({ where: { tenantId, groupId: group.id, userId: actorId } });
+      if (member) throw new ForbiddenException('You cannot change an access group you belong to.');
+    }
+  }
+
+  async createAccessGroup(tenantId: string, dto: any, actor?: any) {
+    const name = String(dto?.name || '').trim();
+    if (!name) throw new BadRequestException('Group name is required.');
+    if (name.length > 255) throw new BadRequestException('Group name is too long.');
+    const permissions = sanitizePermissions(dto?.permissions);
+    await this.assertCanEditAccessGroup(tenantId, actor, null, permissions);
+    const clash = await this.prisma.accessGroup.findFirst({ where: { tenantId, name: { equals: name, mode: 'insensitive' } } });
+    if (clash) throw new ConflictException(`An access group named "${clash.name}" already exists.`);
+
     const created = await this.prisma.accessGroup.create({
       data: {
         tenantId,
-        name: dto.name,
-        description: dto.description || '',
-        permissionsCount: dto.permissionsCount ? Number(dto.permissionsCount) : (dto.permissions_count ? Number(dto.permissions_count) : 0),
-        createdBy: dto.createdBy || 'Campus Admin',
+        name,
+        description: String(dto?.description || '').trim(),
+        permissions,
+        permissionsCount: permissions.length,
+        isSystem: false,
+        isAdminGroup: false,
+        createdBy: actor?.name || actor?.email || 'Institution Admin',
       },
+      include: { _count: { select: { members: true } } },
     });
     await this.auditService?.log({
       tenantId,
@@ -894,41 +1057,78 @@ export class AcademicsService {
       subModule: 'RBAC Roles',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Access Group: ${created.name} (${created.permissionsCount} permissions)`,
-      newValue: String(created.permissionsCount),
+      recordLabel: `Access Group: ${created.name}`,
+      fieldChanged: 'Permissions',
+      newValue: permissions.join(', ') || 'None',
     });
-    return created;
+    return this.presentAccessGroup(created);
   }
 
-  async updateAccessGroup(tenantId: string, id: string, dto: any) {
+  async updateAccessGroup(tenantId: string, id: string, dto: any, actor?: any) {
     const existing = await this.prisma.accessGroup.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Access group not found');
+    const permissions = dto?.permissions !== undefined ? sanitizePermissions(dto.permissions) : sanitizePermissions(existing.permissions);
+    await this.assertCanEditAccessGroup(tenantId, actor, existing, dto?.permissions !== undefined ? permissions : []);
+
+    let name = existing.name;
+    if (dto?.name !== undefined && String(dto.name).trim() !== existing.name) {
+      if (existing.isSystem) throw new BadRequestException('Standard access groups keep their names. Create a new group to use a different name.');
+      name = String(dto.name).trim();
+      if (!name) throw new BadRequestException('Group name is required.');
+      const clash = await this.prisma.accessGroup.findFirst({
+        where: { tenantId, name: { equals: name, mode: 'insensitive' }, NOT: { id } },
+      });
+      if (clash) throw new ConflictException(`An access group named "${clash.name}" already exists.`);
+    }
+
     const updated = await this.prisma.accessGroup.update({
       where: { id },
       data: {
-        name: dto.name !== undefined ? dto.name : existing.name,
-        description: dto.description !== undefined ? dto.description : existing.description,
-        permissionsCount: dto.permissionsCount !== undefined ? Number(dto.permissionsCount) : (dto.permissions_count !== undefined ? Number(dto.permissions_count) : existing.permissionsCount),
+        name,
+        description: dto?.description !== undefined ? String(dto.description || '').trim() : existing.description,
+        permissions: existing.isAdminGroup ? [] : permissions,
+        permissionsCount: existing.isAdminGroup ? 0 : permissions.length,
       },
+      include: { _count: { select: { members: true } } },
     });
-    await this.auditService?.logDiff({
+    this.access.invalidateTenant(tenantId);
+
+    const before = sanitizePermissions(existing.permissions);
+    const added = permissions.filter((p) => !before.includes(p));
+    const removed = before.filter((p) => !permissions.includes(p));
+    await this.auditService?.log({
       tenantId,
       module: 'Access Groups',
       subModule: 'RBAC Roles',
       action: 'UPDATE',
       recordId: id,
       recordLabel: `Access Group: ${updated.name}`,
-      before: existing,
-      after: updated,
-      fields: ['name', 'permissionsCount'],
+      fieldChanged: 'Permissions',
+      oldValue: removed.length ? `Removed: ${removed.join(', ')}` : (existing.name !== updated.name ? existing.name : null),
+      newValue: added.length ? `Added: ${added.join(', ')}` : (existing.name !== updated.name ? updated.name : 'No permission change'),
     });
-    return updated;
+    return this.presentAccessGroup(updated);
   }
 
-  async deleteAccessGroup(tenantId: string, id: string) {
-    const existing = await this.prisma.accessGroup.findFirst({ where: { id, tenantId } });
+  async deleteAccessGroup(tenantId: string, id: string, actor?: any, force = false) {
+    const existing = await this.prisma.accessGroup.findFirst({
+      where: { id, tenantId },
+      include: { _count: { select: { members: true } } },
+    });
     if (!existing) throw new NotFoundException('Access group not found');
+    if (existing.isSystem) {
+      throw new BadRequestException('Standard access groups cannot be deleted. Remove their permissions instead if you do not use them.');
+    }
+    await this.assertCanEditAccessGroup(tenantId, actor, existing, []);
+    if (existing._count.members > 0 && !force) {
+      throw new ConflictException({
+        message: `${existing._count.members} user(s) belong to "${existing.name}". They will lose its permissions if you delete it.`,
+        error: 'GROUP_HAS_MEMBERS',
+        members: existing._count.members,
+      });
+    }
     await this.prisma.accessGroup.delete({ where: { id } });
+    this.access.invalidateTenant(tenantId);
     await this.auditService?.log({
       tenantId,
       module: 'Access Groups',
@@ -937,11 +1137,11 @@ export class AcademicsService {
       recordId: id,
       recordLabel: `Access Group deleted: ${existing.name}`,
       oldValue: existing.name,
+      newValue: existing._count.members ? `${existing._count.members} member(s) removed` : null,
     });
-    return { success: true, message: 'Access group deleted successfully' };
+    return { success: true, id };
   }
 
-  // --- REGULATIONS ---
   async getRegulations(tenantId: string) {
     return this.prisma.regulation.findMany({
       where: { tenantId },

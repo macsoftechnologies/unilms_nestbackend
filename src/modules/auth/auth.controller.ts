@@ -22,6 +22,12 @@ import { Tenant } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 
+function requestedGroups(body: any): any[] | null {
+  if (Array.isArray(body?.access_group_ids)) return body.access_group_ids;
+  if (Array.isArray(body?.access_groups)) return body.access_groups;
+  return null;
+}
+
 @ApiTags('Authentication & User Management')
 @Controller('auth')
 export class AuthController {
@@ -78,7 +84,8 @@ export class AuthController {
   async createUser(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() body: any) {
     const tenantId = this.getTenantId(tenant, user);
     await this.authService.assertCanManageUsers(tenantId, user, {
-      newGroups: Array.isArray(body?.access_groups) ? body.access_groups : null,
+      newGroups: requestedGroups(body),
+      newRole: body?.role || null,
       newEmail: body?.email || null,
     });
     return this.authService.createUser(tenantId, body);
@@ -96,7 +103,8 @@ export class AuthController {
     const tenantId = this.getTenantId(tenant, user);
     await this.authService.assertCanManageUsers(tenantId, user, {
       targetUserId: id,
-      newGroups: Array.isArray(body?.access_groups) ? body.access_groups : null,
+      newGroups: requestedGroups(body),
+      newRole: body?.role || null,
       newEmail: body?.email || null,
     });
     return this.authService.updateUser(tenantId, id, body);
@@ -112,14 +120,33 @@ export class AuthController {
   ) {
     const tenantId = this.getTenantId(tenant, user);
     await this.authService.assertCanManageUsers(tenantId, user, { targetUserId: id });
-    return this.authService.deleteUser(tenantId, id);
+    return this.authService.deleteUser(tenantId, id, user);
   }
 
   @Get('access-groups')
-  @ApiOperation({ summary: 'List standard access groups' })
+  @ApiOperation({ summary: 'List the institution\'s access groups with their permissions' })
   async getAccessGroups(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
-    const tenantId = tenant?.id || user?.tenantId;
+    const tenantId = this.getTenantId(tenant, user);
     return this.authService.getAccessGroups(tenantId);
+  }
+
+  @Get('me/access')
+  @ApiOperation({ summary: 'What the signed-in user may do now: role, permissions, access groups' })
+  async getMyAccess(@CurrentUser() user: any) {
+    return this.authService.getMyAccess(user);
+  }
+
+  @Get('permission-catalog')
+  @ApiOperation({ summary: 'Every permission an access group can grant, by module' })
+  getPermissionCatalog() {
+    return this.authService.getPermissionCatalog();
+  }
+
+  @Post('change-password')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Change your own password' })
+  async changePassword(@CurrentUser() user: any, @Body() body: any) {
+    return this.authService.changePassword(user, body?.currentPassword, body?.newPassword);
   }
 
   @Get('audit-logs/summary')

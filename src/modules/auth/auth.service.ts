@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import { Injectable, UnauthorizedException, NotFoundException, BadRequestException, ForbiddenException, ConflictException, Optional } from '@nestjs/common';
 import { assertTenantAccess, evaluateTenantAccess, getGraceDays } from '../../common/subscription/subscription.policy';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
@@ -6,24 +6,14 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { LoginDto, SuperAdminLoginDto, RefreshTokenDto } from './dto/login.dto';
 import { Role } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
-import { seedStandardAccessGroups, STANDARD_ACCESS_GROUPS } from '../../common/constants/standard-access-groups';
+import { seedStandardAccessGroups, CLASS_TEACHER_GROUP_NAME } from '../../common/constants/standard-access-groups';
 import { AuditService } from '../../common/audit/audit.service';
-
-/** Names of access groups that grant full institution (college) administrator rights. */
-export const ORG_ADMIN_GROUP_NAMES = ['admin / college administrator', 'college administrator', 'super admin'];
-/** Access group allowed to manage (non-admin) user accounts. */
-export const USER_MANAGER_GROUP_NAME = 'it systems & user security desk';
-
-export function groupsGrantOrgAdmin(groups: any[] | null | undefined): boolean {
-  return (groups || []).some((g: any) =>
-    ORG_ADMIN_GROUP_NAMES.includes(String(typeof g === 'string' ? g : g?.name || '').trim().toLowerCase()),
-  );
-}
+import { AccessService } from '../../common/access/access.service';
+import { PERMISSION_CATALOG, sanitizePermissions } from '../../common/access/permission-catalog';
 
 /**
  * The institution's primary administrator is the account created for it at provisioning:
  * role CAMPUS_ADMIN and email equal to the institution's registered admin email.
- * (Replaces the old rule that treated ANY email starting with "vorg@" as an admin.)
  */
 export function isPrimaryInstitutionAdmin(
   user: { role?: any; email?: string | null } | null | undefined,
@@ -34,12 +24,31 @@ export function isPrimaryInstitutionAdmin(
   return Boolean(adminEmail) && email === adminEmail && String(user?.role || '').toUpperCase() === 'CAMPUS_ADMIN';
 }
 
+/** Password rule for every institution account: 8+ characters with a letter and a digit. */
+export function assertPasswordStrength(password: any) {
+  const p = String(password || '');
+  if (p.length < 8 || !/[A-Za-z]/.test(p) || !/\d/.test(p)) {
+    throw new BadRequestException('Password must be at least 8 characters and contain at least one letter and one number.');
+  }
+  if (p.length > 72) {
+    throw new BadRequestException('Password must be 72 characters or fewer.');
+  }
+}
+
+/** Roles the Users screen may create. Students and parents are created from the Students module. */
+const MANAGEABLE_ROLES: Record<string, Role> = {
+  admin: Role.CAMPUS_ADMIN,
+  staff: Role.STAFF,
+  faculty: Role.FACULTY,
+};
+
 @Injectable()
 export class AuthService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    private readonly access: AccessService,
     @Optional() private readonly auditService?: AuditService,
   ) {}
 
@@ -53,10 +62,34 @@ export class AuthService {
     return trimmed;
   }
 
+  private signTokens(payload: Record<string, any>) {
+    const accessToken = this.jwtService.sign(payload, {
+      secret: this.configService.get('JWT_SECRET'),
+      expiresIn: this.configService.get('JWT_EXPIRES_IN', '15m'),
+    });
+    const refreshToken = this.jwtService.sign(payload, {
+      secret: this.configService.get('JWT_REFRESH_SECRET'),
+      expiresIn: this.configService.get('JWT_REFRESH_EXPIRES_IN', '90d'),
+    });
+    return { accessToken, refreshToken };
+  }
+
+  /** Portal role shown to the screens: admin, staff, faculty, student or parent. */
+  private portalRole(dbRole: string, isOrgAdmin: boolean): string {
+    if (isOrgAdmin) return 'admin';
+    switch (String(dbRole).toUpperCase()) {
+      case 'FACULTY': return 'faculty';
+      case 'STUDENT': return 'student';
+      case 'PARENT': return 'parent';
+      case 'CREATOR': return 'creator';
+      case 'SUPERVISOR': return 'supervisor';
+      default: return 'staff';
+    }
+  }
+
   async login(dto: LoginDto) {
     const orgCode = dto.orgCode.toUpperCase().trim();
 
-    // 1. Resolve Tenant
     const tenant = await this.prisma.tenant.findUnique({
       where: { code: orgCode },
     });
@@ -69,34 +102,36 @@ export class AuthService {
     const tenantAccess = evaluateTenantAccess(tenant, await getGraceDays(this.prisma));
     assertTenantAccess(tenantAccess);
 
-    // 2. Resolve User within Tenant
-    let user = await this.prisma.user.findFirst({
+    // Resolve the user inside the institution. An identifier that matches more than one
+    // account (two people sharing a phone, for example) is refused rather than guessed.
+    const identifier = dto.identifier.trim();
+    const candidates = await this.prisma.user.findMany({
       where: {
         tenantId: tenant.id,
         OR: [
-          { rollNumber: dto.identifier.trim() },
-          { employeeCode: dto.identifier.trim() },
-          { email: dto.identifier.trim().toLowerCase() },
-          { phone: dto.identifier.trim() },
+          { rollNumber: identifier },
+          { employeeCode: identifier },
+          { email: identifier.toLowerCase() },
+          { phone: identifier },
         ],
       },
-      include: {
-        studentProfile: true,
-        staffProfile: true,
-      },
+      include: { studentProfile: true, staffProfile: true },
+      take: 2,
     });
 
-    // NOTE: accounts are never auto-created at login. A student record without a login
-    // account must be given one by the institution (Students / Users), so nobody can
-    // sign in as a student just by knowing a roll number and a default password.
-
-    if (!user) {
+    if (candidates.length === 0) {
       throw new UnauthorizedException('Invalid user identifier for this institution.');
     }
+    if (candidates.length > 1) {
+      throw new UnauthorizedException('More than one account uses this identifier. Sign in with your roll number, employee code or email instead.');
+    }
+    const user = candidates[0];
 
-    // 3. Verify Password & Provisioning State
     if (!user.passwordHash || user.passwordHash === 'PENDING_IT_PROVISIONING' || user.status === 'pending_provisioning') {
       throw new UnauthorizedException('Account not yet provisioned with portal credentials by the IT Administrator. Please contact IT Helpdesk.');
+    }
+    if (['inactive', 'suspended', 'disabled', 'blocked', 'deleted'].includes(String(user.status || '').toLowerCase())) {
+      throw new UnauthorizedException('This account has been deactivated. Contact your institution administrator.');
     }
 
     const isValid = await bcrypt.compare(dto.password, user.passwordHash);
@@ -104,72 +139,27 @@ export class AuthService {
       throw new UnauthorizedException('Incorrect password.');
     }
 
-    // 4. Generate Tokens & Load RBAC Access Groups
-    let userGroups: string[] = [];
-    try {
-      const setting = await this.prisma.platformSetting.findUnique({
-        where: { key: `${tenant.id}:user_access_group:${user.id}` },
-      });
-      if (setting && Array.isArray(setting.value)) {
-        userGroups = setting.value as string[];
-      }
-    } catch {}
-
-    // Check if user is the primary college administrator or has the full Admin access group
-    const isPrimaryAdmin = isPrimaryInstitutionAdmin(user, tenant);
-    const hasAdminGroup = userGroups.some(g => {
-      const str = (typeof g === 'string' ? g : '').toLowerCase().trim();
-      return str === 'admin / college administrator' || str === 'college administrator' || str === 'super admin';
-    });
-    const isFullOrgAdmin = isPrimaryAdmin || hasAdminGroup;
-
-    // If no access groups explicitly stored, determine standard default
-    if (userGroups.length === 0) {
-      if (isFullOrgAdmin) {
-        userGroups = ['Admin / College Administrator'];
-      } else if (user.role === Role.FACULTY) {
-        userGroups = ['Faculty / Teaching Staff'];
-      } else {
-        const des = (user.designation || '').toLowerCase();
-        if (des.includes('it') || des.includes('system') || des.includes('network') || des.includes('helpdesk')) userGroups = ['IT Systems & User Security Desk'];
-        else if (des.includes('hr')) userGroups = ['HR Operations Executive'];
-        else if (des.includes('account') || des.includes('fee')) userGroups = ['Accounts Officer / Fee Cashier'];
-        else if (des.includes('admiss')) userGroups = ['Admissions Counselor'];
-        else if (des.includes('exam')) userGroups = ['Examinations Assistant'];
-        else if (des.includes('hostel') || des.includes('warden')) userGroups = ['Hostel Warden'];
-        else if (des.includes('transport')) userGroups = ['Transport Supervisor'];
-        else if (des.includes('librar')) userGroups = ['Librarian / Library Assistant'];
-        else userGroups = ['Front Office / Reception Desk'];
-      }
-    }
-
-    const effectiveRole = isFullOrgAdmin
-      ? 'admin'
-      : (user.role === Role.FACULTY ? 'faculty' : (user.role === Role.STUDENT ? 'student' : (user.role === Role.PARENT ? 'parent' : 'staff')));
+    // Access comes only from the user's access groups (and the primary admin account).
+    this.access.invalidateUser(user.id);
+    const ctx = await this.access.getContext(tenant.id, user.id);
+    const isOrgAdmin = Boolean(ctx?.isOrgAdmin);
+    const groupNames = (ctx?.groups || []).map((g) => g.name);
+    const effectiveRole = this.portalRole(user.role, isOrgAdmin);
 
     const payload = {
       sub: user.id,
       tenantId: tenant.id,
       tenantCode: tenant.code,
-      role: isFullOrgAdmin ? Role.CAMPUS_ADMIN : (user.role || Role.FACULTY),
+      role: isOrgAdmin ? Role.CAMPUS_ADMIN : user.role,
       userRole: effectiveRole,
-      isOrgAdmin: isFullOrgAdmin,
-      accessGroups: userGroups,
+      isOrgAdmin,
+      accessGroups: groupNames,
       name: user.name,
       email: user.email,
       studentId: user.studentProfile?.id,
       staffId: user.staffProfile?.id,
     };
-
-    const accessToken = this.jwtService.sign(payload, {
-      secret: this.configService.get('JWT_SECRET'),
-      expiresIn: this.configService.get('JWT_EXPIRES_IN', '15m'),
-    });
-
-    const refreshToken = this.jwtService.sign(payload, {
-      secret: this.configService.get('JWT_REFRESH_SECRET'),
-      expiresIn: this.configService.get('JWT_REFRESH_EXPIRES_IN', '90d'),
-    });
+    const { accessToken, refreshToken } = this.signTokens(payload);
 
     await this.auditService?.log({
       tenantId: tenant.id,
@@ -188,9 +178,11 @@ export class AuthService {
         id: user.id,
         name: user.name,
         role: effectiveRole,
-        is_org_admin: isFullOrgAdmin,
-        access_groups: userGroups,
-        designation: user.designation || user.staffProfile?.designation || (isFullOrgAdmin ? 'Organization Admin' : userGroups[0]),
+        is_org_admin: isOrgAdmin,
+        access_groups: groupNames,
+        permissions: Array.from(ctx?.permissions || []),
+        must_change_password: Boolean(user.mustChangePassword),
+        designation: user.designation || user.staffProfile?.designation || (isOrgAdmin ? 'Organization Admin' : groupNames[0] || null),
         email: user.email,
         rollNumber: user.rollNumber,
         employeeCode: user.employeeCode,
@@ -243,358 +235,120 @@ export class AuthService {
     };
   }
 
+
   async refresh(dto: RefreshTokenDto) {
+    let decoded: any;
     try {
-      const decoded = this.jwtService.verify(dto.refreshToken, {
+      decoded = this.jwtService.verify(dto.refreshToken, {
         secret: this.configService.get('JWT_REFRESH_SECRET'),
       });
-
-      const user = await this.prisma.user.findUnique({
-        where: { id: decoded.sub },
-        include: {
-          studentProfile: { select: { id: true } },
-          staffProfile: { select: { id: true } },
-        },
-      });
-
-      if (!user || (user.status && user.status.toLowerCase() !== 'active')) {
-        throw new UnauthorizedException('User account is inactive or revoked.');
-      }
-
-      // Do not mint new access tokens for institutions that are suspended, deleted or expired
-      const refreshTenant = await this.prisma.tenant.findUnique({ where: { id: user.tenantId } });
-      if (!refreshTenant) {
-        throw new UnauthorizedException('Institution account no longer exists.');
-      }
-      assertTenantAccess(evaluateTenantAccess(refreshTenant, await getGraceDays(this.prisma)));
-
-      const studentId = user.studentProfile?.id || decoded.studentId;
-      const staffId = user.staffProfile?.id || decoded.staffId;
-
-      const payload = {
-        sub: user.id,
-        tenantId: user.tenantId,
-        tenantCode: decoded.tenantCode || user.tenantId,
-        role: user.role,
-        name: user.name || decoded.name || 'User',
-        email: user.email,
-        studentId,
-        staffId,
-      };
-
-      const newAccessToken = this.jwtService.sign(payload, {
-        secret: this.configService.get('JWT_SECRET'),
-        expiresIn: this.configService.get('JWT_EXPIRES_IN', '15m'),
-      });
-
-      return {
-        accessToken: newAccessToken,
-      };
     } catch {
       throw new UnauthorizedException('Session expired. Please log in again.');
     }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: decoded.sub },
+      include: {
+        studentProfile: { select: { id: true } },
+        staffProfile: { select: { id: true } },
+      },
+    });
+
+    if (!user || (user.status && user.status.toLowerCase() !== 'active')) {
+      throw new UnauthorizedException('User account is inactive or revoked.');
+    }
+
+    // Do not mint new access tokens for institutions that are suspended, deleted or expired
+    const refreshTenant = await this.prisma.tenant.findUnique({ where: { id: user.tenantId } });
+    if (!refreshTenant) {
+      throw new UnauthorizedException('Institution account no longer exists.');
+    }
+    assertTenantAccess(evaluateTenantAccess(refreshTenant, await getGraceDays(this.prisma)));
+
+    const ctx = await this.access.getContext(user.tenantId, user.id);
+    const isOrgAdmin = Boolean(ctx?.isOrgAdmin);
+
+    const payload = {
+      sub: user.id,
+      tenantId: user.tenantId,
+      tenantCode: refreshTenant.code,
+      role: isOrgAdmin ? Role.CAMPUS_ADMIN : user.role,
+      userRole: this.portalRole(user.role, isOrgAdmin),
+      isOrgAdmin,
+      accessGroups: (ctx?.groups || []).map((g) => g.name),
+      name: user.name || decoded.name || 'User',
+      email: user.email,
+      studentId: user.studentProfile?.id || decoded.studentId,
+      staffId: user.staffProfile?.id || decoded.staffId,
+    };
+
+    const newAccessToken = this.jwtService.sign(payload, {
+      secret: this.configService.get('JWT_SECRET'),
+      expiresIn: this.configService.get('JWT_EXPIRES_IN', '15m'),
+    });
+
+    return { accessToken: newAccessToken };
   }
 
-  async ensureAllInstitutionalUsers(tenantId: string) {
-    const defaultPasswordHash = await bcrypt.hash('password123', 10);
+  // ------------------------------------------------------------------ my access
 
-    // 1. Sync students
-    const studentList = await this.prisma.studentProfile.findMany({
-      where: { tenantId },
-      include: { program: true },
-    });
-
-    for (const student of studentList) {
-      if (!student.userId) {
-        let existingUser = await this.prisma.user.findFirst({
-          where: {
-            tenantId,
-            OR: [
-              { rollNumber: student.rollNumber },
-              ...(student.email ? [{ email: student.email.toLowerCase() }] : []),
-            ],
-          },
-        });
-
-        if (!existingUser) {
-          const studentEmail = student.email
-            ? student.email.toLowerCase()
-            : `${student.rollNumber.toLowerCase().replace(/[^a-z0-9]/g, '')}@campus.edu`;
-
-          existingUser = await this.prisma.user.create({
-            data: {
-              tenantId,
-              role: Role.STUDENT,
-              name: `${student.firstName} ${student.lastName || ''}`.trim(),
-              email: studentEmail,
-              phone: student.phone || '9876543210',
-              passwordHash: defaultPasswordHash,
-              rollNumber: student.rollNumber,
-              program: student.program?.name || 'B.Tech CSE',
-              status: 'active',
-            },
-          });
-        }
-
-        await this.prisma.studentProfile.update({
-          where: { id: student.id },
-          data: { userId: existingUser.id },
-        });
-      }
-    }
-
-    // 2. Ensure sample Parent account
-    const parentUser = await this.prisma.user.findFirst({
-      where: { tenantId, role: Role.PARENT },
-    });
-    if (!parentUser && studentList.length > 0) {
-      const firstStudent = studentList[0];
-      await this.prisma.user.create({
-        data: {
-          tenantId,
-          role: Role.PARENT,
-          name: 'Ramesh Sharma (Parent / Guardian)',
-          email: 'ramesh.sharma@parent.edu',
-          phone: '9820099881',
-          passwordHash: defaultPasswordHash,
-          employeeCode: 'PAR001',
-          designation: 'Guardian of ' + firstStudent.firstName + ' ' + (firstStudent.lastName || ''),
-          studentId: firstStudent.id,
-          status: 'active',
-        },
-      });
-    }
+  /** What the signed-in user may do right now (menus and buttons are built from this). */
+  async getMyAccess(user: any) {
+    const tenantId = user?.tenantId;
+    const userId = user?.userId || user?.id || user?.sub;
+    const ctx = await this.access.getContext(tenantId, userId);
+    if (!ctx) throw new UnauthorizedException('Account not found.');
+    return {
+      role: this.portalRole(ctx.role, ctx.isOrgAdmin),
+      is_org_admin: ctx.isOrgAdmin,
+      permissions: Array.from(ctx.permissions),
+      access_groups: ctx.groups.map((g) => g.name),
+      groups: ctx.groups,
+      must_change_password: ctx.mustChangePassword,
+    };
   }
 
-  async getUsers(tenantId: string) {
-    const tenantRecord = await this.prisma.tenant.findUnique({
-      where: { id: tenantId },
-      select: { adminEmail: true },
+  getPermissionCatalog() {
+    return PERMISSION_CATALOG;
+  }
+
+  /** Any signed-in institution user changes their own password. */
+  async changePassword(user: any, currentPassword: string, newPassword: string) {
+    const tenantId = user?.tenantId;
+    const userId = user?.userId || user?.id || user?.sub;
+    const account = await this.prisma.user.findFirst({ where: { id: userId, tenantId } });
+    if (!account) throw new NotFoundException('Account not found.');
+    if (!currentPassword || !(await bcrypt.compare(String(currentPassword), account.passwordHash || ''))) {
+      throw new BadRequestException('Your current password is incorrect.');
+    }
+    assertPasswordStrength(newPassword);
+    if (await bcrypt.compare(String(newPassword), account.passwordHash || '')) {
+      throw new BadRequestException('Choose a password different from your current one.');
+    }
+    await this.prisma.user.update({
+      where: { id: account.id },
+      data: { passwordHash: await bcrypt.hash(String(newPassword), 10), mustChangePassword: false, status: 'active' },
     });
-    // Ensure all existing staff profiles are linked to a User account for IT governance
-    try {
-      const unlinkedStaff = await this.prisma.staffProfile.findMany({
-        where: { tenantId, userId: null },
-        include: { department: true },
-      });
-      for (const staff of unlinkedStaff) {
-        let u = await this.prisma.user.findFirst({
-          where: {
-            tenantId,
-            OR: [
-              { employeeCode: staff.employeeCode },
-              { email: staff.email.toLowerCase() },
-            ],
-          },
-        });
-        if (!u) {
-          const isTeaching = staff.staffType === 'Teaching' || staff.staffType === 'Faculty';
-          u = await this.prisma.user.create({
-            data: {
-              tenantId,
-              role: isTeaching ? Role.FACULTY : Role.CAMPUS_ADMIN,
-              name: `${staff.firstName} ${staff.lastName || ''}`.trim(),
-              email: staff.email.toLowerCase(),
-              phone: staff.phone || null,
-              passwordHash: 'PENDING_IT_PROVISIONING',
-              employeeCode: staff.employeeCode,
-              department: staff.department?.name || 'Central Administration',
-              designation: staff.designation || 'Staff Member',
-              status: 'pending_provisioning',
-            },
-          });
-          let defaultGroup = 'Faculty / Teaching Staff';
-          if (!isTeaching) {
-            const des = (staff.designation || '').toLowerCase();
-            if (des.includes('hr')) defaultGroup = 'HR Operations Executive';
-            else if (/\bit\b/.test(des) || des.includes('system') || des.includes('network') || des.includes('helpdesk')) defaultGroup = 'IT Systems & User Security Desk';
-            else if (des.includes('account') || des.includes('fee')) defaultGroup = 'Accounts Officer / Fee Cashier';
-            else if (des.includes('admiss')) defaultGroup = 'Admissions Counselor';
-            else if (des.includes('exam')) defaultGroup = 'Examinations Assistant';
-            else if (des.includes('hostel') || des.includes('warden')) defaultGroup = 'Hostel Warden';
-            else if (des.includes('transport')) defaultGroup = 'Transport Supervisor';
-            else if (des.includes('librar')) defaultGroup = 'Librarian / Library Assistant';
-            else if (des.includes('placement')) defaultGroup = 'Training & Placement Officer (TPO)';
-            else defaultGroup = 'Front Office / Reception Desk';
-          }
-
-          const settingKey = `${tenantId}:user_access_group:${u.id}`;
-          await this.prisma.platformSetting.upsert({
-            where: { key: settingKey },
-            create: { key: settingKey, value: [defaultGroup] },
-            update: { value: [defaultGroup] },
-          });
-        }
-        await this.prisma.staffProfile.update({
-          where: { id: staff.id },
-          data: { userId: u.id },
-        });
-      }
-    } catch (e) {
-      // Continue even if unlinked staff sync hit transient issue
-    }
-
-    await this.ensureAllInstitutionalUsers(tenantId);
-
-    const [users, rbacSettings, ctSettings] = await Promise.all([
-      this.prisma.user.findMany({
-        where: { tenantId },
-        include: {
-          studentProfile: { select: { rollNumber: true, program: { select: { name: true } } } },
-          staffProfile: {
-            select: {
-              id: true,
-              employeeCode: true,
-              designation: true,
-              departmentId: true,
-              department: { select: { id: true, name: true, code: true } },
-              facultySubjectAllocations: {
-                where: { isClassTeacher: true },
-                select: { cohortName: true, sectionId: true },
-              },
-            },
-          },
-        },
-        orderBy: { createdAt: 'desc' },
-      }),
-      this.prisma.platformSetting.findMany({
-        where: { key: { startsWith: `${tenantId}:user_access_group:` } },
-      }),
-      this.prisma.platformSetting.findMany({
-        where: { key: { startsWith: `${tenantId}:user_class_teacher:` } },
-      }),
-    ]);
-
-    const groupsMap = new Map<string, string[]>();
-    for (const s of rbacSettings) {
-      const prefix = `${tenantId}:user_access_group:`;
-      const userId = s.key.replace(prefix, '');
-      if (Array.isArray(s.value)) {
-        groupsMap.set(userId, s.value as string[]);
-      }
-    }
-
-    const ctMap = new Map<string, string[]>();
-    for (const s of ctSettings) {
-      const prefix = `${tenantId}:user_class_teacher:`;
-      const userId = s.key.replace(prefix, '');
-      if (Array.isArray(s.value)) {
-        ctMap.set(userId, s.value as string[]);
-      }
-    }
-
-    return users.map((u, idx) => {
-      let code =
-        u.employeeCode ||
-        u.staffProfile?.employeeCode ||
-        u.rollNumber ||
-        u.studentProfile?.rollNumber;
-
-      const des = (u.designation || u.staffProfile?.designation || '').toLowerCase();
-
-      let groups = groupsMap.get(u.id);
-      if (!groups || groups.length === 0) {
-        if (isPrimaryInstitutionAdmin(u, tenantRecord) || des.includes('college admin') || des.includes('principal') || des.includes('director')) {
-          groups = ['Admin / College Administrator'];
-        } else if (des.includes('it') || des.includes('system') || des.includes('network') || des.includes('helpdesk')) {
-          groups = ['IT Systems & User Security Desk'];
-        } else if (u.role === Role.FACULTY) {
-          groups = ['Faculty / Teaching Staff'];
-        } else if (des.includes('hr')) {
-          groups = ['HR Operations Executive'];
-        } else if (des.includes('account') || des.includes('fee')) {
-          groups = ['Accounts Officer / Fee Cashier'];
-        } else if (des.includes('admiss')) {
-          groups = ['Admissions Counselor'];
-        } else if (des.includes('exam')) {
-          groups = ['Examinations Assistant'];
-        } else if (des.includes('hostel') || des.includes('warden')) {
-          groups = ['Hostel Warden'];
-        } else if (des.includes('transport')) {
-          groups = ['Transport Supervisor'];
-        } else if (des.includes('librar')) {
-          groups = ['Librarian / Library Assistant'];
-        } else if (des.includes('placement')) {
-          groups = ['Training & Placement Officer (TPO)'];
-        } else if (u.role === Role.STUDENT) {
-          groups = ['Student Council'];
-        } else if (u.role === Role.PARENT) {
-          groups = ['Parent Portal Access'];
-        } else if (u.role === Role.CAMPUS_ADMIN) {
-          groups = ['Front Office / Reception Desk'];
-        } else {
-          groups = ['General Access'];
-        }
-      }
-
-      const hasAdminGroup = groups.some((g: any) => {
-        const str = (typeof g === 'string' ? g : g?.name || '').trim().toLowerCase();
-        return str === 'admin / college administrator' || str === 'college administrator' || str === 'super admin';
-      });
-      const isPrimaryAdmin = isPrimaryInstitutionAdmin(u, tenantRecord);
-      const isFullAdmin = isPrimaryAdmin || hasAdminGroup;
-
-      let computedRole = 'staff';
-      if (isFullAdmin) {
-        computedRole = 'admin';
-      } else if (u.role === Role.FACULTY) {
-        computedRole = 'faculty';
-      } else if (u.role === Role.STUDENT) {
-        computedRole = 'student';
-      } else if (u.role === Role.PARENT) {
-        computedRole = 'parent';
-      } else {
-        computedRole = 'staff';
-      }
-
-      if (!code) {
-        if (isFullAdmin) code = 'ADM001';
-        else if (computedRole === 'parent') code = 'PAR001';
-        else code = `USR-${idx + 1}`;
-      }
-
-      const settingClassSections = ctMap.get(u.id) || [];
-      const allocClassSections = (u.staffProfile?.facultySubjectAllocations || [])
-        .map((a) => a.cohortName || a.sectionId)
-        .filter(Boolean) as string[];
-      const mergedClassSections = Array.from(new Set([...settingClassSections, ...allocClassSections]));
-      const resolvedGroups = Array.isArray(groups) ? [...groups] : [];
-      if (allocClassSections.length > 0 && !resolvedGroups.some((g) => String(g).toLowerCase() === 'class teacher')) {
-        resolvedGroups.push('Class Teacher');
-      }
-
-      return {
-        id: u.id,
-        employee_code: code,
-        full_name: u.name,
-        email: u.email || 'N/A',
-        phone: u.phone || 'N/A',
-        department_id: u.staffProfile?.departmentId || null,
-        department: u.staffProfile?.department?.name || u.department || null,
-        class_teacher_sections: mergedClassSections,
-        designation:
-          u.designation ||
-          u.staffProfile?.designation ||
-          (computedRole === 'student'
-            ? (u.studentProfile?.program?.name || 'B.Tech CSE')
-            : computedRole === 'parent'
-            ? 'Parent / Guardian'
-            : isFullAdmin
-            ? 'System Administrator'
-            : 'Staff Member'),
-        role: computedRole,
-        is_org_admin: isFullAdmin ? 1 : 0,
-        access_groups: resolvedGroups,
-        status: (u.passwordHash === 'PENDING_IT_PROVISIONING' || u.status === 'pending_provisioning') ? 'pending_provisioning' : (u.status || 'active'),
-        created_at: u.createdAt,
-      };
+    this.access.invalidateUser(account.id);
+    await this.auditService?.log({
+      tenantId,
+      module: 'Users & Security',
+      subModule: 'Credentials',
+      action: 'UPDATE',
+      recordId: account.id,
+      recordLabel: `${account.name} changed their own password`,
+      fieldChanged: 'Account Password',
+      oldValue: 'Previous Password (Hidden)',
+      newValue: 'New Password Set (Hidden)',
     });
+    return { success: true, message: 'Password changed.' };
   }
 
   private async syncUserDepartmentAndClassTeacher(
     tenantId: string,
     user: any,
     data: any,
+    groupNames: string[] | null,
   ) {
     const deptId = data.department_id ?? data.departmentId;
     let resolvedDeptName: string | undefined = data.department || undefined;
@@ -666,9 +420,9 @@ export class AuthService {
     }
 
     // Persist Class Teacher assigned cohorts/sections when access groups are saved
-    if (Array.isArray(data.access_groups)) {
-      const hasCT = data.access_groups.some(
-        (g: any) => String(g || '').trim().toLowerCase() === 'class teacher',
+    if (Array.isArray(groupNames)) {
+      const hasCT = groupNames.some(
+        (g: any) => String(g || '').trim().toLowerCase() === CLASS_TEACHER_GROUP_NAME.toLowerCase(),
       );
       const ctKey = `${tenantId}:user_class_teacher:${user.id}`;
       if (hasCT) {
@@ -703,45 +457,201 @@ export class AuthService {
     }
   }
 
+
+  // ------------------------------------------------------------------ users
+
+  async getUsers(tenantId: string) {
+    const tenantRecord = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+      select: { adminEmail: true },
+    });
+
+    // Employees added by HR without a login appear here as "pending" so the IT desk can give
+    // them a password. No password is set and nothing else is created.
+    try {
+      const unlinkedStaff = await this.prisma.staffProfile.findMany({
+        where: { tenantId, userId: null },
+        include: { department: true },
+      });
+      for (const staff of unlinkedStaff) {
+        let u = await this.prisma.user.findFirst({
+          where: {
+            tenantId,
+            OR: [
+              { employeeCode: staff.employeeCode },
+              { email: staff.email.toLowerCase() },
+            ],
+          },
+        });
+        if (!u) {
+          const isTeaching = staff.staffType === 'Teaching' || staff.staffType === 'Faculty';
+          u = await this.prisma.user.create({
+            data: {
+              tenantId,
+              role: isTeaching ? Role.FACULTY : Role.STAFF,
+              name: `${staff.firstName} ${staff.lastName || ''}`.trim(),
+              email: staff.email.toLowerCase(),
+              phone: staff.phone || null,
+              passwordHash: 'PENDING_IT_PROVISIONING',
+              employeeCode: staff.employeeCode,
+              department: staff.department?.name || null,
+              designation: staff.designation || null,
+              status: 'pending_provisioning',
+            },
+          });
+        }
+        await this.prisma.staffProfile.update({
+          where: { id: staff.id },
+          data: { userId: u.id },
+        });
+      }
+    } catch {
+      // A failed link is retried on the next load.
+    }
+
+    const [users, groupsByUser, ctSettings] = await Promise.all([
+      this.prisma.user.findMany({
+        where: { tenantId },
+        include: {
+          studentProfile: { select: { rollNumber: true, program: { select: { name: true } } } },
+          staffProfile: {
+            select: {
+              id: true,
+              employeeCode: true,
+              designation: true,
+              departmentId: true,
+              department: { select: { id: true, name: true, code: true } },
+              facultySubjectAllocations: {
+                where: { isClassTeacher: true },
+                select: { cohortName: true, sectionId: true },
+              },
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.access.getGroupNamesByUser(tenantId),
+      this.prisma.platformSetting.findMany({
+        where: { key: { startsWith: `${tenantId}:user_class_teacher:` } },
+      }),
+    ]);
+    const adminGroupIds = new Set(
+      (await this.prisma.accessGroup.findMany({ where: { tenantId, isAdminGroup: true }, select: { id: true } })).map((g) => g.id),
+    );
+
+    const ctMap = new Map<string, string[]>();
+    for (const s of ctSettings) {
+      const userId = s.key.replace(`${tenantId}:user_class_teacher:`, '');
+      if (Array.isArray(s.value)) ctMap.set(userId, s.value as string[]);
+    }
+
+    return users.map((u) => {
+      const groups = groupsByUser.get(u.id) || [];
+      const isPrimaryAdmin = isPrimaryInstitutionAdmin(u, tenantRecord);
+      const isFullAdmin = isPrimaryAdmin || groups.some((g) => adminGroupIds.has(g.id));
+      const computedRole = this.portalRole(u.role, isFullAdmin);
+      const code = u.employeeCode || u.staffProfile?.employeeCode || u.rollNumber || u.studentProfile?.rollNumber || null;
+
+      const settingClassSections = ctMap.get(u.id) || [];
+      const allocClassSections = (u.staffProfile?.facultySubjectAllocations || [])
+        .map((a) => a.cohortName || a.sectionId)
+        .filter(Boolean) as string[];
+
+      return {
+        id: u.id,
+        employee_code: code,
+        full_name: u.name,
+        email: u.email || null,
+        phone: u.phone || null,
+        department_id: u.staffProfile?.departmentId || null,
+        department: u.staffProfile?.department?.name || u.department || null,
+        class_teacher_sections: Array.from(new Set([...settingClassSections, ...allocClassSections])),
+        designation:
+          u.designation ||
+          u.staffProfile?.designation ||
+          (computedRole === 'student'
+            ? (u.studentProfile?.program?.name || null)
+            : computedRole === 'parent'
+            ? 'Parent / Guardian'
+            : null),
+        role: computedRole,
+        is_org_admin: isFullAdmin ? 1 : 0,
+        is_primary_admin: isPrimaryAdmin,
+        access_groups: groups.map((g) => g.name),
+        access_group_ids: groups.map((g) => g.id),
+        must_change_password: Boolean(u.mustChangePassword),
+        status: (u.passwordHash === 'PENDING_IT_PROVISIONING' || u.status === 'pending_provisioning') ? 'pending_provisioning' : (u.status || 'active'),
+        created_at: u.createdAt,
+      };
+    });
+  }
+
+  private async assertUniqueIdentity(tenantId: string, data: { email?: string | null; employeeCode?: string | null }, exceptUserId?: string) {
+    if (data.email) {
+      const clash = await this.prisma.user.findFirst({
+        where: { tenantId, email: { equals: data.email, mode: 'insensitive' }, ...(exceptUserId ? { NOT: { id: exceptUserId } } : {}) },
+        select: { id: true },
+      });
+      if (clash) throw new ConflictException(`Another account in this institution already uses the email ${data.email}.`);
+    }
+    if (data.employeeCode) {
+      const clash = await this.prisma.user.findFirst({
+        where: { tenantId, employeeCode: data.employeeCode, ...(exceptUserId ? { NOT: { id: exceptUserId } } : {}) },
+        select: { id: true },
+      });
+      if (clash) throw new ConflictException(`Another account in this institution already uses the employee code ${data.employeeCode}.`);
+    }
+  }
+
+  /** Group references sent by the screen (ids preferred, names accepted), checked against this institution. */
+  private async resolveRequestedGroups(tenantId: string, data: any) {
+    const refs = Array.isArray(data.access_group_ids) ? data.access_group_ids
+      : Array.isArray(data.access_groups) ? data.access_groups : null;
+    if (refs === null) return null;
+    const { groups, unknown } = await this.access.resolveGroups(tenantId, refs);
+    if (unknown.length) throw new BadRequestException(`Unknown access group: ${unknown.join(', ')}.`);
+    return groups;
+  }
+
   async createUser(tenantId: string, data: any) {
-    const normalizedPhone = this.normalizePhone(data.phone);
-    const passwordHash = await bcrypt.hash(data.password || 'password123', 10);
-    let role: Role = Role.FACULTY;
-    const r = (data.role || '').toLowerCase();
-    if (r === 'admin') role = Role.CAMPUS_ADMIN;
-    else if (r === 'staff') role = Role.CAMPUS_ADMIN;
-    else if (r === 'student') role = Role.STUDENT;
-    else if (r === 'parent') role = Role.PARENT;
+    const roleKey = String(data.role || '').toLowerCase();
+    if (roleKey === 'student' || roleKey === 'parent') {
+      throw new BadRequestException('Students and parents get their accounts from the Students module, linked to their student record.');
+    }
+    let role: Role | undefined = MANAGEABLE_ROLES[roleKey];
+    if (!role) throw new BadRequestException('Choose a role: Administrator, Faculty or Non-teaching staff.');
+
+    const name = String(data.full_name || data.name || '').trim();
+    if (!name) throw new BadRequestException('Full name is required.');
+    const email = data.email ? String(data.email).trim().toLowerCase() : null;
+    const employeeCode = data.employee_code ? String(data.employee_code).trim() : null;
+    if (!email && !employeeCode) throw new BadRequestException('Enter an email or an employee code: the user signs in with one of them.');
+    assertPasswordStrength(data.password);
+    await this.assertUniqueIdentity(tenantId, { email, employeeCode });
+
+    let groups = (await this.resolveRequestedGroups(tenantId, data)) || [];
+    const adminGroup = await this.findAdminGroup(tenantId);
+    if (role === Role.CAMPUS_ADMIN && adminGroup && !groups.some((g) => g.id === adminGroup.id)) groups = [...groups, adminGroup];
+    if (groups.some((g) => g.isAdminGroup)) role = Role.CAMPUS_ADMIN;
 
     const user = await this.prisma.user.create({
       data: {
         tenantId,
         role,
-        name: data.full_name || data.name,
-        email: data.email ? data.email.toLowerCase() : null,
-        phone: normalizedPhone,
-        passwordHash,
-        employeeCode: data.employee_code || null,
-        rollNumber: r === 'student' ? data.employee_code : null,
+        name,
+        email,
+        phone: this.normalizePhone(data.phone),
+        passwordHash: await bcrypt.hash(String(data.password), 10),
+        mustChangePassword: true,
+        employeeCode,
         designation: data.designation || null,
         department: data.department || null,
         status: 'active',
       },
     });
 
-    if (data.access_groups && Array.isArray(data.access_groups) && data.access_groups.length > 0) {
-      const settingKey = `${tenantId}:user_access_group:${user.id}`;
-      await this.prisma.platformSetting.upsert({
-        where: { key: settingKey },
-        update: { value: data.access_groups },
-        create: {
-          key: settingKey,
-          value: data.access_groups,
-        },
-      });
-    }
-
-    await this.syncUserDepartmentAndClassTeacher(tenantId, user, data);
+    await this.access.setUserGroups(tenantId, user.id, groups.map((g) => g.id));
+    await this.syncUserDepartmentAndClassTeacher(tenantId, user, data, groups.map((g) => g.name));
 
     await this.auditService?.log({
       tenantId,
@@ -750,71 +660,101 @@ export class AuthService {
       action: 'CREATE',
       recordId: user.id,
       recordLabel: `User: ${user.name} (${user.email || user.employeeCode || user.id})`,
-      fieldChanged: 'Assigned Access Roles',
-      newValue: Array.isArray(data.access_groups) ? data.access_groups.join(', ') : user.role,
+      fieldChanged: 'Assigned Access Groups',
+      newValue: groups.map((g) => g.name).join(', ') || 'None',
     });
 
-    return user;
+    const { passwordHash, ...safe } = user;
+    return safe;
+  }
+
+  private async findAdminGroup(tenantId: string) {
+    await seedStandardAccessGroups(this.prisma, tenantId);
+    return this.prisma.accessGroup.findFirst({
+      where: { tenantId, isAdminGroup: true },
+      select: { id: true, name: true, isAdminGroup: true, permissions: true },
+    });
   }
 
   async updateUser(tenantId: string, id: string, data: any) {
-    const existing = await this.prisma.user.findFirst({
-      where: { id, tenantId },
-    });
-    if (!existing) {
-      throw new NotFoundException('User not found within your institution.');
-    }
-    const prevGroupsSetting = await this.prisma.platformSetting
-      .findUnique({ where: { key: `${tenantId}:user_access_group:${id}` } })
-      .catch(() => null);
-    const prevGroups = Array.isArray(prevGroupsSetting?.value)
-      ? (prevGroupsSetting.value as string[]).join(', ')
-      : '';
+    const existing = await this.prisma.user.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('User not found within your institution.');
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { adminEmail: true } });
+    const isPrimary = isPrimaryInstitutionAdmin(existing, tenant);
+    const prevGroups = await this.access.getUserGroups(tenantId, id);
 
     const updateData: any = {};
-    if (data.full_name) updateData.name = data.full_name;
-    if (data.email) updateData.email = data.email.toLowerCase();
-    if (data.phone !== undefined) {
-      updateData.phone = this.normalizePhone(data.phone);
+    if (data.full_name) updateData.name = String(data.full_name).trim();
+    if (data.email !== undefined && data.email !== null && String(data.email).trim()) {
+      const email = String(data.email).trim().toLowerCase();
+      if (isPrimary && email !== String(existing.email || '').toLowerCase()) {
+        throw new BadRequestException('The primary administrator\'s email is the institution\'s login email; ask the platform administrator to change it.');
+      }
+      await this.assertUniqueIdentity(tenantId, { email }, id);
+      updateData.email = email;
     }
+    if (data.phone !== undefined) updateData.phone = this.normalizePhone(data.phone);
     if (data.designation !== undefined) updateData.designation = data.designation || null;
-    if (data.employee_code) {
-      updateData.employeeCode = data.employee_code;
-      if (data.role === 'student') updateData.rollNumber = data.employee_code;
+    if (data.employee_code && String(data.employee_code).trim() !== existing.employeeCode) {
+      const employeeCode = String(data.employee_code).trim();
+      await this.assertUniqueIdentity(tenantId, { employeeCode }, id);
+      updateData.employeeCode = employeeCode;
     }
-    if (data.role) {
-      let r: Role = Role.FACULTY;
-      const roleStr = data.role.toLowerCase();
-      if (roleStr === 'admin') r = Role.CAMPUS_ADMIN;
-      else if (roleStr === 'staff') r = Role.CAMPUS_ADMIN;
-      else if (roleStr === 'student') r = Role.STUDENT;
-      else if (roleStr === 'parent') r = Role.PARENT;
-      updateData.role = r;
+
+    // Role: only staff roles can be changed here; students and parents keep theirs.
+    const isStudentOrParent = existing.role === Role.STUDENT || existing.role === Role.PARENT;
+    let newRole: Role = existing.role;
+    if (data.role && !isStudentOrParent) {
+      const roleKey = String(data.role).toLowerCase();
+      if (roleKey === 'student' || roleKey === 'parent') {
+        throw new BadRequestException('A staff account cannot be turned into a student or parent account.');
+      }
+      const mapped = MANAGEABLE_ROLES[roleKey];
+      if (!mapped) throw new BadRequestException('Choose a role: Administrator, Faculty or Non-teaching staff.');
+      newRole = mapped;
     }
-    const passwordChanged = Boolean(data.password && data.password.trim().length > 0);
+
+    let groups = await this.resolveRequestedGroups(tenantId, data);
+    if (isStudentOrParent && groups && groups.length > 0) {
+      throw new BadRequestException('Students and parents do not get access groups.');
+    }
+    if (!isStudentOrParent) {
+      const adminGroup = await this.findAdminGroup(tenantId);
+      if (groups) {
+        if (newRole === Role.CAMPUS_ADMIN && adminGroup && !groups.some((g) => g.id === adminGroup.id)) {
+          // Role "Administrator" without the admin group: give the group.
+          groups = [...groups, adminGroup];
+        }
+        if (groups.some((g) => g.isAdminGroup)) newRole = Role.CAMPUS_ADMIN;
+        else if (newRole === Role.CAMPUS_ADMIN) newRole = existing.role === Role.FACULTY ? Role.FACULTY : Role.STAFF;
+      }
+    }
+    if (isPrimary && newRole !== Role.CAMPUS_ADMIN) {
+      throw new BadRequestException('The primary administrator account always stays an administrator.');
+    }
+    if (newRole !== existing.role) updateData.role = newRole;
+
+    const passwordChanged = Boolean(data.password && String(data.password).trim().length > 0);
     if (passwordChanged) {
-      updateData.passwordHash = await bcrypt.hash(data.password, 10);
-      updateData.status = 'active';
+      assertPasswordStrength(data.password);
+      updateData.passwordHash = await bcrypt.hash(String(data.password), 10);
+      updateData.mustChangePassword = true;
+      if (existing.status === 'pending_provisioning' || existing.passwordHash === 'PENDING_IT_PROVISIONING') {
+        updateData.status = 'active';
+      }
+    }
+    if (data.status && ['active', 'inactive'].includes(String(data.status))) {
+      if (isPrimary && data.status === 'inactive') throw new BadRequestException('The primary administrator account cannot be deactivated.');
+      if (!(passwordChanged && updateData.status)) updateData.status = data.status;
     }
 
-    if (data.access_groups && Array.isArray(data.access_groups)) {
-      const settingKey = `${tenantId}:user_access_group:${id}`;
-      await this.prisma.platformSetting.upsert({
-        where: { key: settingKey },
-        update: { value: data.access_groups },
-        create: {
-          key: settingKey,
-          value: data.access_groups,
-        },
-      });
-    }
+    const updated = await this.prisma.user.update({ where: { id }, data: updateData });
+    if (groups) await this.access.setUserGroups(tenantId, id, groups.map((g) => g.id));
+    this.access.invalidateUser(id);
 
-    const updated = await this.prisma.user.update({
-      where: { id },
-      data: updateData,
-    });
-
-    await this.syncUserDepartmentAndClassTeacher(tenantId, updated, data);
+    await this.syncUserDepartmentAndClassTeacher(
+      tenantId, updated, data, groups ? groups.map((g) => g.name) : null,
+    );
 
     const label = `User: ${updated.name} (${updated.email || updated.employeeCode || id})`;
     const isInitialProvision =
@@ -832,13 +772,10 @@ export class AuthService {
         newValue: isInitialProvision ? 'Account Activated (Hidden)' : 'New Password Set (Hidden)',
       });
     }
-    const groupsChanged = Boolean(
-      data.access_groups &&
-        Array.isArray(data.access_groups) &&
-        data.access_groups.join(', ') !== prevGroups,
-    );
+    const prevNames = prevGroups.map((g) => g.name).join(', ');
+    const nextNames = groups ? groups.map((g) => g.name).join(', ') : prevNames;
+    const groupsChanged = Boolean(groups) && nextNames !== prevNames;
     if (groupsChanged) {
-      const nextGroups = data.access_groups.join(', ');
       await this.auditService?.log({
         tenantId,
         module: 'Users & Security',
@@ -846,9 +783,9 @@ export class AuthService {
         action: 'UPDATE',
         recordId: id,
         recordLabel: label,
-        fieldChanged: 'Assigned Access Roles',
-        oldValue: prevGroups || 'Default Role',
-        newValue: nextGroups || 'None',
+        fieldChanged: 'Assigned Access Groups',
+        oldValue: prevNames || 'None',
+        newValue: nextNames || 'None',
       });
     }
     await this.auditService?.logDiff({
@@ -864,28 +801,28 @@ export class AuthService {
       skipIfEmpty: passwordChanged || groupsChanged,
     });
 
-    return updated;
+    const { passwordHash, ...safe } = updated;
+    return safe;
   }
 
-  async deleteUser(tenantId: string, id: string) {
-    const existing = await this.prisma.user.findFirst({
-      where: { id, tenantId },
-    });
-    if (!existing) {
-      throw new NotFoundException('User not found within your institution.');
+  async deleteUser(tenantId: string, id: string, actor?: any) {
+    const existing = await this.prisma.user.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('User not found within your institution.');
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { adminEmail: true } });
+    if (isPrimaryInstitutionAdmin(existing, tenant)) {
+      throw new BadRequestException('The primary administrator account cannot be deleted.');
+    }
+    if (actor && (actor.userId || actor.id) === id) {
+      throw new BadRequestException('You cannot delete your own account.');
     }
 
-    // Clean up associated access group settings and linked staff profile
-    await this.prisma.platformSetting.deleteMany({
-      where: { key: `${tenantId}:user_access_group:${id}` },
-    });
-    await this.prisma.staffProfile.deleteMany({
-      where: { userId: id },
-    });
+    // The login account goes; the employee / student records stay (unlinked).
+    await this.prisma.staffProfile.updateMany({ where: { tenantId, userId: id }, data: { userId: null } });
+    await this.prisma.studentProfile.updateMany({ where: { tenantId, userId: id }, data: { userId: null } });
+    await this.prisma.platformSetting.deleteMany({ where: { key: `${tenantId}:user_class_teacher:${id}` } });
 
-    const deleted = await this.prisma.user.delete({
-      where: { id },
-    });
+    await this.prisma.user.delete({ where: { id } });
+    this.access.invalidateUser(id);
 
     await this.auditService?.log({
       tenantId,
@@ -897,64 +834,60 @@ export class AuthService {
       oldValue: existing.email || existing.name,
     });
 
-    return deleted;
+    return { success: true, id };
   }
 
-  async getAccessGroups(tenantId?: string) {
-    if (tenantId) {
-      await seedStandardAccessGroups(this.prisma, tenantId);
-      const groups = await this.prisma.accessGroup.findMany({
-        where: { tenantId },
-        orderBy: { createdAt: 'asc' },
-      });
-      if (groups && groups.length > 0) {
-        return groups.map((g) => ({
-          id: g.id,
-          name: g.name,
-          description: g.description,
-          permissions_count: g.permissionsCount,
-          users_count: 0,
-          created_by: g.createdBy || 'System',
-          created_at: g.createdAt ? new Date(g.createdAt).toLocaleDateString('en-GB') : 'System Default',
-        }));
-      }
-    }
-
-    return STANDARD_ACCESS_GROUPS.map((g, idx) => ({
-      id: String(idx + 1),
+  async getAccessGroups(tenantId: string) {
+    await seedStandardAccessGroups(this.prisma, tenantId);
+    const groups = await this.prisma.accessGroup.findMany({
+      where: { tenantId },
+      orderBy: [{ isSystem: 'desc' }, { createdAt: 'asc' }],
+      include: { _count: { select: { members: true } } },
+    });
+    return groups.map((g) => ({
+      id: g.id,
       name: g.name,
       description: g.description,
-      permissions_count: g.permissionsCount,
-      users_count: 0,
-      created_by: 'System',
-      created_at: 'System Default',
+      permissions: g.isAdminGroup ? [] : sanitizePermissions(g.permissions),
+      permissions_count: g.isAdminGroup ? 'All' : sanitizePermissions(g.permissions).length,
+      users_count: g._count.members,
+      is_system: g.isSystem,
+      is_admin_group: g.isAdminGroup,
+      created_by: g.createdBy || 'System',
+      created_at: g.createdAt,
     }));
   }
 
   /**
    * Who may create / edit / delete user accounts and assign access groups:
-   *  - Super Admin and full institution admins: everything.
-   *  - "IT Systems & User Security Desk" staff: non-admin accounts only, and they may not
-   *    grant the admin group or change their own access.
-   *  - Everyone else: no.
+   *  - Super Admin and institution administrators: everything.
+   *  - Holders of "Manage user accounts" (sys_users): non-admin accounts only. They may not
+   *    give the admin group, nor groups that carry user / access-group management, and may
+   *    not change their own groups.
    */
   async assertCanManageUsers(
     tenantId: string,
     actor: any,
-    opts: { targetUserId?: string; newGroups?: any[] | null; newEmail?: string | null } = {},
+    opts: { targetUserId?: string; newGroups?: any[] | null; newRole?: string | null; newEmail?: string | null } = {},
   ): Promise<void> {
     const role = String(actor?.role || '').toUpperCase().replace(/-/g, '_');
     if (role === 'SUPER_ADMIN' || actor?.isOrgAdmin) return;
 
-    const actorGroups: any[] = Array.isArray(actor?.accessGroups) ? actor.accessGroups : [];
-    const isUserManager = actorGroups.some(
-      (g: any) => String(typeof g === 'string' ? g : g?.name || '').trim().toLowerCase() === USER_MANAGER_GROUP_NAME,
-    );
-    if (!isUserManager) {
-      throw new ForbiddenException('Only institution administrators or the IT & User Security desk can manage user accounts.');
+    const actorId = actor?.userId || actor?.id || actor?.sub;
+    if (!(await this.access.hasAnyPermission(tenantId, actorId, ['sys_users']))) {
+      throw new ForbiddenException('Only institution administrators or holders of "Manage user accounts" can manage user accounts.');
     }
-    if (opts.newGroups && groupsGrantOrgAdmin(opts.newGroups)) {
-      throw new ForbiddenException('Only an institution administrator can grant administrator access.');
+    if (String(opts.newRole || '').toLowerCase() === 'admin') {
+      throw new ForbiddenException('Only an institution administrator can create or promote administrators.');
+    }
+    if (opts.newGroups) {
+      const { groups } = await this.access.resolveGroups(tenantId, opts.newGroups);
+      if (groups.some((g) => g.isAdminGroup)) {
+        throw new ForbiddenException('Only an institution administrator can grant administrator access.');
+      }
+      if (groups.some((g) => (g.permissions || []).some((p) => p === 'sys_users' || p === 'sys_access_groups'))) {
+        throw new ForbiddenException('Only an institution administrator can give user-management or access-group rights.');
+      }
     }
     if (opts.newEmail) {
       const t = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { adminEmail: true } });
@@ -963,16 +896,11 @@ export class AuthService {
       }
     }
     if (opts.targetUserId) {
-      if (opts.targetUserId === (actor?.id || actor?.userId) && opts.newGroups) {
+      if (opts.targetUserId === actorId && opts.newGroups) {
         throw new ForbiddenException('You cannot change your own access groups.');
       }
-      const [target, tenant, setting] = await Promise.all([
-        this.prisma.user.findFirst({ where: { id: opts.targetUserId, tenantId }, select: { role: true, email: true } }),
-        this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { adminEmail: true } }),
-        this.prisma.platformSetting.findUnique({ where: { key: `${tenantId}:user_access_group:${opts.targetUserId}` } }),
-      ]);
-      const targetGroups = Array.isArray(setting?.value) ? (setting!.value as any[]) : [];
-      if (target && (isPrimaryInstitutionAdmin(target, tenant) || groupsGrantOrgAdmin(targetGroups))) {
+      const target = await this.access.getContext(tenantId, opts.targetUserId);
+      if (target?.isOrgAdmin) {
         throw new ForbiddenException('Only an institution administrator can modify an administrator account.');
       }
     }

@@ -260,34 +260,39 @@ export class AcademicsController {
 
   // --- ACCESS GROUPS (RBAC) ---
   @Get('access-groups')
-  @ApiOperation({ summary: 'List campus RBAC access groups' })
+  @ApiOperation({ summary: 'List the institution access groups and their permissions' })
   async getAccessGroups(@CurrentTenant() tenant: Tenant) {
     const tenantId = this.getTenantId(tenant);
     return this.academicsService.getAccessGroups(tenantId);
   }
 
   @Post('access-groups')
-  @ApiOperation({ summary: 'Create campus access group' })
+  @ApiOperation({ summary: 'Create an access group' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
-  async createAccessGroup(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
+  async createAccessGroup(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant);
-    return this.academicsService.createAccessGroup(tenantId, dto);
+    return this.academicsService.createAccessGroup(tenantId, dto, user);
   }
 
   @Put('access-groups/:id')
-  @ApiOperation({ summary: 'Update campus access group' })
+  @ApiOperation({ summary: 'Update an access group (name, description, permissions)' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
-  async updateAccessGroup(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
+  async updateAccessGroup(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant);
-    return this.academicsService.updateAccessGroup(tenantId, id, dto);
+    return this.academicsService.updateAccessGroup(tenantId, id, dto, user);
   }
 
   @Delete('access-groups/:id')
-  @ApiOperation({ summary: 'Delete campus access group' })
+  @ApiOperation({ summary: 'Delete an access group (?force=true when it still has members)' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
-  async deleteAccessGroup(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
+  async deleteAccessGroup(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Query('force') force?: string,
+  ) {
     const tenantId = this.getTenantId(tenant);
-    return this.academicsService.deleteAccessGroup(tenantId, id);
+    return this.academicsService.deleteAccessGroup(tenantId, id, user, force === 'true' || force === '1');
   }
 
   // --- REGULATIONS ---

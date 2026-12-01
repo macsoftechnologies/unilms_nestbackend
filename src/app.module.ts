@@ -8,6 +8,7 @@ import { AuditModule } from './common/audit/audit.module';
 import { PrismaService } from './prisma/prisma.service';
 import { RedisModule } from './common/redis/redis.module';
 import { SubscriptionModule } from './common/subscription/subscription.module';
+import { AccessModule } from './common/access/access.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { TenantBindingGuard } from './common/guards/tenant-binding.guard';
 import { RolesGuard } from './common/guards/roles.guard';
@@ -45,6 +46,7 @@ import { PlacementsModule } from './modules/placements/placements.module';
     RedisModule,
     AuditModule,
     SubscriptionModule,
+    AccessModule,
     AuthModule,
     TenantsModule,
     SuperAdminModule,

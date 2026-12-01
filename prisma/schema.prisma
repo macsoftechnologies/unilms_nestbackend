@@ -15,6 +15,7 @@ enum Role {
   PARENT
   CREATOR
   SUPERVISOR
+  STAFF
 }
 
 enum TenantStatus {
@@ -83,6 +84,7 @@ model Tenant {
   timetableSlots      TimetableSlot[]
   studyMaterials      StudyMaterial[]
   accessGroups        AccessGroup[]
+  userAccessGroups    UserAccessGroup[]
   leads               Lead[]
   applications        Application[]
   studentProfiles     StudentProfile[]
@@ -218,10 +220,15 @@ model User {
   // Parent specific metadata
   studentId    String?  @db.Uuid
 
+  // Set for accounts given a password by someone else (admin / IT desk); cleared when the
+  // user chooses their own password.
+  mustChangePassword Boolean @default(false)
+
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
   tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  accessGroups UserAccessGroup[]
   notifications Notification[]
   studentProfile StudentProfile?
   staffProfile   StaffProfile?
@@ -322,6 +329,8 @@ model Program {
   tenant        Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   department    Department  @relation(fields: [departmentId], references: [id], onDelete: Cascade)
   cohorts       Cohort[]
+  subjects      Subject[]
+  enquiries     FrontOfficeEnquiry[]
   leads         Lead[]
   applications  Application[]
   studentProfiles StudentProfile[]
@@ -381,7 +390,8 @@ model Regulation {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  tenant         Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant         Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  subjects       Subject[]
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -440,6 +450,9 @@ model Subject {
   id           String      @id @default(uuid()) @db.Uuid
   tenantId     String      @db.Uuid
   departmentId String?     @db.Uuid
+  programId    String?     @db.Uuid
+  regulationId String?     @db.Uuid
+  semester     Int?        @default(1)
   code         String      @db.VarChar(100)
   name         String      @db.VarChar(255)
   shortName    String?     @db.VarChar(50)
@@ -452,6 +465,8 @@ model Subject {
 
   tenant       Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   department   Department? @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  program      Program?    @relation(fields: [programId], references: [id], onDelete: SetNull)
+  regulation   Regulation? @relation(fields: [regulationId], references: [id], onDelete: SetNull)
   attendanceRecords AttendanceRecord[]
   examSchedules     ExamSchedule[]
   courseOutcomes    CourseOutcome[]
@@ -464,8 +479,10 @@ model Subject {
   examBacklogs              ExamBacklog[]
   cbtQuizzes                CbtQuiz[]
 
-  @@unique([tenantId, code])
+  @@unique([tenantId, programId, regulationId, code])
   @@index([tenantId])
+  @@index([programId])
+  @@index([regulationId])
   @@map("subjects")
 }
 
@@ -474,16 +491,39 @@ model AccessGroup {
   tenantId         String   @db.Uuid
   name             String   @db.VarChar(255)
   description      String?  @db.Text
+  // Permission ids from src/common/access/permission-catalog.ts
+  permissions      String[] @default([])
   permissionsCount Int      @default(0)
+  // Standard group shipped with the product: name fixed, cannot be deleted
+  isSystem         Boolean  @default(false)
+  // Members are full institution administrators
+  isAdminGroup     Boolean  @default(false)
   createdBy        String?  @default("System") @db.VarChar(100)
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
   tenant           Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  members          UserAccessGroup[]
 
   @@unique([tenantId, name])
   @@index([tenantId])
   @@map("access_groups")
+}
+
+model UserAccessGroup {
+  userId    String   @db.Uuid
+  groupId   String   @db.Uuid
+  tenantId  String   @db.Uuid
+  createdAt DateTime @default(now())
+
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  group     AccessGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  tenant    Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([userId, groupId])
+  @@index([tenantId])
+  @@index([groupId])
+  @@map("user_access_groups")
 }
 
 model TimetablePeriod {
@@ -586,7 +626,7 @@ model Application {
   tenantId          String    @db.Uuid
   applicationNumber String    @db.VarChar(100)
   fullName          String    @db.VarChar(255)
-  email             String    @db.VarChar(255)
+  email             String?   @db.VarChar(255)
   phone             String    @db.VarChar(50)
   programId         String?   @db.Uuid
   programName       String?   @db.VarChar(255)
@@ -598,6 +638,8 @@ model Application {
   status            String    @default("submitted") @db.VarChar(50)
   offerLetterSent   Boolean   @default(false)
   offerLetterUrl    String?   @db.Text
+  offerFee          Decimal?  @db.Decimal(12, 2)
+  offerDueDate      String?   @db.VarChar(50)
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
@@ -1780,6 +1822,7 @@ model FrontOfficeEnquiry {
   parentName         String?  @db.VarChar(255)
   mobile             String   @db.VarChar(50)
   email              String?  @db.VarChar(255)
+  programId          String?  @db.Uuid
   program            String   @db.VarChar(255)
   enquirySource      String   @default("Walk-In") @db.VarChar(100)
   assignedCounsellor String?  @db.VarChar(255)
@@ -1790,9 +1833,11 @@ model FrontOfficeEnquiry {
   updatedAt          DateTime @updatedAt
 
   tenant             Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  programRef         Program? @relation(fields: [programId], references: [id], onDelete: SetNull)
 
   @@unique([tenantId, enquiryNumber])
   @@index([tenantId])
+  @@index([programId])
   @@map("front_office_enquiries")
 }
 
