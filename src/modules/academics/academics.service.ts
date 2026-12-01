@@ -1549,8 +1549,13 @@ export class AcademicsService {
   }
 
   // --- STUDY MATERIALS ---
-  async getStudyMaterials(tenantId: string, query?: { subjectId?: string; sectionId?: string }) {
+  async getStudyMaterials(tenantId: string, query?: { subjectId?: string; sectionId?: string }, user?: any) {
     const where: any = { tenantId };
+    if (user) {
+      // Same rule as assessments: own, own subject + section, class-teacher sections, HOD department.
+      const visible = await this.assessmentVisibilityFilter(tenantId, user);
+      if (visible) where.AND = [visible];
+    }
     if (query?.subjectId && query.subjectId !== 'ALL') where.subjectId = query.subjectId;
     if (query?.sectionId && query.sectionId !== 'ALL') where.sectionId = query.sectionId;
     return this.prisma.studyMaterial.findMany({
@@ -1792,8 +1797,45 @@ export class AcademicsService {
   }
 
   // --- CONTINUOUS ASSESSMENTS & ASSIGNMENTS ---
-  async getAssessments(tenantId: string, query?: { subjectId?: string; cohortName?: string; kind?: string }) {
+  /**
+   * Which assessments a non-admin may list: their own (created by them or on their subject + section
+   * allocations), their HOD department's, and their class-teacher sections'. null = no filter (admin).
+   */
+  private async assessmentVisibilityFilter(tenantId: string, user: any): Promise<any | null> {
+    const base = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const staffDesk = base === 'STAFF' && String(user?.role || '').toUpperCase() === 'CAMPUS_ADMIN' && Boolean(user?.actingAsAdmin);
+    if (base === 'SUPER_ADMIN' || base === 'CAMPUS_ADMIN' || user?.isOrgAdmin || staffDesk) return null;
+    const userId = user?.id || user?.userId || user?.sub;
+    const staff = userId
+      ? await this.prisma.staffProfile.findFirst({ where: { tenantId, userId }, select: { id: true } })
+      : null;
+    if (!staff) return { id: { in: [] } };
+    const [allocs, hodDept] = await Promise.all([
+      this.prisma.facultySubjectAllocation.findMany({
+        where: { tenantId, staffId: staff.id },
+        select: { subjectId: true, sectionId: true, isClassTeacher: true },
+      }),
+      this.prisma.department.findFirst({ where: { tenantId, headStaffId: staff.id }, select: { id: true } }),
+    ]);
+    const or: any[] = [{ createdByStaffId: staff.id }];
+    allocs.filter((a) => a.sectionId).forEach((a) => or.push({ subjectId: a.subjectId, sectionId: a.sectionId }));
+    const ctSections = allocs.filter((a) => a.isClassTeacher && a.sectionId).map((a) => a.sectionId as string);
+    if (ctSections.length) or.push({ sectionId: { in: ctSections } });
+    if (hodDept) or.push({ subject: { departmentId: hodDept.id } });
+    return { OR: or };
+  }
+
+  async getAssessments(
+    tenantId: string,
+    query?: { subjectId?: string; cohortName?: string; kind?: string; sectionId?: string },
+    user?: any,
+  ) {
     const where: any = { tenantId };
+    if (user) {
+      const visible = await this.assessmentVisibilityFilter(tenantId, user);
+      if (visible) where.AND = [visible];
+    }
+    if (query?.sectionId && query.sectionId !== 'ALL') where.sectionId = query.sectionId;
     if (query?.subjectId && query.subjectId !== 'ALL') where.subjectId = query.subjectId;
     if (query?.cohortName && query.cohortName !== 'ALL') where.cohortName = query.cohortName;
     if (query?.kind && query.kind !== 'ALL') where.kind = String(query.kind).toUpperCase();

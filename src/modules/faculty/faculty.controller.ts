@@ -41,17 +41,15 @@ export class FacultyController {
     @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
+    const actor = await this.facultyService.getActorScope(tenantId, user);
     if (scope === 'hod') {
-      const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
-      if (privs.isHOD && privs.departmentId) {
-        return this.facultyService.getStats(tenantId, undefined, privs.departmentId);
-      }
-      if ((user?.role || '').toUpperCase() === 'FACULTY') {
-        throw new ForbiddenException('HOD privilege and assigned department are required.');
-      }
+      if (actor.hodDepartmentId) return this.facultyService.getStats(tenantId, undefined, actor.hodDepartmentId);
+      if (!actor.isAdmin) throw new ForbiddenException('HOD privilege and assigned department are required.');
+      return this.facultyService.getStats(tenantId);
     }
-    const targetStaffId = user?.staffId || staffId;
-    return this.facultyService.getStats(tenantId, targetStaffId);
+    if (actor.isAdmin) return this.facultyService.getStats(tenantId, staffId || undefined);
+    if (!actor.staffId) throw new ForbiddenException('Staff profile not linked to your account.');
+    return this.facultyService.getStats(tenantId, actor.staffId);
   }
 
   // --- 1B. Faculty Dynamic Multi-Role Privileges ---
@@ -95,34 +93,56 @@ export class FacultyController {
     @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    let resolvedDeptId = departmentId;
-    let resolvedStaffId = staffId;
-    const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
-
-    if (scope === 'hod') {
-      if (!resolvedDeptId && privs.isHOD && privs.departmentId) {
-        resolvedDeptId = privs.departmentId;
-      }
-    } else {
-      const role = (user?.role || '').toUpperCase();
-      if ((role === 'FACULTY' || scope === 'faculty') && !resolvedStaffId && privs.staffId) {
-        resolvedStaffId = privs.staffId;
-      }
+    const actor = await this.facultyService.getActorScope(tenantId, user);
+    if (actor.isAdmin && scope !== 'faculty') {
+      return this.facultyService.findAllocations(tenantId, { staffId, subjectId, departmentId });
     }
-    return this.facultyService.findAllocations(tenantId, { staffId: resolvedStaffId, subjectId, departmentId: resolvedDeptId });
+    // Non-admins never widen their scope through query parameters.
+    if (scope === 'hod') {
+      if (!actor.hodDepartmentId) throw new ForbiddenException('HOD privilege and assigned department are required.');
+      return this.facultyService.findAllocations(tenantId, { subjectId, departmentId: actor.hodDepartmentId });
+    }
+    if (scope === 'class_teacher') {
+      if (!actor.classTeacherSectionIds.length) return [];
+      return this.facultyService.findAllocations(tenantId, { subjectId, sectionIds: actor.classTeacherSectionIds });
+    }
+    if (!actor.staffId) return [];
+    return this.facultyService.findAllocations(tenantId, { staffId: actor.staffId, subjectId });
+  }
+
+  @Get('class-teacher/curriculum')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Batch curriculum of a section: every subject, its faculty and syllabus progress' })
+  async getSectionCurriculum(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('sectionId') sectionId?: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    let target = sectionId;
+    if (!target) {
+      const actor = await this.facultyService.getActorScope(tenantId, user);
+      target = actor.classTeacherSectionIds[0];
+      if (!target) throw new ForbiddenException('You are not class teacher of any section.');
+    }
+    return this.facultyService.getSectionCurriculum(tenantId, user, target);
+  }
+
+  @Get('academic-rules')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'College academic rules: attendance threshold and default marks/weightage' })
+  async getAcademicRules(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.facultyService.getAcademicRules(tenantId);
   }
 
   private async resolveHodDepartmentScope(tenantId: string, user: any): Promise<string | null> {
-    const role = (user?.role || '').toUpperCase();
-    if (role === 'CAMPUS_ADMIN' || role === 'SUPER_ADMIN') return null;
-    const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
-    if (!privs.isHOD) {
+    const actor = await this.facultyService.getActorScope(tenantId, user);
+    if (actor.isAdmin) return null;
+    if (!actor.hodDepartmentId) {
       throw new ForbiddenException('HOD leadership privilege is required to modify faculty allocations.');
     }
-    if (!privs.departmentId) {
-      throw new ForbiddenException('Your faculty profile must be assigned to a department before managing department allocations.');
-    }
-    return privs.departmentId;
+    return actor.hodDepartmentId;
   }
 
   @Post('allocations')
@@ -166,25 +186,29 @@ export class FacultyController {
     @Query('staffId') staffId?: string,
     @Query('subjectId') subjectId?: string,
     @Query('cohortName') cohortName?: string,
+    @Query('sectionId') sectionId?: string,
+    @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
-    const isAdmin = role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin);
-    if (!isAdmin) {
-      const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
-      if (privs.isHOD && privs.departmentId) {
-        return this.facultyService.findSessions(tenantId, { departmentId: privs.departmentId, subjectId, cohortName });
-      }
-      return this.facultyService.findSessions(tenantId, { staffId: privs.staffId || user?.staffId || 'NONE', subjectId, cohortName });
+    const actor = await this.facultyService.getActorScope(tenantId, user);
+    if (actor.isAdmin) return this.facultyService.findSessions(tenantId, { staffId, subjectId, cohortName, sectionId });
+    // Default: own sessions. scope=hod → department; scope=class_teacher → own sections.
+    // The service also applies the visibility filter, so params can only narrow.
+    if (scope === 'hod' && actor.hodDepartmentId) {
+      return this.facultyService.findSessions(tenantId, { departmentId: actor.hodDepartmentId, subjectId, cohortName, sectionId }, user);
     }
-    return this.facultyService.findSessions(tenantId, { staffId, subjectId, cohortName });
+    if (scope === 'class_teacher') {
+      if (!sectionId && !actor.classTeacherSectionIds.length) return [];
+      return this.facultyService.findSessions(tenantId, { subjectId, cohortName, sectionId }, user);
+    }
+    return this.facultyService.findSessions(tenantId, { staffId: actor.staffId || undefined, subjectId, cohortName, sectionId }, user);
   }
 
   @Get('sessions/:id')
   @ApiOperation({ summary: 'Get session details with full attendance roster' })
   async getSessionById(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.getSessionById(tenantId, id);
+    return this.facultyService.getSessionById(tenantId, id, user);
   }
 
   @Post('sessions')
@@ -192,7 +216,7 @@ export class FacultyController {
   @ApiOperation({ summary: 'Record new class session and submit student attendance' })
   async createSession(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.createSession(tenantId, dto);
+    return this.facultyService.createSession(tenantId, dto, user);
   }
 
   // --- 4. Continuous Assessments & Marks ---
@@ -203,9 +227,10 @@ export class FacultyController {
     @CurrentUser() user: any,
     @Query('subjectId') subjectId?: string,
     @Query('cohortName') cohortName?: string,
+    @Query('sectionId') sectionId?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.findAssessments(tenantId, { subjectId, cohortName });
+    return this.facultyService.findAssessments(tenantId, { subjectId, cohortName, sectionId }, user);
   }
 
   @Post('assessments')
@@ -221,8 +246,10 @@ export class FacultyController {
   @ApiOperation({ summary: 'Get marks roster for an assessment (students restricted to self)' })
   async getAssessmentMarks(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
-    const studentId = (user?.role || '').toUpperCase() === 'STUDENT' ? (user.studentId || user.id) : undefined;
-    return this.facultyService.getAssessmentMarks(tenantId, id, studentId);
+    if ((user?.role || '').toUpperCase() === 'STUDENT') {
+      return this.facultyService.getAssessmentMarks(tenantId, id, user.studentId || user.id);
+    }
+    return this.facultyService.getAssessmentMarks(tenantId, id, undefined, user);
   }
 
   @Post('assessments/:id/marks')
@@ -256,7 +283,7 @@ export class FacultyController {
     @Query('staffId') staffId?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.findLessonPlans(tenantId, { subjectId, staffId });
+    return this.facultyService.findLessonPlans(tenantId, { subjectId, staffId }, user);
   }
 
   @Post('lesson-plans')
@@ -264,7 +291,7 @@ export class FacultyController {
   @ApiOperation({ summary: 'Create lesson plan module or topic' })
   async createLessonPlan(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.createLessonPlan(tenantId, dto);
+    return this.facultyService.createLessonPlan(tenantId, dto, user);
   }
 
   @Patch('lesson-plans/:id')
@@ -277,7 +304,7 @@ export class FacultyController {
     @Body() dto: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.updateLessonPlan(tenantId, id, dto);
+    return this.facultyService.updateLessonPlan(tenantId, id, dto, user);
   }
 
   @Delete('lesson-plans/:id')
@@ -285,13 +312,13 @@ export class FacultyController {
   @ApiOperation({ summary: 'Delete a lesson plan unit' })
   async deleteLessonPlan(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.deleteLessonPlan(tenantId, id);
+    return this.facultyService.deleteLessonPlan(tenantId, id, user);
   }
 
   // --- 6. Class Teacher Monitor & Defaulters ---
   @Get('monitor/defaulters')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
-  @ApiOperation({ summary: 'Get cohort students attendance rates and identify defaulters below 75%' })
+  @ApiOperation({ summary: 'Students attendance rates; defaulters are below the college attendance threshold' })
   async getCohortDefaulters(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
@@ -300,21 +327,38 @@ export class FacultyController {
     @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const role = (user?.role || '').toUpperCase();
-    if (role === 'FACULTY') {
-      const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
-      if (scope === 'class_teacher' || !privs.isHOD) {
-        return this.facultyService.getCohortDefaulters(
-          tenantId,
-          cohortName,
-          privs.assignedSections,
-          true,
-          privs.assignedSectionIds,
-          sectionId,
-        );
-      }
+    const actor = await this.facultyService.getActorScope(tenantId, user);
+    if (actor.isAdmin) {
+      return this.facultyService.getCohortDefaulters(tenantId, cohortName, undefined, false, undefined, sectionId);
     }
-    return this.facultyService.getCohortDefaulters(tenantId, cohortName, undefined, false, undefined, sectionId);
+    let allowedSectionIds: string[];
+    if (scope === 'hod') {
+      if (!actor.hodDepartmentId) throw new ForbiddenException('HOD privilege and assigned department are required.');
+      allowedSectionIds = await this.facultyService.getDepartmentSectionIds(tenantId, actor.hodDepartmentId);
+    } else if (scope === 'class_teacher') {
+      allowedSectionIds = actor.classTeacherSectionIds;
+    } else {
+      // Faculty: sections they teach.
+      allowedSectionIds = Array.from(
+        new Set(actor.allocations.map((a) => a.sectionId).filter(Boolean) as string[]),
+      );
+    }
+    if (sectionId && sectionId !== 'all' && !allowedSectionIds.includes(sectionId)) {
+      throw new ForbiddenException('You can only view students of your own sections.');
+    }
+    return this.facultyService.getCohortDefaulters(tenantId, cohortName, undefined, true, allowedSectionIds, sectionId);
+  }
+
+  @Post('monitor/attendance-warning')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Send an in-app attendance warning to a student and their parents' })
+  async sendAttendanceWarning(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Body() body: { studentId: string },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.facultyService.sendAttendanceWarning(tenantId, user, body?.studentId);
   }
 
   // --- 7. Faculty Timetable ---
@@ -328,18 +372,20 @@ export class FacultyController {
     @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
+    const actor = await this.facultyService.getActorScope(tenantId, user);
     if (scope === 'department') {
-      const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
-      if (privs.isHOD && privs.departmentId) {
-        return this.facultyService.getTimetable(tenantId, { departmentId: privs.departmentId, day });
+      if (actor.hodDepartmentId) {
+        return this.facultyService.getTimetable(tenantId, { departmentId: actor.hodDepartmentId, day });
       }
-      if ((user?.role || '').toUpperCase() !== 'CAMPUS_ADMIN' && (user?.role || '').toUpperCase() !== 'SUPER_ADMIN') {
-        throw new ForbiddenException('HOD privilege is required to view full department timetable.');
-      }
+      if (!actor.isAdmin) throw new ForbiddenException('HOD privilege is required to view full department timetable.');
       return this.facultyService.getTimetable(tenantId, { day });
     }
-    const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
-    const targetStaffId = staffId || privs.staffId || user?.staffId;
+    if (scope === 'class_teacher') {
+      if (!actor.classTeacherSectionIds.length) return [];
+      return this.facultyService.getTimetable(tenantId, { sectionIds: actor.classTeacherSectionIds, day });
+    }
+    const targetStaffId = actor.isAdmin ? staffId || actor.staffId : actor.staffId;
+    if (!targetStaffId) return [];
     return this.facultyService.getTimetable(tenantId, { staffId: targetStaffId, day });
   }
 
@@ -355,11 +401,9 @@ export class FacultyController {
     @Query('all') all?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    let targetStaffId = user?.staffId || staffId;
-    if (all === 'true' || all === '1' || user?.role === 'SUPER_ADMIN' || user?.role === 'CAMPUS_ADMIN') {
-      targetStaffId = staffId || undefined;
-    }
-    return this.facultyService.findLeaves(tenantId, { staffId: targetStaffId, status });
+    const wantAll = all === 'true' || all === '1';
+    const filter = await this.facultyService.resolveLeaveListScope(tenantId, user, wantAll, staffId);
+    return this.facultyService.findLeaves(tenantId, { ...filter, status });
   }
 
   @Post('leaves')
@@ -367,8 +411,16 @@ export class FacultyController {
   @ApiOperation({ summary: 'Submit new leave application' })
   async applyLeave(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    if (user?.staffId) dto.staffId = user.staffId;
-    return this.facultyService.applyLeave(tenantId, dto);
+    const actor = await this.facultyService.getActorScope(tenantId, user);
+    // Always the signed-in staff member; status and approver are never taken from the body.
+    if (!actor.staffId) throw new ForbiddenException('A linked staff profile is required to apply for leave.');
+    return this.facultyService.applyLeave(tenantId, {
+      staffId: actor.staffId,
+      leave_type: dto?.leave_type ?? dto?.leaveType,
+      start_date: dto?.start_date ?? dto?.startDate,
+      end_date: dto?.end_date ?? dto?.endDate,
+      reason: dto?.reason,
+    });
   }
 
   @Patch('leaves/:id/status')
@@ -389,7 +441,7 @@ export class FacultyController {
   @ApiOperation({ summary: 'Cancel / delete leave application' })
   async deleteLeave(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.deleteLeave(tenantId, id);
+    return this.facultyService.deleteLeave(tenantId, id, user);
   }
 
   // --- 8B. Student Leave Requests (Class Teacher / HOD Desk) ---

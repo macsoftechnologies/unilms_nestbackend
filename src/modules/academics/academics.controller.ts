@@ -390,9 +390,9 @@ export class AcademicsController {
   @Get('materials')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'List study materials (staff/faculty only)' })
-  async getStudyMaterials(@CurrentTenant() tenant: Tenant, @Query() query: any) {
-    const tenantId = this.getTenantId(tenant);
-    return this.academicsService.getStudyMaterials(tenantId, query);
+  async getStudyMaterials(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.getStudyMaterials(tenantId, query, user);
   }
 
   @Post('materials')
@@ -421,10 +421,11 @@ export class AcademicsController {
 
   // --- ASSIGNMENTS & CONTINUOUS ASSESSMENTS ---
   @Get('assessments')
-  @ApiOperation({ summary: 'List course assignments and continuous assessments' })
-  async getAssessments(@CurrentTenant() tenant: Tenant, @Query() query: any) {
-    const tenantId = this.getTenantId(tenant);
-    return this.academicsService.getAssessments(tenantId, query);
+  @ApiOperation({ summary: 'List course assignments and continuous assessments (faculty: own; HOD: department; class teacher: own sections)' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  async getAssessments(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.getAssessments(tenantId, query, user);
   }
 
   @Post('assessments')
