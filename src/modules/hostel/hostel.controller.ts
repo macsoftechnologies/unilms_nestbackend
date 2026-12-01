@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Put,
+  Patch,
   Delete,
   Body,
   Param,
@@ -159,5 +160,69 @@ export class HostelController {
   async deleteOuting(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
     return this.hostelService.deleteOuting(tenantId, id);
+  }
+
+  // --- HOSTEL REQUESTS (Student -> Warden Desk) ---
+  @Get('my-requests')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'List hostel requests submitted by the signed-in student' })
+  async getMyRequests(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.hostelService.getMyRequests(tenantId, user.studentId);
+  }
+
+  @Post('requests')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Submit a new hostel accommodation request as the signed-in student' })
+  async createRequest(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Body() dto: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.hostelService.createHostelRequest(tenantId, user.studentId, dto);
+  }
+
+  @Patch('requests/:id/cancel')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Cancel a pending hostel request as the signed-in student' })
+  async cancelRequest(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.hostelService.cancelHostelRequest(tenantId, user.studentId, id);
+  }
+
+  @Get('requests')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List student hostel requests for Hostel Warden desk' })
+  async getRequests(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('programId') programId?: string,
+    @Query('cohortId') cohortId?: string,
+    @Query('sectionId') sectionId?: string,
+    @Query('status') status?: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.hostelService.getHostelRequests(tenantId, { programId, cohortId, sectionId, status });
+  }
+
+  @Patch('requests/:id/decide')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Approve (allot bed + create fee invoice) or reject a hostel request' })
+  async decideRequest(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { decision: string; roomId?: string; bedNumber?: string; rejectReason?: string },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.hostelService.decideHostelRequest(tenantId, user, id, dto);
   }
 }

@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 
@@ -398,5 +398,322 @@ export class HostelService {
       recordLabel: `Outing Pass deleted (#${id})`,
     });
     return deleted;
+  }
+
+  // --- HOSTEL REQUESTS (Student -> Warden Desk) ---
+  async getMyRequests(tenantId: string, studentId: string) {
+    return this.prisma.hostelRequest.findMany({
+      where: { tenantId, studentId },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createHostelRequest(
+    tenantId: string,
+    studentId: string,
+    dto: { hostelId?: string; preferredHostelId?: string; roomType?: string; fromDate?: string; preferences?: string; reason?: string },
+  ) {
+    const existingOpen = await this.prisma.hostelRequest.findFirst({
+      where: { tenantId, studentId, status: 'Pending' },
+      select: { id: true },
+    });
+    if (existingOpen) {
+      throw new BadRequestException('You already have a Pending hostel request.');
+    }
+
+    const activeAlloc = await this.prisma.hostelAllocation.findFirst({
+      where: { tenantId, studentId, status: { in: ['ACTIVE', 'Active'] } },
+      select: { id: true },
+    });
+    if (activeAlloc) {
+      throw new BadRequestException('You already have an active hostel room allocation.');
+    }
+
+    const fromDate = dto?.fromDate ? new Date(dto.fromDate) : new Date();
+    if (Number.isNaN(fromDate.getTime())) {
+      throw new BadRequestException('Invalid move-in date.');
+    }
+
+    const created = await this.prisma.hostelRequest.create({
+      data: {
+        tenantId,
+        studentId,
+        preferredHostelId: dto?.preferredHostelId || dto?.hostelId || null,
+        roomType: String(dto?.roomType || 'Double Sharing').trim(),
+        fromDate,
+        reason: dto?.reason || dto?.preferences ? String(dto?.reason || dto?.preferences).trim() : null,
+        status: 'Pending',
+      },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Hostel Requests',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Hostel Request (${created.roomType})`,
+    });
+
+    return created;
+  }
+
+  async cancelHostelRequest(tenantId: string, studentId: string, id: string) {
+    const res = await this.prisma.hostelRequest.updateMany({
+      where: { id, tenantId, studentId, status: 'Pending' },
+      data: { status: 'Cancelled' },
+    });
+    if (res.count === 0) {
+      const existing = await this.prisma.hostelRequest.findFirst({
+        where: { id, tenantId, studentId },
+        select: { id: true, status: true },
+      });
+      if (!existing) throw new NotFoundException('Hostel request not found.');
+      throw new BadRequestException(`Cannot cancel a hostel request that is already ${existing.status}.`);
+    }
+    return this.prisma.hostelRequest.findFirst({ where: { id, tenantId } });
+  }
+
+  async getHostelRequests(
+    tenantId: string,
+    query?: { programId?: string; cohortId?: string; sectionId?: string; status?: string },
+  ) {
+    const studentWhere: any = {};
+    if (query?.sectionId) studentWhere.sectionId = query.sectionId;
+    if (query?.cohortId) studentWhere.cohortId = query.cohortId;
+    if (query?.programId) studentWhere.programId = query.programId;
+
+    const where: any = { tenantId };
+    if (Object.keys(studentWhere).length > 0) where.student = studentWhere;
+    if (query?.status && query.status !== 'All') where.status = query.status;
+
+    const rows = await this.prisma.hostelRequest.findMany({
+      where,
+      include: {
+        student: {
+          select: {
+            id: true,
+            rollNumber: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+            programId: true,
+            cohortId: true,
+            sectionId: true,
+            program: { select: { id: true, name: true, code: true } },
+            cohort: { select: { id: true, name: true } },
+            section: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return rows.sort((a, b) => {
+      const aPend = a.status === 'Pending' ? 0 : 1;
+      const bPend = b.status === 'Pending' ? 0 : 1;
+      if (aPend !== bPend) return aPend - bPend;
+      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    });
+  }
+
+  async decideHostelRequest(
+    tenantId: string,
+    user: any,
+    id: string,
+    dto: { decision: string; roomId?: string; bedNumber?: string; rejectReason?: string },
+  ) {
+    const decision = String(dto?.decision || '').trim();
+    if (decision !== 'Approved' && decision !== 'Rejected') {
+      throw new BadRequestException('Decision must be Approved or Rejected.');
+    }
+    const rejectReason = String(dto?.rejectReason || '').trim();
+    if (decision === 'Rejected' && !rejectReason) {
+      throw new BadRequestException('Rejection reason is required.');
+    }
+
+    const req = await this.prisma.hostelRequest.findFirst({
+      where: { id, tenantId },
+      include: {
+        student: { select: { id: true, userId: true, rollNumber: true, firstName: true, lastName: true } },
+      },
+    });
+    if (!req) {
+      throw new NotFoundException('Hostel request not found.');
+    }
+    if (req.status !== 'Pending') {
+      throw new BadRequestException(`This hostel request is already ${req.status}.`);
+    }
+
+    const userId = user?.id || user?.userId || user?.sub;
+    const staff = userId
+      ? await this.prisma.staffProfile.findFirst({
+          where: { tenantId, userId },
+          select: { id: true, firstName: true, lastName: true },
+        })
+      : null;
+    const staffName = staff
+      ? `${staff.firstName} ${staff.lastName || ''}`.trim()
+      : user?.name || user?.email || 'Hostel Warden';
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.hostelRequest.updateMany({
+        where: { id, tenantId, status: 'Pending' },
+        data: {
+          status: decision,
+          decidedByStaffId: staff?.id || null,
+          decidedAt: new Date(),
+          decisionNote: decision === 'Rejected' ? rejectReason : null,
+        },
+      });
+      if (claim.count !== 1) {
+        throw new BadRequestException('This hostel request has already been decided or cancelled.');
+      }
+
+      let allocationId: string | null = null;
+      let invoiceId: string | null = null;
+      let roomLabel = '';
+
+      if (decision === 'Approved') {
+        const targetRoomId = dto?.roomId;
+        if (!targetRoomId) {
+          throw new BadRequestException('Please select a hostel room to allot.');
+        }
+
+        const room = await tx.hostelRoom.findFirst({
+          where: { id: targetRoomId, tenantId },
+          include: { hostel: { select: { id: true, name: true } } },
+        });
+        if (!room) {
+          throw new NotFoundException('Selected hostel room not found.');
+        }
+
+        const seatRes = await tx.$executeRaw`
+          UPDATE "hostel_rooms"
+          SET "occupied" = "occupied" + 1
+          WHERE "id" = ${room.id}::uuid AND "tenantId" = ${tenantId}::uuid AND "occupied" < "capacity"
+        `;
+        if (seatRes !== 1) {
+          throw new BadRequestException('Selected hostel room has no free beds available.');
+        }
+
+        await tx.hostelRoom.updateMany({
+          where: { id: room.id, occupied: { gte: room.capacity } },
+          data: { status: 'OCCUPIED' },
+        });
+
+        const activeAllocs = await tx.hostelAllocation.findMany({
+          where: { tenantId, roomId: room.id, status: { in: ['ACTIVE', 'Active'] } },
+          select: { bedNumber: true },
+        });
+        const takenBeds = new Set(
+          activeAllocs.map((a) => String(a.bedNumber || '').trim().toLowerCase()).filter(Boolean),
+        );
+        let bedNumber = String(dto?.bedNumber || '').trim();
+        if (bedNumber) {
+          if (takenBeds.has(bedNumber.toLowerCase())) {
+            throw new BadRequestException(`Bed "${bedNumber}" is already occupied in this room.`);
+          }
+        } else {
+          for (let i = 1; i <= room.capacity; i++) {
+            const candidate = `Bed-${i}`;
+            if (!takenBeds.has(candidate.toLowerCase())) {
+              bedNumber = candidate;
+              break;
+            }
+          }
+          if (!bedNumber) {
+            throw new BadRequestException('No free beds available in this room.');
+          }
+        }
+
+        const alloc = await tx.hostelAllocation.create({
+          data: {
+            tenantId,
+            studentId: req.studentId,
+            roomId: room.id,
+            bedNumber,
+            status: 'ACTIVE',
+          },
+        });
+        allocationId = alloc.id;
+        roomLabel = `${room.hostel?.name || 'Hostel'} Room ${room.roomNumber} (${bedNumber})`;
+
+        const fee = Number(room.monthlyFee ?? 0);
+        if (fee > 0) {
+          const invSeqRows = await tx.$queryRaw<Array<{ seq: bigint }>>`
+            SELECT nextval('invoice_number_seq')::bigint AS seq
+          `;
+          const invRawSeq = invSeqRows?.[0]?.seq;
+          if (!invRawSeq) {
+            throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
+          }
+          const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+          const inv = await tx.studentInvoice.create({
+            data: {
+              tenantId,
+              studentId: req.studentId,
+              invoiceNumber: invNum,
+              title: `Hostel Fee: ${roomLabel}`,
+              academicYear: '2026-2027',
+              semester: '1',
+              totalAmount: fee,
+              paidAmount: 0,
+              balanceAmount: fee,
+              dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+              status: 'PENDING',
+            },
+          });
+          invoiceId = inv.id;
+        }
+
+        await tx.hostelRequest.update({
+          where: { id },
+          data: {
+            allocationId,
+            invoiceId,
+          },
+        });
+      }
+
+      if (req.student.userId) {
+        await tx.notification.create({
+          data: {
+            tenantId,
+            userId: req.student.userId,
+            title:
+              decision === 'Approved'
+                ? 'Hostel Request Approved'
+                : 'Hostel Request Rejected',
+            message:
+              decision === 'Approved'
+                ? `Your hostel request has been approved. Allotted: ${roomLabel}.`
+                : `Your hostel request was rejected: ${rejectReason}`,
+            type: 'hostel',
+          },
+        });
+      }
+
+      return tx.hostelRequest.findFirst({
+        where: { id, tenantId },
+        include: {
+          student: { select: { id: true, rollNumber: true, firstName: true, lastName: true } },
+        },
+      });
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Hostel',
+      subModule: 'Hostel Requests',
+      action: decision === 'Approved' ? 'APPROVE' : 'REJECT',
+      recordId: id,
+      recordLabel: `${req.student.rollNumber} hostel request ${decision}`,
+      oldValue: 'Pending',
+      newValue: decision,
+      performedBy: staffName,
+    });
+
+    return updated;
   }
 }

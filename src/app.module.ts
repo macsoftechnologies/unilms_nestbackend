@@ -36,6 +36,8 @@ import { CbtModule } from './modules/cbt/cbt.module';
 import { ParentModule } from './modules/parent/parent.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { PlacementsModule } from './modules/placements/placements.module';
+import { FilesModule } from './modules/files/files.module';
+import { CareerModule } from './modules/career/career.module';
 
 @Module({
   imports: [
@@ -70,6 +72,8 @@ import { PlacementsModule } from './modules/placements/placements.module';
     ParentModule,
     NotificationsModule,
     PlacementsModule,
+    FilesModule,
+    CareerModule,
   ],
   controllers: [],
   providers: [

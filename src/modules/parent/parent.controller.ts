@@ -92,7 +92,8 @@ export class ParentController {
   }
 
   @Post('student/:id/fees/pay')
-  @ApiOperation({ summary: 'Initiate or record parent payment for student invoice' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Record fee payment (accounts/admin desk only)' })
   async payFee(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,

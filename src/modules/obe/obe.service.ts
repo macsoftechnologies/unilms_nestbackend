@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 
@@ -89,9 +89,80 @@ export class ObeService {
     @Optional() private readonly auditService?: AuditService,
   ) {}
 
-  async findCos(tenantId: string, subjectId?: string) {
+  private async getFacultyObeScope(tenantId: string, user?: any): Promise<{
+    programIds: string[];
+    subjectIds: string[];
+  } | null> {
+    if (!user) return null;
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    if (role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin)) {
+      return null;
+    }
+
+    const userId = user?.id || user?.userId || user?.sub;
+    const staff = await this.prisma.staffProfile.findFirst({
+      where: {
+        tenantId,
+        OR: [
+          ...(userId ? [{ userId }] : []),
+          ...(user?.staffId ? [{ id: user.staffId }] : []),
+          ...(user?.email ? [{ email: user.email }] : []),
+        ],
+      },
+      select: { id: true, departmentId: true },
+    });
+    if (!staff) return { programIds: [], subjectIds: [] };
+
+    const [allocs, hodDept] = await Promise.all([
+      this.prisma.facultySubjectAllocation.findMany({
+        where: { tenantId, staffId: staff.id },
+        select: {
+          subjectId: true,
+          cohort: { select: { programId: true } },
+        },
+      }),
+      this.prisma.department.findFirst({
+        where: { tenantId, headStaffId: staff.id },
+        select: { id: true },
+      }),
+    ]);
+
+    const deptIds = Array.from(new Set([staff.departmentId, hodDept?.id].filter(Boolean) as string[]));
+    const [deptPrograms, hodSubjects] = await Promise.all([
+      deptIds.length > 0
+        ? this.prisma.program.findMany({ where: { tenantId, departmentId: { in: deptIds } }, select: { id: true } })
+        : Promise.resolve([]),
+      hodDept?.id
+        ? this.prisma.subject.findMany({ where: { tenantId, departmentId: hodDept.id }, select: { id: true } })
+        : Promise.resolve([]),
+    ]);
+
+    const programIds = Array.from(
+      new Set([
+        ...deptPrograms.map((p) => p.id),
+        ...allocs.map((a) => a.cohort?.programId).filter(Boolean) as string[],
+      ]),
+    );
+    const subjectIds = Array.from(
+      new Set([
+        ...allocs.map((a) => a.subjectId),
+        ...hodSubjects.map((s) => s.id),
+      ]),
+    );
+    return { programIds, subjectIds };
+  }
+
+  async findCos(tenantId: string, subjectId?: string, user?: any) {
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && subjectId && !scope.subjectIds.includes(subjectId)) {
+      throw new ForbiddenException('You can only access Course Outcomes for your assigned subjects.');
+    }
     const where: any = { tenantId };
-    if (subjectId) where.subjectId = subjectId;
+    if (subjectId) {
+      where.subjectId = subjectId;
+    } else if (scope) {
+      where.subjectId = { in: scope.subjectIds };
+    }
 
     return this.prisma.courseOutcome.findMany({
       where,
@@ -108,9 +179,13 @@ export class ObeService {
     code: string;
     description: string;
     bloomLevel?: string;
-  }) {
+  }, user?: any) {
     if (!dto.subjectId || !dto.code || !dto.description) {
       throw new BadRequestException('Subject, CO code, and description are required.');
+    }
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && !scope.subjectIds.includes(dto.subjectId)) {
+      throw new ForbiddenException('You can only define Course Outcomes for your assigned subjects.');
     }
 
     const created = await this.prisma.courseOutcome.create({
@@ -134,7 +209,11 @@ export class ObeService {
     return created;
   }
 
-  async seedStandardPosForProgram(tenantId: string, programId: string, force: boolean = false) {
+  async seedStandardPosForProgram(tenantId: string, programId: string, force: boolean = false, user?: any) {
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && !scope.programIds.includes(programId)) {
+      throw new ForbiddenException('You can only manage Program Outcomes for your own programs.');
+    }
     const program = await this.prisma.program.findFirst({
       where: { id: programId, tenantId },
       include: { department: true },
@@ -169,16 +248,25 @@ export class ObeService {
     return { seeded: data.length, message: `${data.length} standard accredited outcomes provisioned for ${program.name}.` };
   }
 
-  async findPos(tenantId: string, programId?: string) {
+  async findPos(tenantId: string, programId?: string, user?: any) {
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && programId && !scope.programIds.includes(programId)) {
+      throw new ForbiddenException('You can only view Program Outcomes for your own programs.');
+    }
     let targetProgramId = programId;
 
     if (!targetProgramId) {
       const defaultProg = await this.prisma.program.findFirst({
-        where: { tenantId },
+        where: {
+          tenantId,
+          ...(scope ? { id: { in: scope.programIds } } : {}),
+        },
         orderBy: { code: 'asc' },
       });
       if (defaultProg) {
         targetProgramId = defaultProg.id;
+      } else if (scope) {
+        return [];
       }
     }
 
@@ -229,9 +317,13 @@ export class ObeService {
     code: string;
     title?: string;
     description: string;
-  }) {
+  }, user?: any) {
     if (!dto.programId || !dto.code) {
       throw new BadRequestException('Program and PO code are required.');
+    }
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && !scope.programIds.includes(dto.programId)) {
+      throw new ForbiddenException('You can only create Program Outcomes for your own programs.');
     }
 
     const created = await this.prisma.programOutcome.create({
@@ -259,11 +351,15 @@ export class ObeService {
     code?: string;
     title?: string;
     description?: string;
-  }) {
+  }, user?: any) {
     const existing = await this.prisma.programOutcome.findFirst({
       where: { id, tenantId },
     });
     if (!existing) throw new NotFoundException('Program outcome not found in this institution.');
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && !scope.programIds.includes(existing.programId)) {
+      throw new ForbiddenException('You can only update Program Outcomes for your own programs.');
+    }
 
     const updated = await this.prisma.programOutcome.update({
       where: { id },
@@ -288,11 +384,15 @@ export class ObeService {
     return updated;
   }
 
-  async deletePo(tenantId: string, id: string) {
+  async deletePo(tenantId: string, id: string, user?: any) {
     const existing = await this.prisma.programOutcome.findFirst({
       where: { id, tenantId },
     });
     if (!existing) throw new NotFoundException('Program outcome not found in this institution.');
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && !scope.programIds.includes(existing.programId)) {
+      throw new ForbiddenException('You can only delete Program Outcomes for your own programs.');
+    }
 
     await this.prisma.programOutcome.delete({ where: { id } });
     await this.auditService?.log({
@@ -307,7 +407,11 @@ export class ObeService {
     return { success: true, message: `Program outcome ${existing.code} deleted successfully.` };
   }
 
-  async findCoPoMatrix(tenantId: string, subjectId: string) {
+  async findCoPoMatrix(tenantId: string, subjectId: string, user?: any) {
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && !scope.subjectIds.includes(subjectId)) {
+      throw new ForbiddenException('You can only view CO-PO matrix for your assigned subjects.');
+    }
     const cos = await this.prisma.courseOutcome.findMany({
       where: { tenantId, subjectId },
       orderBy: { code: 'asc' },
@@ -332,7 +436,14 @@ export class ObeService {
     coId: string;
     poId: string;
     correlationLevel: number; // 1, 2, or 3
-  }) {
+  }, user?: any) {
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope) {
+      const co = await this.prisma.courseOutcome.findFirst({ where: { id: dto.coId, tenantId }, select: { subjectId: true } });
+      if (!co || !scope.subjectIds.includes(co.subjectId)) {
+        throw new ForbiddenException('You can only map Course Outcomes for your assigned subjects.');
+      }
+    }
     const level = Math.max(1, Math.min(3, parseInt(String(dto.correlationLevel), 10) || 2));
 
     const saved = await this.prisma.coPoMapping.upsert({
@@ -361,7 +472,11 @@ export class ObeService {
     return saved;
   }
 
-  async calculateAttainmentReport(tenantId: string, subjectId: string, academicYear: string) {
+  async calculateAttainmentReport(tenantId: string, subjectId: string, academicYear: string, user?: any) {
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && !scope.subjectIds.includes(subjectId)) {
+      throw new ForbiddenException('You can only view attainment reports for your assigned subjects.');
+    }
     const cos = await this.prisma.courseOutcome.findMany({
       where: { tenantId, subjectId },
       include: {

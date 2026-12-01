@@ -35,12 +35,16 @@ export class ModuleAccessGuard implements CanActivate {
     const role = String(req.user?.role || '').toUpperCase().replace(/-/g, '_');
     if (role === 'SUPER_ADMIN') return true;
 
-    const tenant = req.tenantAccess?.tenant;
+    const tenant = req.tenantAccess?.tenant || req.tenant;
     const meta = MODULE_LABELS[required];
-    if (tenant && meta && tenant[meta.flag] === false) {
+    const blocked =
+      required === 'lms'
+        ? !tenant || !meta || tenant[meta.flag] !== true
+        : Boolean(tenant && meta && tenant[meta.flag] === false);
+    if (blocked) {
       throw new ForbiddenException({
-        message: `The ${meta.label} module is not enabled for your institution's subscription. Please contact the platform administrator to upgrade.`,
-        error: 'MODULE_DISABLED',
+        message: `The ${meta?.label || required} module is not included in your institution's plan.`,
+        error: 'MODULE_NOT_IN_PLAN',
       });
     }
     return true;

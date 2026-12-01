@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 
@@ -486,5 +486,304 @@ export class TransportService {
       recordLabel: `Vehicle Log deleted: ${existing.expenseHead} (₹${existing.amount})`,
     });
     return deleted;
+  }
+
+  // ==========================================
+  // 6. STUDENT TRANSPORT REQUESTS (Student -> tr_subscriptions Desk)
+  // ==========================================
+  async getMyRequests(tenantId: string, studentId: string) {
+    return this.prisma.transportRequest.findMany({
+      where: { tenantId, studentId },
+      include: {
+        route: { select: { id: true, routeNumber: true, routeName: true, annualFee: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createTransportRequest(
+    tenantId: string,
+    studentId: string,
+    dto: { routeId: string; stopId?: string; academicYear?: string; reason?: string },
+  ) {
+    if (!dto?.routeId) {
+      throw new BadRequestException('Route is required.');
+    }
+    const route = await this.prisma.transportRoute.findFirst({
+      where: { id: dto.routeId, tenantId },
+      select: { id: true, routeNumber: true, routeName: true },
+    });
+    if (!route) throw new NotFoundException('Transport route not found.');
+
+    if (dto?.stopId) {
+      const stop = await this.prisma.transportStop.findFirst({
+        where: { id: dto.stopId, routeId: route.id, tenantId },
+        select: { id: true },
+      });
+      if (!stop) throw new BadRequestException('Selected stop does not belong to the chosen route.');
+    }
+
+    const existingOpen = await this.prisma.transportRequest.findFirst({
+      where: { tenantId, studentId, status: 'Pending' },
+      select: { id: true },
+    });
+    if (existingOpen) {
+      throw new BadRequestException('You already have a Pending transport pass request.');
+    }
+
+    const activeSub = await this.prisma.transportSubscription.findFirst({
+      where: { tenantId, studentId, status: { in: ['Active', 'ACTIVE'] } },
+      select: { id: true },
+    });
+    if (activeSub) {
+      throw new BadRequestException('You already have an active transport subscription.');
+    }
+
+    const created = await this.prisma.transportRequest.create({
+      data: {
+        tenantId,
+        studentId,
+        routeId: route.id,
+        stopId: dto?.stopId || null,
+        academicYear: String(dto?.academicYear || '2026-2027').trim(),
+        reason: dto?.reason ? String(dto.reason).trim() : null,
+        status: 'Pending',
+      },
+      include: {
+        route: { select: { id: true, routeNumber: true, routeName: true, annualFee: true } },
+      },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Transport Requests',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Transport Request: Route ${route.routeNumber} (${route.routeName})`,
+    });
+
+    return created;
+  }
+
+  async cancelTransportRequest(tenantId: string, studentId: string, id: string) {
+    const res = await this.prisma.transportRequest.updateMany({
+      where: { id, tenantId, studentId, status: 'Pending' },
+      data: { status: 'Cancelled' },
+    });
+    if (res.count === 0) {
+      const existing = await this.prisma.transportRequest.findFirst({
+        where: { id, tenantId, studentId },
+        select: { id: true, status: true },
+      });
+      if (!existing) throw new NotFoundException('Transport request not found.');
+      throw new BadRequestException(`Cannot cancel a transport request that is already ${existing.status}.`);
+    }
+    return this.prisma.transportRequest.findFirst({ where: { id, tenantId } });
+  }
+
+  async getTransportRequests(
+    tenantId: string,
+    query?: { programId?: string; cohortId?: string; sectionId?: string; status?: string },
+  ) {
+    const studentWhere: any = {};
+    if (query?.sectionId) studentWhere.sectionId = query.sectionId;
+    if (query?.cohortId) studentWhere.cohortId = query.cohortId;
+    if (query?.programId) studentWhere.programId = query.programId;
+
+    const where: any = { tenantId };
+    if (Object.keys(studentWhere).length > 0) where.student = studentWhere;
+    if (query?.status && query.status !== 'All') where.status = query.status;
+
+    const rows = await this.prisma.transportRequest.findMany({
+      where,
+      include: {
+        student: {
+          select: {
+            id: true,
+            rollNumber: true,
+            firstName: true,
+            lastName: true,
+            program: { select: { id: true, name: true } },
+            cohort: { select: { id: true, name: true } },
+            section: { select: { id: true, name: true } },
+          },
+        },
+        route: { select: { id: true, routeNumber: true, routeName: true, annualFee: true } },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return rows.sort((a, b) => {
+      const aPend = a.status === 'Pending' ? 0 : 1;
+      const bPend = b.status === 'Pending' ? 0 : 1;
+      if (aPend !== bPend) return aPend - bPend;
+      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    });
+  }
+
+  async decideTransportRequest(
+    tenantId: string,
+    user: any,
+    id: string,
+    dto: { decision: string; stopId?: string; rejectReason?: string },
+  ) {
+    const decision = String(dto?.decision || '').trim();
+    if (decision !== 'Approved' && decision !== 'Rejected') {
+      throw new BadRequestException('Decision must be Approved or Rejected.');
+    }
+    const rejectReason = String(dto?.rejectReason || '').trim();
+    if (decision === 'Rejected' && !rejectReason) {
+      throw new BadRequestException('Rejection reason is required.');
+    }
+
+    const req = await this.prisma.transportRequest.findFirst({
+      where: { id, tenantId },
+      include: {
+        student: { select: { id: true, userId: true, rollNumber: true, firstName: true, lastName: true } },
+        route: { select: { id: true, routeNumber: true, routeName: true, annualFee: true } },
+      },
+    });
+    if (!req) throw new NotFoundException('Transport request not found.');
+    if (req.status !== 'Pending') {
+      throw new BadRequestException(`This transport request is already ${req.status}.`);
+    }
+
+    const userId = user?.id || user?.userId || user?.sub;
+    const staff = userId
+      ? await this.prisma.staffProfile.findFirst({
+          where: { tenantId, userId },
+          select: { id: true, firstName: true, lastName: true },
+        })
+      : null;
+    const staffName = staff
+      ? `${staff.firstName} ${staff.lastName || ''}`.trim()
+      : user?.name || user?.email || 'Transport Desk';
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.transportRequest.updateMany({
+        where: { id, tenantId, status: 'Pending' },
+        data: {
+          status: decision,
+          decidedByStaffId: staff?.id || null,
+          decidedAt: new Date(),
+          decisionNote: decision === 'Rejected' ? rejectReason : null,
+        },
+      });
+      if (claim.count !== 1) {
+        throw new BadRequestException('This transport request has already been decided or cancelled.');
+      }
+
+      let passNumber: string | null = null;
+      if (decision === 'Approved') {
+        const targetStopId = dto?.stopId || req.stopId;
+        const stop = targetStopId
+          ? await tx.transportStop.findFirst({ where: { id: targetStopId, routeId: req.routeId, tenantId } })
+          : await tx.transportStop.findFirst({ where: { routeId: req.routeId, tenantId }, orderBy: { sequence: 'asc' } });
+        if (!stop) {
+          throw new BadRequestException('No bus stop configured for this route.');
+        }
+
+        const passSeqRows = await tx.$queryRaw<Array<{ seq: bigint }>>`
+          SELECT nextval('transport_pass_number_seq')::bigint AS seq
+        `;
+        const passRawSeq = passSeqRows?.[0]?.seq;
+        if (!passRawSeq) {
+          throw new InternalServerErrorException('Failed to generate transport pass number from sequence.');
+        }
+        const year = new Date().getUTCFullYear();
+        passNumber = `PASS-${year}-${String(Number(passRawSeq)).padStart(6, '0')}`;
+
+        const routeFee = Number(req.route?.annualFee ?? 0);
+        const fee = routeFee > 0 ? routeFee : Number(stop.stopFee ?? 0);
+
+        const sub = await tx.transportSubscription.create({
+          data: {
+            tenantId,
+            studentId: req.studentId,
+            routeId: req.routeId,
+            stopId: stop.id,
+            academicYear: req.academicYear || '2026-2027',
+            passNumber,
+            annualFee: fee,
+            feeStatus: fee > 0 ? 'Invoiced' : 'Free',
+            status: 'Active',
+          },
+        });
+
+        let invoiceId: string | null = null;
+        if (fee > 0) {
+          const invSeqRows = await tx.$queryRaw<Array<{ seq: bigint }>>`
+            SELECT nextval('invoice_number_seq')::bigint AS seq
+          `;
+          const invRawSeq = invSeqRows?.[0]?.seq;
+          if (!invRawSeq) {
+            throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
+          }
+          const invNum = `INV-${year}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+          const inv = await tx.studentInvoice.create({
+            data: {
+              tenantId,
+              studentId: req.studentId,
+              invoiceNumber: invNum,
+              title: `Transport Pass (${passNumber}): Route ${req.route?.routeNumber}`,
+              academicYear: req.academicYear || '2026-2027',
+              semester: '1',
+              totalAmount: fee,
+              paidAmount: 0,
+              balanceAmount: fee,
+              dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+              status: 'PENDING',
+            },
+          });
+          invoiceId = inv.id;
+        }
+
+        await tx.transportRequest.update({
+          where: { id },
+          data: { stopId: stop.id, subscriptionId: sub.id, invoiceId },
+        });
+      }
+
+      if (req.student.userId) {
+        await tx.notification.create({
+          data: {
+            tenantId,
+            userId: req.student.userId,
+            title:
+              decision === 'Approved'
+                ? `Transport Pass Approved (${passNumber})`
+                : 'Transport Request Rejected',
+            message:
+              decision === 'Approved'
+                ? `Your bus pass request for Route ${req.route?.routeNumber} is approved. Pass: ${passNumber}.`
+                : `Your transport request was rejected: ${rejectReason}`,
+            type: 'transport',
+          },
+        });
+      }
+
+      return tx.transportRequest.findFirst({
+        where: { id, tenantId },
+        include: {
+          student: { select: { id: true, rollNumber: true, firstName: true, lastName: true } },
+          route: { select: { id: true, routeNumber: true, routeName: true } },
+        },
+      });
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Transport',
+      subModule: 'Transport Requests',
+      action: decision === 'Approved' ? 'APPROVE' : 'REJECT',
+      recordId: id,
+      recordLabel: `${req.student.rollNumber} transport request ${decision}`,
+      oldValue: 'Pending',
+      newValue: decision,
+      performedBy: staffName,
+    });
+
+    return updated;
   }
 }

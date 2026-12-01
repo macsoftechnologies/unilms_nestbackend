@@ -30,6 +30,7 @@ coverage/
 
 # Scratch & Temporary DB
 scratch/
+uploads/
 *.sqlite
 *.sqlite3
 *.db

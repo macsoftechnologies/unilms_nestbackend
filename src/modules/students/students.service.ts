@@ -1,19 +1,61 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
 import { Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
 import { assertStudentCapacity } from '../../common/subscription/subscription.policy';
+import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
+import { FilesService } from '../files/files.service';
+import { generateCertificatePdfBuffer } from '../../common/helpers/simple-pdf.helper';
 
 @Injectable()
 export class StudentsService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly auditService?: AuditService,
+    @Optional() private readonly filesService?: FilesService,
   ) {}
 
-  async findAll(tenantId: string, query?: { search?: string; programId?: string; cohortId?: string; sectionId?: string; status?: string }) {
+  async findAll(
+    tenantId: string,
+    query?: { search?: string; programId?: string; cohortId?: string; sectionId?: string; status?: string },
+    user?: any,
+  ) {
     const where: any = { tenantId };
+
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const isAdmin = role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin);
+    if (!isAdmin && role === 'FACULTY') {
+      const userId = user?.id || user?.userId || user?.sub;
+      const staff = userId
+        ? await this.prisma.staffProfile.findFirst({
+            where: { tenantId, userId },
+            select: { id: true },
+          })
+        : null;
+      if (!staff) return [];
+
+      const hodDept = await this.prisma.department.findFirst({
+        where: { tenantId, headStaffId: staff.id },
+        select: { id: true },
+      });
+      if (hodDept) {
+        where.program = { departmentId: hodDept.id };
+      } else {
+        const allocs = await this.prisma.facultySubjectAllocation.findMany({
+          where: { tenantId, staffId: staff.id, sectionId: { not: null } },
+          select: { sectionId: true },
+        });
+        const allowedSectionIds = Array.from(new Set(allocs.map((a) => a.sectionId).filter(Boolean) as string[]));
+        if (allowedSectionIds.length === 0) return [];
+        if (query?.sectionId && query.sectionId !== 'ALL') {
+          if (!allowedSectionIds.includes(query.sectionId)) return [];
+          where.sectionId = query.sectionId;
+        } else {
+          where.sectionId = { in: allowedSectionIds };
+        }
+      }
+    }
 
     if (query?.programId && query.programId !== 'ALL') {
       where.programId = query.programId;
@@ -21,7 +63,7 @@ export class StudentsService {
     if (query?.cohortId && query.cohortId !== 'ALL') {
       where.cohortId = query.cohortId;
     }
-    if (query?.sectionId && query.sectionId !== 'ALL') {
+    if (query?.sectionId && query.sectionId !== 'ALL' && !where.sectionId) {
       where.sectionId = query.sectionId;
     }
     if (query?.status && query.status !== 'ALL') {
@@ -331,13 +373,56 @@ export class StudentsService {
     });
   }
 
-  async getCertificateRequests(tenantId: string, studentId?: string) {
-    return this.prisma.studentCertificateRequest.findMany({
-      where: {
-        tenantId,
-        ...(studentId ? { studentId } : {}),
+  async getCertificateRequests(
+    tenantId: string,
+    studentId?: string,
+    query?: { programId?: string; cohortId?: string; sectionId?: string; status?: string },
+  ) {
+    const where: any = { tenantId };
+    if (studentId) {
+      where.studentId = studentId;
+    } else {
+      const studentWhere: any = {};
+      if (query?.sectionId) studentWhere.sectionId = query.sectionId;
+      if (query?.cohortId) studentWhere.cohortId = query.cohortId;
+      if (query?.programId) studentWhere.programId = query.programId;
+      if (Object.keys(studentWhere).length > 0) {
+        where.student = studentWhere;
+      }
+      if (query?.status && query.status !== 'All') {
+        where.status = query.status;
+      }
+    }
+
+    const rows = await this.prisma.studentCertificateRequest.findMany({
+      where,
+      include: {
+        student: {
+          select: {
+            id: true,
+            rollNumber: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+            programId: true,
+            cohortId: true,
+            sectionId: true,
+            program: { select: { id: true, name: true, code: true } },
+            cohort: { select: { id: true, name: true } },
+            section: { select: { id: true, name: true } },
+          },
+        },
+        file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy: studentId ? { createdAt: 'desc' } : { createdAt: 'asc' },
+    });
+
+    if (studentId) return rows;
+    return rows.sort((a, b) => {
+      const aPend = a.status === 'Pending' ? 0 : 1;
+      const bPend = b.status === 'Pending' ? 0 : 1;
+      if (aPend !== bPend) return aPend - bPend;
+      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
     });
   }
 
@@ -347,18 +432,32 @@ export class StudentsService {
       throw new NotFoundException('Student profile not found within your institution.');
     }
 
-    if (!dto.certificateType && !dto.certificate_type) {
+    const certificateType = String(dto.certificateType || dto.certificate_type || '').trim();
+    if (!certificateType) {
       throw new BadRequestException('Certificate type is required.');
+    }
+
+    const existingOpen = await this.prisma.studentCertificateRequest.findFirst({
+      where: {
+        tenantId,
+        studentId: student.id,
+        certificateType,
+        status: 'Pending',
+      },
+      select: { id: true },
+    });
+    if (existingOpen) {
+      throw new BadRequestException(`You already have a Pending request for ${certificateType}.`);
     }
 
     const created = await this.prisma.studentCertificateRequest.create({
       data: {
         tenantId,
         studentId: student.id,
-        certificateType: dto.certificateType || dto.certificate_type,
-        reason: dto.reason || 'Official institutional verification',
+        certificateType,
+        reason: String(dto.reason || 'Official institutional verification').trim(),
         paymentStatus: dto.paymentStatus || dto.payment_status || 'Free',
-        status: 'Under Review',
+        status: 'Pending',
         downloadUrl: null,
       },
     });
@@ -371,6 +470,176 @@ export class StudentsService {
       recordLabel: `Certificate Request: ${created.certificateType} (${student.rollNumber})`,
     });
     return created;
+  }
+
+  async cancelCertificateRequest(tenantId: string, studentId: string, id: string) {
+    const res = await this.prisma.studentCertificateRequest.updateMany({
+      where: { id, tenantId, studentId, status: 'Pending' },
+      data: { status: 'Cancelled' },
+    });
+    if (res.count === 0) {
+      const existing = await this.prisma.studentCertificateRequest.findFirst({
+        where: { id, tenantId, studentId },
+        select: { id: true, status: true },
+      });
+      if (!existing) throw new NotFoundException('Certificate request not found.');
+      throw new BadRequestException(`Cannot cancel a request that is already ${existing.status}.`);
+    }
+    return this.prisma.studentCertificateRequest.findFirst({ where: { id, tenantId } });
+  }
+
+  async decideCertificateRequest(
+    tenantId: string,
+    user: any,
+    id: string,
+    dto: { decision: string; rejectReason?: string },
+  ) {
+    const decision = String(dto?.decision || '').trim();
+    if (decision !== 'Approved' && decision !== 'Rejected') {
+      throw new BadRequestException('Decision must be Approved or Rejected.');
+    }
+    const rejectReason = String(dto?.rejectReason || '').trim();
+    if (decision === 'Rejected' && !rejectReason) {
+      throw new BadRequestException('Rejection reason is required.');
+    }
+
+    const req = await this.prisma.studentCertificateRequest.findFirst({
+      where: { id, tenantId },
+      include: {
+        student: {
+          select: {
+            id: true,
+            userId: true,
+            rollNumber: true,
+            firstName: true,
+            lastName: true,
+            program: { select: { name: true } },
+            cohort: { select: { name: true } },
+            section: { select: { name: true } },
+          },
+        },
+        tenant: { select: { name: true } },
+      },
+    });
+    if (!req) {
+      throw new NotFoundException('Certificate request not found.');
+    }
+    if (req.status !== 'Pending') {
+      throw new BadRequestException(`This certificate request is already ${req.status}.`);
+    }
+
+    const userId = user?.id || user?.userId || user?.sub;
+    const staff = userId
+      ? await this.prisma.staffProfile.findFirst({
+          where: { tenantId, userId },
+          select: { id: true, firstName: true, lastName: true },
+        })
+      : null;
+    const staffName = staff
+      ? `${staff.firstName} ${staff.lastName || ''}`.trim()
+      : user?.name || user?.email || 'Registrar';
+
+    let certNumber: string | null = null;
+    let savedFileId: string | null = null;
+
+    if (decision === 'Approved') {
+      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`
+        SELECT nextval('certificate_number_seq')::bigint AS seq
+      `;
+      const rawSeq = seqRows?.[0]?.seq;
+      if (!rawSeq) {
+        throw new InternalServerErrorException('Failed to generate certificate number from sequence.');
+      }
+      const seqVal = Number(rawSeq);
+      const year = new Date().getUTCFullYear();
+      certNumber = `CERT-${year}-${String(seqVal).padStart(6, '0')}`;
+
+      if (!this.filesService) {
+        throw new BadRequestException('File storage service is unavailable.');
+      }
+
+      const studentName = `${req.student.firstName} ${req.student.lastName || ''}`.trim();
+      const pdfBuf = generateCertificatePdfBuffer({
+        institutionName: req.tenant?.name || 'University Campus',
+        certificateNumber: certNumber,
+        certificateType: req.certificateType,
+        studentName,
+        rollNumber: req.student.rollNumber,
+        programName: req.student.program?.name || 'Academic Program',
+        batchName: req.student.cohort?.name || null,
+        sectionName: req.student.section?.name || null,
+        purpose: req.reason,
+        issuedDate: new Date().toISOString().slice(0, 10),
+        issuedByName: staffName,
+      });
+
+      const savedFile = await this.filesService.saveGeneratedPdf(
+        tenantId,
+        userId,
+        `${certNumber}.pdf`,
+        pdfBuf,
+        'certificate',
+      );
+      savedFileId = savedFile.id;
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.studentCertificateRequest.updateMany({
+        where: { id, tenantId, status: 'Pending' },
+        data: {
+          status: decision,
+          certificateNumber: certNumber,
+          fileId: savedFileId,
+          downloadUrl: savedFileId ? `/files/${savedFileId}` : null,
+          issuedByStaffId: staff?.id || null,
+          issuedAt: new Date(),
+          rejectReason: decision === 'Rejected' ? rejectReason : null,
+        },
+      });
+      if (claim.count !== 1) {
+        throw new BadRequestException('This certificate request has already been decided or cancelled.');
+      }
+
+      if (req.student.userId) {
+        await tx.notification.create({
+          data: {
+            tenantId,
+            userId: req.student.userId,
+            title:
+              decision === 'Approved'
+                ? `Certificate Issued (${certNumber})`
+                : 'Certificate Request Rejected',
+            message:
+              decision === 'Approved'
+                ? `Your ${req.certificateType} (${certNumber}) has been issued and is ready for download.`
+                : `Your ${req.certificateType} request was rejected: ${rejectReason}`,
+            type: 'certificate',
+          },
+        });
+      }
+
+      return tx.studentCertificateRequest.findFirst({
+        where: { id, tenantId },
+        include: {
+          student: { select: { id: true, rollNumber: true, firstName: true, lastName: true } },
+          file: { select: { id: true, originalName: true } },
+        },
+      });
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Administration',
+      subModule: 'Certificates',
+      action: decision === 'Approved' ? 'APPROVE' : 'REJECT',
+      recordId: id,
+      recordLabel: `${req.certificateType} for ${req.student.rollNumber}: ${decision}${certNumber ? ` (${certNumber})` : ''}`,
+      oldValue: 'Pending',
+      newValue: decision,
+      performedBy: staffName,
+    });
+
+    return updated;
   }
 
   async getComplaints(tenantId: string, studentId?: string) {
@@ -523,19 +792,38 @@ export class StudentsService {
       throw new BadRequestException('Student ID is required to register for an exam.');
     }
 
-    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-    const hallTicketNumber = dto.hallTicketNumber || `HT-2026-REG-${randomSuffix}`;
+    const examId = dto.examId || null;
+    let exam: any = null;
+    if (examId) {
+      exam = await this.prisma.exam.findFirst({ where: { id: examId, tenantId } });
+      if (!exam) throw new NotFoundException('Selected examination cycle not found.');
+    }
 
+    const examName = String(dto.examName || dto.exam_name || exam?.title || 'Semester Examination').trim();
+    const existingOpen = await this.prisma.studentExamRegistration.findFirst({
+      where: {
+        tenantId,
+        studentId: targetStudentId,
+        ...(examId ? { examId } : { examName }),
+        status: { in: ['Pending', 'Approved'] },
+      },
+      select: { id: true, status: true },
+    });
+    if (existingOpen) {
+      throw new BadRequestException(`You already have a ${existingOpen.status} application for this exam.`);
+    }
+
+    const examFee = Number(exam?.examFee || 0);
     const created = await this.prisma.studentExamRegistration.create({
       data: {
         tenantId,
         studentId: targetStudentId,
-        examId: dto.examId || null,
-        examName: dto.examName || dto.exam_name || 'Semester Regular/Backlog Examination',
-        examType: dto.examType || dto.type || 'Regular Theory & Practical',
-        hallTicketNumber,
-        feeStatus: dto.feeStatus || dto.fee_status || 'Paid',
-        status: 'Approved',
+        examId,
+        examName,
+        examType: dto.examType || dto.type || exam?.examType || 'Regular Theory & Practical',
+        hallTicketNumber: null,
+        feeStatus: examFee > 0 ? 'Pending' : 'Free',
+        status: 'Pending',
       },
     });
     await this.auditService?.log({
@@ -544,9 +832,25 @@ export class StudentsService {
       subModule: 'Exam Registration',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Exam Registration: ${created.examName} (${created.hallTicketNumber})`,
+      recordLabel: `Exam Application: ${created.examName} (Pending)`,
     });
     return created;
+  }
+
+  async cancelExamRegistration(tenantId: string, studentId: string, id: string) {
+    const res = await this.prisma.studentExamRegistration.updateMany({
+      where: { id, tenantId, studentId, status: 'Pending' },
+      data: { status: 'Cancelled' },
+    });
+    if (res.count === 0) {
+      const existing = await this.prisma.studentExamRegistration.findFirst({
+        where: { id, tenantId, studentId },
+        select: { id: true, status: true },
+      });
+      if (!existing) throw new NotFoundException('Exam application not found.');
+      throw new BadRequestException(`Cannot cancel an exam application that is already ${existing.status}.`);
+    }
+    return this.prisma.studentExamRegistration.findFirst({ where: { id, tenantId } });
   }
 
   async getSelfServiceSummary(tenantId: string, studentId?: string) {
@@ -627,5 +931,278 @@ export class StudentsService {
       registrarSignature: 'Academic Registrar',
       status: 'VERIFIED & ACTIVE',
     };
+  }
+
+  async getMyAssignments(tenantId: string, studentId: string) {
+    const { student, subjects, setupIssue } = await getStudentCurrentSubjects(this.prisma, tenantId, studentId);
+    if (!student || setupIssue || subjects.length === 0) {
+      return { assignments: [], subjects, setupIssue };
+    }
+
+    const subjectIds = subjects.map((s) => s.id);
+    const sectionOrCohortFilter: any[] = [];
+    if (student.sectionId) {
+      sectionOrCohortFilter.push({ sectionId: student.sectionId });
+    }
+    if (student.cohortId) {
+      sectionOrCohortFilter.push({ sectionId: null, cohortId: student.cohortId });
+    }
+    if (sectionOrCohortFilter.length === 0) {
+      return { assignments: [], subjects, setupIssue: 'Student is not assigned to a batch or section.' };
+    }
+
+    const assessments = await this.prisma.continuousAssessment.findMany({
+      where: {
+        tenantId,
+        kind: 'ASSIGNMENT',
+        status: 'ACTIVE',
+        subjectId: { in: subjectIds },
+        OR: sectionOrCohortFilter,
+      },
+      include: {
+        subject: { select: { id: true, code: true, name: true } },
+        section: { select: { id: true, name: true } },
+        cohort: { select: { id: true, name: true } },
+        submissions: {
+          where: { studentId },
+          include: {
+            file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+          },
+        },
+      },
+      orderBy: [{ dueAt: 'asc' }, { createdAt: 'desc' }],
+    });
+
+    const assignments = assessments.map((a) => {
+      const sub = a.submissions[0] || null;
+      return {
+        id: a.id,
+        name: a.name,
+        description: a.description,
+        subjectId: a.subjectId,
+        subject: a.subject,
+        cohort: a.cohort,
+        section: a.section,
+        cohortName: a.cohortName,
+        maxMarks: Number(a.maxMarks),
+        dueAt: a.dueAt,
+        allowLateSubmission: a.allowLateSubmission,
+        submissionType: a.submissionType,
+        submission: sub
+          ? {
+              id: sub.id,
+              status: sub.status,
+              isLate: sub.isLate,
+              text: sub.text,
+              file: sub.file,
+              submittedAt: sub.submittedAt,
+              score: sub.score !== null && sub.score !== undefined ? Number(sub.score) : null,
+              feedback: sub.feedback,
+              gradedAt: sub.gradedAt,
+            }
+          : null,
+      };
+    });
+
+    return { assignments, subjects, setupIssue: null };
+  }
+
+  async getMyMaterials(tenantId: string, studentId: string) {
+    const { student, subjects, setupIssue } = await getStudentCurrentSubjects(this.prisma, tenantId, studentId);
+    if (!student || setupIssue || subjects.length === 0) {
+      return { materials: [], subjects, setupIssue };
+    }
+
+    const subjectIds = subjects.map((s) => s.id);
+    const scopeFilter: any[] = [{ sectionId: null, cohortId: null }];
+    if (student.cohortId) {
+      scopeFilter.push({ sectionId: null, cohortId: student.cohortId });
+    }
+    if (student.sectionId) {
+      scopeFilter.push({ sectionId: student.sectionId });
+    }
+
+    const materials = await this.prisma.studyMaterial.findMany({
+      where: {
+        tenantId,
+        status: { equals: 'active', mode: 'insensitive' },
+        subjectId: { in: subjectIds },
+        OR: scopeFilter,
+      },
+      include: {
+        subject: { select: { id: true, code: true, name: true } },
+        cohort: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+        file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return { materials, subjects, setupIssue: null };
+  }
+
+  // ========================================================
+  // STUDENT LEAVE REQUESTS
+  // ========================================================
+  private parseUtcDateOnly(raw: string, fieldName: string): Date {
+    const str = String(raw || '').trim();
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(str);
+    if (m) {
+      return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    }
+    const d = new Date(str);
+    if (Number.isNaN(d.getTime())) {
+      throw new BadRequestException(`Invalid ${fieldName}.`);
+    }
+    return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  }
+
+  async getMyLeaves(tenantId: string, studentId: string) {
+    return this.prisma.studentLeaveRequest.findMany({
+      where: { tenantId, studentId },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createLeaveRequest(
+    tenantId: string,
+    studentId: string,
+    userId: string | undefined,
+    dto: { fromDate: string; toDate: string; reason: string; sessions?: string; leaveType?: string; attachmentFileId?: string },
+  ) {
+    const reason = String(dto?.reason || '').trim();
+    if (!reason) {
+      throw new BadRequestException('Leave reason is required.');
+    }
+    const fromDate = this.parseUtcDateOnly(dto?.fromDate, 'fromDate');
+    const toDate = this.parseUtcDateOnly(dto?.toDate, 'toDate');
+    if (toDate < fromDate) {
+      throw new BadRequestException('To date must be on or after From date.');
+    }
+
+    const overlap = await this.prisma.studentLeaveRequest.findFirst({
+      where: {
+        tenantId,
+        studentId,
+        status: { in: ['Pending', 'Approved'] },
+        fromDate: { lte: toDate },
+        toDate: { gte: fromDate },
+      },
+      select: { id: true, status: true, fromDate: true, toDate: true },
+    });
+    if (overlap) {
+      throw new BadRequestException(
+        `You already have a ${overlap.status} leave request overlapping these dates.`,
+      );
+    }
+
+    if (dto?.attachmentFileId) {
+      const file = await this.prisma.storedFile.findFirst({
+        where: { id: dto.attachmentFileId, tenantId },
+        select: { id: true, uploadedByUserId: true },
+      });
+      if (!file || (userId && file.uploadedByUserId && file.uploadedByUserId !== userId)) {
+        throw new BadRequestException('Invalid attachment file.');
+      }
+    }
+
+    const stu = await this.prisma.studentProfile.findFirst({
+      where: { id: studentId, tenantId },
+      select: { sectionId: true },
+    });
+
+    const created = await this.prisma.studentLeaveRequest.create({
+      data: {
+        tenantId,
+        studentId,
+        sectionId: stu?.sectionId || null,
+        sessions: String(dto?.sessions || dto?.leaveType || 'FULL').trim().slice(0, 30) || 'FULL',
+        fromDate,
+        toDate,
+        reason,
+        attachmentFileId: dto?.attachmentFileId || null,
+        status: 'Pending',
+      },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Student Self Service',
+      subModule: 'Student Leave',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `Leave Request (${created.sessions}): ${fromDate.toISOString().slice(0, 10)} to ${toDate.toISOString().slice(0, 10)}`,
+    });
+
+    return created;
+  }
+
+  async cancelLeaveRequest(tenantId: string, studentId: string, leaveId: string) {
+    const res = await this.prisma.studentLeaveRequest.updateMany({
+      where: { id: leaveId, tenantId, studentId, status: 'Pending' },
+      data: { status: 'Cancelled' },
+    });
+    if (res.count === 0) {
+      const existing = await this.prisma.studentLeaveRequest.findFirst({
+        where: { id: leaveId, tenantId, studentId },
+        select: { id: true, status: true },
+      });
+      if (!existing) throw new NotFoundException('Leave request not found.');
+      throw new BadRequestException(`Cannot cancel a leave request that is already ${existing.status}.`);
+    }
+    return this.prisma.studentLeaveRequest.findFirst({ where: { id: leaveId, tenantId } });
+  }
+
+  // ========================================================
+  // STUDENT TEACHERS (FOR FEEDBACK)
+  // ========================================================
+  async getMyTeachers(tenantId: string, studentId: string) {
+    const { student, subjects, setupIssue } = await getStudentCurrentSubjects(this.prisma, tenantId, studentId);
+    if (!student || setupIssue || subjects.length === 0 || !student.sectionId) {
+      return { teachers: [], setupIssue: setupIssue || (!student?.sectionId ? 'Student section not assigned.' : null) };
+    }
+
+    const allocs = await this.prisma.facultySubjectAllocation.findMany({
+      where: {
+        tenantId,
+        sectionId: student.sectionId,
+        subjectId: { in: subjects.map((s) => s.id) },
+      },
+      include: {
+        staff: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+            designation: true,
+            department: { select: { id: true, name: true } },
+          },
+        },
+        subject: { select: { id: true, code: true, name: true } },
+      },
+    });
+
+    const seen = new Set<string>();
+    const teachers: any[] = [];
+    for (const a of allocs) {
+      if (!a.staff || !a.subject) continue;
+      const key = `${a.staffId}:${a.subjectId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      teachers.push({
+        allocationId: a.id,
+        staffId: a.staff.id,
+        facultyName: `${a.staff.firstName} ${a.staff.lastName || ''}`.trim(),
+        email: a.staff.email || null,
+        designation: a.staff.designation || 'Faculty',
+        departmentName: a.staff.department?.name || 'Not set',
+        subjectId: a.subject.id,
+        subjectCode: a.subject.code,
+        subjectName: a.subject.name,
+      });
+    }
+
+    return { teachers, setupIssue: null };
   }
 }

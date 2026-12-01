@@ -168,6 +168,15 @@ export class FacultyController {
     @Query('cohortName') cohortName?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const isAdmin = role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin);
+    if (!isAdmin) {
+      const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
+      if (privs.isHOD && privs.departmentId) {
+        return this.facultyService.findSessions(tenantId, { departmentId: privs.departmentId, subjectId, cohortName });
+      }
+      return this.facultyService.findSessions(tenantId, { staffId: privs.staffId || user?.staffId || 'NONE', subjectId, cohortName });
+    }
     return this.facultyService.findSessions(tenantId, { staffId, subjectId, cohortName });
   }
 
@@ -204,7 +213,7 @@ export class FacultyController {
   @ApiOperation({ summary: 'Create continuous assessment' })
   async createAssessment(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.createAssessment(tenantId, dto);
+    return this.facultyService.createAssessment(tenantId, dto, user);
   }
 
   @Get('assessments/:id/marks')
@@ -226,7 +235,7 @@ export class FacultyController {
     @Body() body: { marks: any[] },
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.saveAssessmentMarks(tenantId, id, body.marks || []);
+    return this.facultyService.saveAssessmentMarks(tenantId, id, body.marks || [], user);
   }
 
   @Delete('assessments/:id')
@@ -234,7 +243,7 @@ export class FacultyController {
   @ApiOperation({ summary: 'Delete continuous assessment' })
   async deleteAssessment(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.deleteAssessment(tenantId, id);
+    return this.facultyService.deleteAssessment(tenantId, id, user);
   }
 
   // --- 5. Lesson Plans / Syllabus Delivery ---
@@ -287,6 +296,7 @@ export class FacultyController {
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Query('cohortName') cohortName?: string,
+    @Query('sectionId') sectionId?: string,
     @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
@@ -294,10 +304,17 @@ export class FacultyController {
     if (role === 'FACULTY') {
       const privs = await this.facultyService.getPrivileges(tenantId, user?.email || user?.staffId || user?.sub);
       if (scope === 'class_teacher' || !privs.isHOD) {
-        return this.facultyService.getCohortDefaulters(tenantId, cohortName, privs.assignedSections, true);
+        return this.facultyService.getCohortDefaulters(
+          tenantId,
+          cohortName,
+          privs.assignedSections,
+          true,
+          privs.assignedSectionIds,
+          sectionId,
+        );
       }
     }
-    return this.facultyService.getCohortDefaulters(tenantId, cohortName);
+    return this.facultyService.getCohortDefaulters(tenantId, cohortName, undefined, false, undefined, sectionId);
   }
 
   // --- 7. Faculty Timetable ---
@@ -355,16 +372,16 @@ export class FacultyController {
   }
 
   @Patch('leaves/:id/status')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
   @ApiOperation({ summary: 'Update leave status (Approve / Reject)' })
   async updateLeaveStatus(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Param('id') id: string,
-    @Body() body: { status: string; approvedBy?: string },
+    @Body() body: { status: string },
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.updateLeaveStatus(tenantId, id, body.status, body.approvedBy);
+    return this.facultyService.updateLeaveStatus(tenantId, id, body.status, user);
   }
 
   @Delete('leaves/:id')
@@ -373,6 +390,47 @@ export class FacultyController {
   async deleteLeave(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
     return this.facultyService.deleteLeave(tenantId, id);
+  }
+
+  // --- 8B. Student Leave Requests (Class Teacher / HOD Desk) ---
+  @Get('student-leaves')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'List student leave requests scoped to Class Teacher sections or HOD department' })
+  async getStudentLeaves(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('programId') programId?: string,
+    @Query('cohortId') cohortId?: string,
+    @Query('sectionId') sectionId?: string,
+    @Query('status') status?: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.facultyService.getStudentLeaves(tenantId, user, { programId, cohortId, sectionId, status });
+  }
+
+  @Get('student-leaves/on-date')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'List student IDs with approved leave on a given date for attendance roll' })
+  async getApprovedStudentLeavesOnDate(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('date') date?: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.facultyService.getApprovedStudentLeavesForDate(tenantId, date);
+  }
+
+  @Patch('student-leaves/:id/decide')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Approve or reject a student leave request (Class Teacher / HOD / Admin)' })
+  async decideStudentLeave(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { decision: string; rejectReason?: string },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.facultyService.decideStudentLeave(tenantId, user, id, dto);
   }
 
   // --- 9. Faculty Profiles Directory ---

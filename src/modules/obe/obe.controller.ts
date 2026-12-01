@@ -33,27 +33,27 @@ export class ObeController {
   @Get('cos')
   @ApiOperation({ summary: 'List Course Outcomes (COs)' })
   async findCos(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query('subjectId') subjectId?: string) {
-    return this.obeService.findCos(this.getTenantId(tenant, user), subjectId);
+    return this.obeService.findCos(this.getTenantId(tenant, user), subjectId, user);
   }
 
   @Post('cos')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Define new Course Outcome' })
   async createCo(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
-    return this.obeService.createCo(this.getTenantId(tenant, user), dto);
+    return this.obeService.createCo(this.getTenantId(tenant, user), dto, user);
   }
 
   @Get('pos')
   @ApiOperation({ summary: 'List Program Outcomes (POs/PSOs)' })
   async findPos(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query('programId') programId?: string) {
-    return this.obeService.findPos(this.getTenantId(tenant, user), programId);
+    return this.obeService.findPos(this.getTenantId(tenant, user), programId, user);
   }
 
   @Post('pos')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Define new Program Outcome' })
   async createPo(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
-    return this.obeService.createPo(this.getTenantId(tenant, user), dto);
+    return this.obeService.createPo(this.getTenantId(tenant, user), dto, user);
   }
 
   @Put('pos/:id')
@@ -65,7 +65,7 @@ export class ObeController {
     @Param('id') id: string,
     @Body() dto: any,
   ) {
-    return this.obeService.updatePo(this.getTenantId(tenant, user), id, dto);
+    return this.obeService.updatePo(this.getTenantId(tenant, user), id, dto, user);
   }
 
   @Delete('pos/:id')
@@ -76,7 +76,7 @@ export class ObeController {
     @CurrentUser() user: any,
     @Param('id') id: string,
   ) {
-    return this.obeService.deletePo(this.getTenantId(tenant, user), id);
+    return this.obeService.deletePo(this.getTenantId(tenant, user), id, user);
   }
 
   @Post('pos/seed/:programId')
@@ -92,20 +92,21 @@ export class ObeController {
       this.getTenantId(tenant, user),
       programId,
       force === 'true' || force === '1',
+      user,
     );
   }
 
   @Get('matrix/:subjectId')
   @ApiOperation({ summary: 'Get CO-PO Articulation Matrix for a course' })
   async findMatrix(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('subjectId') subjectId: string) {
-    return this.obeService.findCoPoMatrix(this.getTenantId(tenant, user), subjectId);
+    return this.obeService.findCoPoMatrix(this.getTenantId(tenant, user), subjectId, user);
   }
 
   @Post('matrix/mapping')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Save CO-PO Correlation Mapping (1=Low, 2=Med, 3=High)' })
   async saveMapping(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
-    return this.obeService.saveCoPoMapping(this.getTenantId(tenant, user), dto);
+    return this.obeService.saveCoPoMapping(this.getTenantId(tenant, user), dto, user);
   }
 
   @Get('attainment-report')
@@ -120,6 +121,7 @@ export class ObeController {
       this.getTenantId(tenant, user),
       subjectId,
       academicYear || '2026-2027',
+      user,
     );
   }
 }

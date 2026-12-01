@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Put,
+  Patch,
   Delete,
   Body,
   Param,
@@ -146,14 +147,10 @@ export class TransportController {
   }
 
   @Post('subscriptions')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STUDENT')
-  @ApiOperation({ summary: 'Subscribe student to bus route and generate pass' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Subscribe student to bus route and generate pass (Staff/Admin only)' })
   async createSubscription(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    const role = (user.role || '').toUpperCase();
-    if (role === 'STUDENT') {
-      dto.studentId = user.studentId || dto.studentId;
-    }
     return this.transportService.createSubscription(tenantId, dto);
   }
 
@@ -206,5 +203,63 @@ export class TransportController {
   async deleteLog(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
     return this.transportService.deleteLog(tenantId, id);
+  }
+
+  // ==========================================
+  // 6. STUDENT TRANSPORT REQUESTS (Student -> tr_subscriptions Desk)
+  // ==========================================
+  @Get('my-requests')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'List transport pass requests submitted by the signed-in student' })
+  async getMyRequests(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return this.transportService.getMyRequests(tenantId, user.studentId);
+  }
+
+  @Post('requests')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Submit a new transport pass request as the signed-in student' })
+  async createRequest(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return this.transportService.createTransportRequest(tenantId, user.studentId, dto);
+  }
+
+  @Patch('requests/:id/cancel')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Cancel a pending transport request as the signed-in student' })
+  async cancelRequest(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return this.transportService.cancelTransportRequest(tenantId, user.studentId, id);
+  }
+
+  @Get('requests')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List student transport requests for Transport desk' })
+  async getRequests(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('programId') programId?: string,
+    @Query('cohortId') cohortId?: string,
+    @Query('sectionId') sectionId?: string,
+    @Query('status') status?: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.transportService.getTransportRequests(tenantId, { programId, cohortId, sectionId, status });
+  }
+
+  @Patch('requests/:id/decide')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Approve (issue pass + invoice from route fee) or reject a transport request' })
+  async decideRequest(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { decision: string; stopId?: string; rejectReason?: string },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.transportService.decideTransportRequest(tenantId, user, id, dto);
   }
 }

@@ -388,7 +388,8 @@ export class AcademicsController {
 
   // --- STUDY MATERIALS ---
   @Get('materials')
-  @ApiOperation({ summary: 'List study materials' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'List study materials (staff/faculty only)' })
   async getStudyMaterials(@CurrentTenant() tenant: Tenant, @Query() query: any) {
     const tenantId = this.getTenantId(tenant);
     return this.academicsService.getStudyMaterials(tenantId, query);
@@ -397,25 +398,25 @@ export class AcademicsController {
   @Post('materials')
   @ApiOperation({ summary: 'Create study material' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
-  async createStudyMaterial(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
-    const tenantId = this.getTenantId(tenant);
-    return this.academicsService.createStudyMaterial(tenantId, dto);
+  async createStudyMaterial(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.createStudyMaterial(tenantId, dto, user);
   }
 
   @Delete('materials/:id')
   @ApiOperation({ summary: 'Delete study material' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
-  async deleteStudyMaterial(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
-    const tenantId = this.getTenantId(tenant);
-    return this.academicsService.deleteStudyMaterial(tenantId, id);
+  async deleteStudyMaterial(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.deleteStudyMaterial(tenantId, id, user);
   }
 
   @Patch('materials/:id')
   @ApiOperation({ summary: 'Update study material' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
-  async updateStudyMaterial(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
-    const tenantId = this.getTenantId(tenant);
-    return this.academicsService.updateStudyMaterial(tenantId, id, dto);
+  async updateStudyMaterial(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.updateStudyMaterial(tenantId, id, dto, user);
   }
 
   // --- ASSIGNMENTS & CONTINUOUS ASSESSMENTS ---
@@ -429,9 +430,9 @@ export class AcademicsController {
   @Post('assessments')
   @ApiOperation({ summary: 'Create course assignment / continuous assessment' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
-  async createAssessment(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
-    const tenantId = this.getTenantId(tenant);
-    return this.academicsService.createAssessment(tenantId, dto);
+  async createAssessment(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.createAssessment(tenantId, dto, user);
   }
 
   @Patch('assessments/:id')
@@ -439,19 +440,20 @@ export class AcademicsController {
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   async updateAssessment(
     @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
     @Param('id') id: string,
     @Body() dto: any,
   ) {
-    const tenantId = this.getTenantId(tenant);
-    return this.academicsService.updateAssessment(tenantId, id, dto);
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.updateAssessment(tenantId, id, dto, user);
   }
 
   @Delete('assessments/:id')
   @ApiOperation({ summary: 'Delete course assignment' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
-  async deleteAssessment(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
-    const tenantId = this.getTenantId(tenant);
-    return this.academicsService.deleteAssessment(tenantId, id);
+  async deleteAssessment(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.deleteAssessment(tenantId, id, user);
   }
 
   @Get('assessments/:id/marks')
@@ -477,34 +479,60 @@ export class AcademicsController {
     @Body() dto: { marks: any[] },
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.academicsService.saveAssessmentMarks(tenantId, id, dto.marks || []);
+    return this.academicsService.saveAssessmentMarks(tenantId, id, dto.marks || [], user);
+  }
+
+  @Get('assessments/:id/submissions')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'List all section students and their submission status for an assignment' })
+  async getAssessmentSubmissions(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.getAssessmentSubmissions(tenantId, id, user);
+  }
+
+  @Patch('submissions/:id/grade')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Grade a student assignment submission (owning faculty only)' })
+  async gradeSubmission(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { score: number; feedback?: string },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.gradeSubmission(tenantId, id, dto, user);
   }
 
   @Post('assessments/:id/submit')
   @ApiOperation({ summary: 'Submit student assignment deliverable or essay' })
-  @Roles('STUDENT', 'CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @Roles('STUDENT')
   async submitAssessment(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Param('id') id: string,
-    @Body() dto: { essayText?: string; fileName?: string; remarks?: string; score?: number },
+    @Body() dto: { text?: string; essayText?: string; fileId?: string },
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const studentId = user?.studentId || user?.id;
+    const studentId = user?.studentId;
     if (!studentId) throw new UnauthorizedException('Student profile required for submission.');
-    return this.academicsService.submitAssessment(tenantId, id, studentId, dto, user?.role);
+    return this.academicsService.submitAssessment(tenantId, id, studentId, dto, user);
   }
 
   @Get('assessments/:id/my-submission')
   @ApiOperation({ summary: 'Get current student submission for an assessment' })
-  @Roles('STUDENT', 'CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @Roles('STUDENT')
   async getMySubmission(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Param('id') id: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const studentId = user?.studentId || user?.id || 'demo-student';
+    const studentId = user?.studentId;
+    if (!studentId) throw new UnauthorizedException('Student profile required.');
     return this.academicsService.getStudentSubmission(tenantId, id, studentId);
   }
 }

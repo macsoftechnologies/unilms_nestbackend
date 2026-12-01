@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RedisService } from '../../common/redis/redis.service';
 import { AuditService } from '../../common/audit/audit.service';
@@ -19,7 +19,12 @@ export class LmsService {
       return cached;
     }
 
-    const where: any = { tenantId };
+    const where: any = {
+      OR: [
+        { tenantId },
+        { licenses: { some: { tenantId, status: 'Active' } } },
+      ],
+    };
     if (query?.category && query.category !== 'all') where.category = query.category;
     if (query?.isPublished !== undefined) where.isPublished = query.isPublished;
     if (query?.search) {
@@ -60,7 +65,13 @@ export class LmsService {
     }
 
     const course = await this.prisma.lmsCourse.findFirst({
-      where: { id, tenantId },
+      where: {
+        id,
+        OR: [
+          { tenantId },
+          { licenses: { some: { tenantId, status: 'Active' } } },
+        ],
+      },
       include: {
         instructor: true,
         modules: {
@@ -206,6 +217,7 @@ export class LmsService {
         videoUrl: data.videoUrl || null,
         durationMinutes: Number(data.durationMinutes) || 10,
         textContent: data.textContent || null,
+        quizJson: data.quizJson ?? null,
         order: data.order || count + 1,
       },
     });
@@ -224,8 +236,30 @@ export class LmsService {
     return lesson;
   }
 
-  // 2. ENROLLMENTS & STUDENT PROGRESS
+  // 2. ENROLLMENTS & SERVER-CALCULATED LESSON PROGRESS
   async enrollCourse(tenantId: string, courseId: string, studentId: string) {
+    const student = await this.prisma.studentProfile.findFirst({
+      where: { id: studentId, tenantId },
+      select: { id: true },
+    });
+    if (!student) {
+      throw new NotFoundException('Student not found in this institution.');
+    }
+
+    const course = await this.prisma.lmsCourse.findFirst({
+      where: {
+        id: courseId,
+        OR: [
+          { tenantId },
+          { licenses: { some: { tenantId, status: 'Active' } } },
+        ],
+      },
+      select: { id: true, title: true },
+    });
+    if (!course) {
+      throw new ForbiddenException('Course is not available or licensed for your institution.');
+    }
+
     const enrollment = await this.prisma.lmsCourseEnrollment.upsert({
       where: {
         tenantId_courseId_studentId: {
@@ -258,47 +292,148 @@ export class LmsService {
   }
 
   async getMyCourses(tenantId: string, studentId: string) {
-    return this.prisma.lmsCourseEnrollment.findMany({
-      where: { tenantId, studentId },
+    const [enrollments, progressRows] = await Promise.all([
+      this.prisma.lmsCourseEnrollment.findMany({
+        where: { tenantId, studentId },
+        include: {
+          course: {
+            include: {
+              instructor: true,
+              modules: {
+                include: { lessons: { orderBy: { order: 'asc' } } },
+                orderBy: { order: 'asc' },
+              },
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.lmsLessonProgress.findMany({
+        where: { tenantId, studentId },
+        select: { lessonId: true, secondsWatched: true, lastPositionSeconds: true, completedAt: true },
+      }),
+    ]);
+
+    const progMap = new Map(progressRows.map((p) => [p.lessonId, p]));
+    return enrollments.map((e) => ({
+      ...e,
+      lessonProgress: (e.course?.modules || []).flatMap((m) =>
+        (m.lessons || []).map((l) => progMap.get(l.id)).filter(Boolean),
+      ),
+    }));
+  }
+
+  async recordLessonProgress(
+    tenantId: string,
+    studentId: string,
+    lessonId: string,
+    dto: { deltaSeconds?: number; positionSeconds?: number },
+  ) {
+    const lesson = await this.prisma.lmsCourseLesson.findFirst({
+      where: { id: lessonId },
       include: {
-        course: {
+        module: {
           include: {
-            instructor: true,
-            modules: {
-              include: { lessons: true },
+            course: {
+              include: {
+                modules: { include: { lessons: { select: { id: true } } } },
+                licenses: { where: { tenantId, status: 'Active' }, select: { id: true } },
+              },
             },
           },
         },
       },
-      orderBy: { createdAt: 'desc' },
     });
-  }
+    if (!lesson || !lesson.module?.course) {
+      throw new NotFoundException('Lesson not found.');
+    }
 
-  async updateProgress(tenantId: string, courseId: string, studentId: string, progressPct: number) {
-    const status = progressPct >= 100 ? 'COMPLETED' : 'IN_PROGRESS';
-    const completedAt = progressPct >= 100 ? new Date() : null;
+    const course = lesson.module.course;
+    if (course.tenantId !== tenantId && (!course.licenses || course.licenses.length === 0)) {
+      throw new ForbiddenException('Course is not licensed to your institution.');
+    }
 
-    return this.prisma.lmsCourseEnrollment.upsert({
-      where: {
-        tenantId_courseId_studentId: {
-          tenantId,
-          courseId,
-          studentId,
-        },
-      },
+    const now = new Date();
+    const existing = await this.prisma.lmsLessonProgress.findUnique({
+      where: { tenantId_studentId_lessonId: { tenantId, studentId, lessonId } },
+    });
+
+    const elapsedRealSec = existing?.lastHeartbeatAt
+      ? Math.max(0, Math.floor((now.getTime() - new Date(existing.lastHeartbeatAt).getTime()) / 1000))
+      : 30;
+    const requestedDelta = Math.max(0, Number(dto?.deltaSeconds ?? 15));
+    // Never credit more watched time than real wall-clock time passed (plus small 5s network jitter allowance, capped at 35s per heartbeat)
+    const maxAllowedDelta = existing ? Math.min(elapsedRealSec + 5, 35) : Math.min(requestedDelta, 35);
+    const addedSeconds = Math.min(requestedDelta, maxAllowedDelta);
+
+    const totalDurationSec = Math.max(60, Number(lesson.durationMinutes || 10) * 60);
+    const secondsWatched = Math.min(totalDurationSec, (existing?.secondsWatched || 0) + addedSeconds);
+    const completedAt = existing?.completedAt || (secondsWatched >= Math.ceil(totalDurationSec * 0.9) ? now : null);
+    const lastPositionSeconds = Math.max(0, Math.min(totalDurationSec, Number(dto?.positionSeconds ?? secondsWatched)));
+
+    const lessonProg = await this.prisma.lmsLessonProgress.upsert({
+      where: { tenantId_studentId_lessonId: { tenantId, studentId, lessonId } },
       create: {
         tenantId,
-        courseId,
+        studentId,
+        courseId: course.id,
+        lessonId,
+        secondsWatched,
+        lastPositionSeconds,
+        lastHeartbeatAt: now,
+        completedAt,
+      },
+      update: {
+        secondsWatched,
+        lastPositionSeconds,
+        lastHeartbeatAt: now,
+        ...(completedAt && !existing?.completedAt ? { completedAt } : {}),
+      },
+    });
+
+    // Recompute course progress strictly from completed lessons
+    const allLessonIds = (course.modules || []).flatMap((m) => (m.lessons || []).map((l) => l.id));
+    const completedCount =
+      allLessonIds.length > 0
+        ? await this.prisma.lmsLessonProgress.count({
+            where: { tenantId, studentId, courseId: course.id, completedAt: { not: null } },
+          })
+        : 0;
+    const progressPct = allLessonIds.length > 0 ? Math.round((completedCount / allLessonIds.length) * 10000) / 100 : 0;
+    const status = progressPct >= 100 ? 'COMPLETED' : 'IN_PROGRESS';
+
+    await this.prisma.lmsCourseEnrollment.upsert({
+      where: { tenantId_courseId_studentId: { tenantId, courseId: course.id, studentId } },
+      create: {
+        tenantId,
+        courseId: course.id,
         studentId,
         progressPct,
         status,
-        completedAt,
+        completedAt: status === 'COMPLETED' ? now : null,
       },
       update: {
         progressPct,
         status,
-        completedAt,
+        completedAt: status === 'COMPLETED' ? now : null,
       },
+    });
+
+    return {
+      lessonProgress: lessonProg,
+      courseProgressPct: progressPct,
+      completedLessons: completedCount,
+      totalLessons: allLessonIds.length,
+    };
+  }
+
+  async licenseCourseToTenant(courseId: string, targetTenantId: string, assignedBy?: string) {
+    const course = await this.prisma.lmsCourse.findUnique({ where: { id: courseId }, select: { id: true } });
+    if (!course) throw new NotFoundException('Course not found.');
+    return this.prisma.lmsCourseLicense.upsert({
+      where: { courseId_tenantId: { courseId, tenantId: targetTenantId } },
+      create: { courseId, tenantId: targetTenantId, assignedBy: assignedBy || 'Super Admin', status: 'Active' },
+      update: { status: 'Active', assignedBy: assignedBy || 'Super Admin' },
     });
   }
 }

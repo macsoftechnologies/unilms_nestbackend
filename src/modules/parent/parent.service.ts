@@ -1,6 +1,8 @@
 import { Injectable, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
+import { computeStudentCgpaAndBacklogs } from '../../common/helpers/student-academics.helper';
 
 @Injectable()
 export class ParentService {
@@ -145,9 +147,9 @@ export class ParentService {
         id: student.id,
         rollNumber: student.rollNumber,
         name: student.user ? student.user.name : `${student.firstName} ${student.lastName || ''}`.trim(),
-        program: student.program?.name || 'B.Tech Computer Science & Engineering',
-        cohort: student.cohort?.name || 'Batch 2026-2030',
-        section: student.section?.name || 'Section A',
+        program: student.program?.name || 'Not set',
+        cohort: student.cohort?.name || 'Not set',
+        section: student.section?.name || 'Not set',
       },
       metrics: {
         attendancePct,
@@ -292,8 +294,8 @@ export class ParentService {
         id: student.id,
         name: `${student.firstName} ${student.lastName || ''}`.trim(),
         rollNumber: student.rollNumber,
-        program: student.program?.name || 'B.Tech CSE',
-        cohort: student.cohort?.name || 'Batch 2026-2030',
+        program: student.program?.name || 'Not set',
+        cohort: student.cohort?.name || 'Not set',
         enrolledAt: student.createdAt,
       },
       summary: {
@@ -310,11 +312,18 @@ export class ParentService {
 
   async getFees(tenantId: string, studentId: string, currentUser?: any) {
     await this.verifyWardAccess(tenantId, studentId, currentUser);
-    const invoices = await this.prisma.studentInvoice.findMany({
-      where: { tenantId, studentId },
-      include: { payments: true },
-      orderBy: { createdAt: 'desc' },
-    });
+    const [invoices, bankAccounts] = await Promise.all([
+      this.prisma.studentInvoice.findMany({
+        where: { tenantId, studentId },
+        include: { payments: true },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.bankAccount.findMany({
+        where: { tenantId, isActive: true, accountType: { equals: 'Bank', mode: 'insensitive' } },
+        select: { id: true, accountName: true, accountNumber: true, ifscCode: true, branch: true },
+        orderBy: { createdAt: 'asc' },
+      }),
+    ]);
 
     let totalBilled = 0;
     let totalPaid = 0;
@@ -332,6 +341,10 @@ export class ParentService {
         totalPaid,
         totalBalance,
         status: totalBalance <= 0 ? 'CLEARED' : 'PENDING_DUES',
+      },
+      paymentInstructions: {
+        message: 'Pay at the accounts office or transfer to the institutional bank account below and collect your receipt from the accounts desk.',
+        bankAccounts,
       },
       invoices: invoices.map((inv) => ({
         id: inv.id,
@@ -353,6 +366,11 @@ export class ParentService {
     const invoiceId = typeof invoiceIdOrDto === 'string' ? invoiceIdOrDto : (invoiceIdOrDto?.invoiceId || '');
     const dto = typeof invoiceIdOrDto === 'object' ? invoiceIdOrDto : (dtoOrUser || {});
     const effectiveUser = typeof invoiceIdOrDto === 'object' ? dtoOrUser : currentUser;
+
+    const callerRole = String(effectiveUser?.baseRole || effectiveUser?.role || '').toUpperCase();
+    if (callerRole === 'STUDENT' || callerRole === 'PARENT') {
+      throw new ForbiddenException('Students and parents cannot mark fees as paid. Please pay at the accounts office.');
+    }
 
     await this.verifyWardAccess(tenantId, studentId, effectiveUser);
     const invoice = await this.prisma.studentInvoice.findFirst({
@@ -433,44 +451,26 @@ export class ParentService {
 
     if (!student) throw new NotFoundException('Student not found');
 
-    // Build examination results list from real DB marks
-    const examResults = (student.examMarks || []).map((m: any) => {
-      const score = Number(m.marksObtained || 0);
-      const maxScore = Number(m.maxMarks) || 100;
-      const pct = maxScore > 0 ? (score / maxScore) * 100 : 0;
-      let grade = 'F';
-      let gradePoint = 0;
-      if (pct >= 90) { grade = 'O'; gradePoint = 10; }
-      else if (pct >= 80) { grade = 'A+'; gradePoint = 9; }
-      else if (pct >= 70) { grade = 'A'; gradePoint = 8; }
-      else if (pct >= 60) { grade = 'B+'; gradePoint = 7; }
-      else if (pct >= 50) { grade = 'B'; gradePoint = 6; }
-      else if (pct >= 40) { grade = 'C'; gradePoint = 5; }
+    // Use shared CGPA & backlog computation (published exams only, latest attempt per subject, real credits & grading scale)
+    const { cgpa, totalCredits, activeBacklogs, setupIssues, latestResults } =
+      await computeStudentCgpaAndBacklogs(this.prisma, tenantId, studentId);
 
-      const credits = Number(m.schedule?.subject?.credits || 4);
-
-      return {
-        id: m.id,
-        courseCode: m.schedule?.subject?.code || 'CS101',
-        courseName: m.schedule?.subject?.name || 'Academic Subject',
-        internalMarks: Math.round(score * 0.3),
-        maxInternal: 30,
-        externalMarks: Math.round(score * 0.7),
-        maxExternal: 70,
-        totalMarks: score,
-        maxMarks: maxScore,
-        grade: m.grade || grade,
-        gradePoint,
-        credits,
-        status: !m.isAbsent && pct >= 40 ? 'PASSED' : (m.isAbsent ? 'ABSENT' : 'FAILED'),
-        examName: m.schedule?.exam?.title || 'Semester End Examination',
-      };
-    });
-
-    // Calculate real SGPA / CGPA
-    const totalCredits = examResults.reduce((acc: number, r: any) => acc + Number(r.credits || 4), 0);
-    const weightedPoints = examResults.reduce((acc: number, r: any) => acc + (Number(r.gradePoint || 8) * Number(r.credits || 4)), 0);
-    const calculatedGpa = totalCredits > 0 ? (weightedPoints / totalCredits).toFixed(2) : '8.50';
+    const examResults = latestResults.map((r) => ({
+      id: r.subjectId,
+      courseCode: r.subjectCode,
+      courseName: r.subjectName,
+      internalMarks: Math.round(r.marksObtained * 0.3),
+      maxInternal: 30,
+      externalMarks: Math.round(r.marksObtained * 0.7),
+      maxExternal: 70,
+      totalMarks: r.marksObtained,
+      maxMarks: r.maxMarks,
+      grade: r.grade,
+      gradePoint: r.gradePoint,
+      credits: r.credits,
+      status: !r.isAbsent && r.gradePoint > 0 ? 'PASSED' : r.isAbsent ? 'ABSENT' : 'FAILED',
+      examName: r.examName,
+    }));
 
     return {
       student: {
@@ -478,10 +478,11 @@ export class ParentService {
         name: `${student.firstName} ${student.lastName || ''}`.trim(),
         rollNumber: student.rollNumber,
       },
-      cgpa: parseFloat(calculatedGpa),
-      sgpa: parseFloat(calculatedGpa),
-      totalCreditsEarned: totalCredits > 0 ? totalCredits : 24,
-      backlogsCount: (student.examBacklogs || []).length,
+      cgpa,
+      sgpa: cgpa,
+      totalCreditsEarned: totalCredits,
+      backlogsCount: activeBacklogs,
+      setupIssues,
       examinationResults: examResults,
       continuousAssessments: (student.continuousAssessmentMarks || []).map((ca) => ({
         id: ca.id,
@@ -497,62 +498,90 @@ export class ParentService {
 
   async getHomework(tenantId: string, studentId: string, currentUser?: any) {
     await this.verifyWardAccess(tenantId, studentId, currentUser);
-    const student = await this.prisma.studentProfile.findFirst({
-      where: { id: studentId, tenantId },
-      include: {
-        continuousAssessmentMarks: {
-          include: {
-            assessment: {
-              include: { subject: true },
+    const { student, subjects, setupIssue } = await getStudentCurrentSubjects(this.prisma, tenantId, studentId);
+    if (!student || setupIssue || subjects.length === 0) {
+      return { assignments: [], materials: [], setupIssue };
+    }
+
+    const subjectIds = subjects.map((s) => s.id);
+    const assignmentScope: any[] = [];
+    if (student.sectionId) assignmentScope.push({ sectionId: student.sectionId });
+    if (student.cohortId) assignmentScope.push({ sectionId: null, cohortId: student.cohortId });
+
+    const materialScope: any[] = [{ sectionId: null, cohortId: null }];
+    if (student.cohortId) materialScope.push({ sectionId: null, cohortId: student.cohortId });
+    if (student.sectionId) materialScope.push({ sectionId: student.sectionId });
+
+    const [assessments, materials, marks, submissions] = await Promise.all([
+      assignmentScope.length > 0
+        ? this.prisma.continuousAssessment.findMany({
+            where: {
+              tenantId,
+              kind: 'ASSIGNMENT',
+              status: 'ACTIVE',
+              subjectId: { in: subjectIds },
+              OR: assignmentScope,
             },
-          },
+            include: { subject: true },
+            orderBy: [{ dueAt: 'asc' }, { assessmentDate: 'desc' }],
+          })
+        : Promise.resolve([]),
+      this.prisma.studyMaterial.findMany({
+        where: {
+          tenantId,
+          status: { equals: 'active', mode: 'insensitive' },
+          subjectId: { in: subjectIds },
+          OR: materialScope,
         },
-      },
-    });
+        include: {
+          subject: true,
+          file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.continuousAssessmentMark.findMany({
+        where: { tenantId, studentId },
+      }),
+      this.prisma.assignmentSubmission.findMany({
+        where: { tenantId, studentId },
+        include: { file: { select: { id: true, originalName: true } } },
+      }),
+    ]);
 
-    const assessments = await this.prisma.continuousAssessment.findMany({
-      where: { tenantId },
-      include: { subject: true },
-      orderBy: { assessmentDate: 'desc' },
-      take: 20,
-    });
-
-    const materials = await this.prisma.studyMaterial.findMany({
-      where: { tenantId },
-      include: { subject: true },
-      orderBy: { createdAt: 'desc' },
-      take: 20,
-    });
-
-    const marksMap = new Map();
-    (student?.continuousAssessmentMarks || []).forEach((m) => {
-      marksMap.set(m.assessmentId, m);
-    });
+    const marksMap = new Map(marks.map((m) => [m.assessmentId, m]));
+    const subMap = new Map(submissions.map((s) => [s.assessmentId, s]));
 
     return {
       assignments: assessments.map((a) => {
+        const sub = subMap.get(a.id);
         const mark = marksMap.get(a.id);
+        const status = sub?.status === 'GRADED' || mark ? 'GRADED' : sub ? (sub.isLate ? 'LATE' : 'SUBMITTED') : 'PENDING';
         return {
           id: a.id,
           title: a.name,
-          courseName: a.subject?.name || 'Computer Science',
-          courseCode: a.subject?.code || 'CS101',
-          dueDate: a.assessmentDate,
+          description: a.description || null,
+          courseName: a.subject?.name || 'Subject',
+          courseCode: a.subject?.code || 'SUB',
+          dueDate: a.dueAt || a.assessmentDate,
+          dueAt: a.dueAt || a.assessmentDate,
+          submissionType: a.submissionType,
           maxScore: Number(a.maxMarks) || 50,
           weightage: Number(a.weightage) || 20,
-          submissionStatus: mark ? 'GRADED' : 'PENDING',
-          score: mark ? Number(mark.score) : null,
-          remarks: mark?.remarks || null,
+          submissionStatus: status,
+          score: sub?.score !== null && sub?.score !== undefined ? Number(sub.score) : mark ? Number(mark.score) : null,
+          remarks: sub?.feedback || mark?.remarks || null,
         };
       }),
       materials: materials.map((m) => ({
         id: m.id,
         title: m.title,
-        courseName: m.subject?.name || 'General Core Subject',
-        courseCode: m.subject?.code || 'GEN',
-        fileUrl: m.fileUrl || '#',
+        courseName: m.subject?.name || 'Subject',
+        courseCode: m.subject?.code || 'SUB',
+        fileId: m.file?.id || m.fileId || null,
+        fileName: m.file?.originalName || m.fileName || null,
+        fileUrl: m.fileUrl && !String(m.fileUrl).startsWith('https://storage.unilms.edu/') ? m.fileUrl : null,
         type: m.type || 'PDF',
-        uploadedBy: m.uploadedBy || 'Course Faculty',
+        uploadedBy: m.uploadedBy || 'Faculty',
         createdAt: m.createdAt,
       })),
     };
@@ -587,8 +616,8 @@ export class ParentService {
       ward: {
         name: student ? `${student.firstName} ${student.lastName || ''}`.trim() : 'Ward',
         rollNumber: student?.rollNumber,
-        cohort: student?.cohort?.name || 'Batch 2026-2030',
-        section: student?.section?.name || 'Section A',
+        cohort: student?.cohort?.name || 'Not set',
+        section: student?.section?.name || 'Not set',
       },
       periods: periods.map((p) => ({
         id: p.id,

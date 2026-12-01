@@ -83,6 +83,10 @@ model Tenant {
   timetablePeriods    TimetablePeriod[]
   timetableSlots      TimetableSlot[]
   studyMaterials      StudyMaterial[]
+  storedFiles         StoredFile[]
+  assignmentSubmissions AssignmentSubmission[]
+  studentLeaveRequests  StudentLeaveRequest[]
+  hostelRequests        HostelRequest[]
   accessGroups        AccessGroup[]
   userAccessGroups    UserAccessGroup[]
   leads               Lead[]
@@ -164,6 +168,7 @@ model Tenant {
   cbtQuizzes                CbtQuiz[]
   placementCompanies        PlacementCompany[]
   placementDrives           PlacementDrive[]
+  placementDriveEligibilities PlacementDriveEligibility[]
   placementApplications     PlacementApplication[]
   placementOffers           PlacementOffer[]
   internshipPostings        InternshipPosting[]
@@ -174,6 +179,14 @@ model Tenant {
   studentFeedbacks           StudentFeedback[]
   academicNotices            AcademicNotice[]
   studentExamRegistrations   StudentExamRegistration[]
+  transportRequests          TransportRequest[]
+  studentCareerProfiles      StudentCareerProfile[]
+  internshipApplications     InternshipApplication[]
+  internshipMilestones       InternshipMilestone[]
+  internshipSubmissions      InternshipMilestoneSubmission[]
+  internshipSupervisorTokens InternshipSupervisorToken[]
+  lmsLessonProgress          LmsLessonProgress[]
+  lmsCourseLicenses          LmsCourseLicense[]
   auditLogs                  AuditLog[]
 
   @@index([code])
@@ -233,6 +246,7 @@ model User {
   studentProfile StudentProfile?
   staffProfile   StaffProfile?
   parentProfile  ParentProfile?
+  storedFiles    StoredFile[]
 
   // Composite uniqueness rules (Golden Rules Section 2.2)
   @@unique([tenantId, rollNumber])
@@ -299,6 +313,7 @@ model Department {
   code             String    @db.VarChar(50)
   name             String    @db.VarChar(255)
   headOfDepartment String?   @db.VarChar(255)
+  headStaffId      String?   @db.Uuid
   status           String    @default("active") @db.VarChar(50)
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
@@ -336,6 +351,7 @@ model Program {
   studentProfiles StudentProfile[]
   programOutcomes ProgramOutcome[]
   feeStructures   FeeStructure[]
+  placementDriveEligibilities PlacementDriveEligibility[]
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -392,6 +408,7 @@ model Regulation {
 
   tenant         Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   subjects       Subject[]
+  cohorts        Cohort[]
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -403,6 +420,7 @@ model Cohort {
   tenantId       String        @db.Uuid
   programId      String        @db.Uuid
   academicYearId String?       @db.Uuid
+  regulationId   String?       @db.Uuid
   name           String        @db.VarChar(255)
   semesterName   String?       @db.VarChar(100)
   status         String        @default("active") @db.VarChar(50)
@@ -412,15 +430,20 @@ model Cohort {
   tenant         Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   program        Program       @relation(fields: [programId], references: [id], onDelete: Cascade)
   academicYear   AcademicYear? @relation(fields: [academicYearId], references: [id], onDelete: SetNull)
+  regulation     Regulation?   @relation(fields: [regulationId], references: [id], onDelete: SetNull)
   sections       Section[]
   studentProfiles StudentProfile[]
   coAttainments  CoAttainment[]
   timetableSlots TimetableSlot[]
   studyMaterials StudyMaterial[]
+  assessments    ContinuousAssessment[]
+  allocations    FacultySubjectAllocation[]
   cbtQuizzes     CbtQuiz[]
+  placementDriveEligibilities PlacementDriveEligibility[]
 
   @@index([tenantId])
   @@index([programId])
+  @@index([regulationId])
   @@map("cohorts")
 }
 
@@ -440,6 +463,10 @@ model Section {
   studentProfiles StudentProfile[]
   attendanceRecords AttendanceRecord[]
   timetableSlots    TimetableSlot[]
+  studyMaterials    StudyMaterial[]
+  assessments       ContinuousAssessment[]
+  allocations       FacultySubjectAllocation[]
+  classSessions     ClassSession[]
 
   @@index([tenantId])
   @@index([cohortId])
@@ -572,27 +599,62 @@ model TimetableSlot {
   @@map("timetable_slots")
 }
 
-model StudyMaterial {
-  id          String   @id @default(uuid()) @db.Uuid
-  tenantId    String   @db.Uuid
-  subjectId   String   @db.Uuid
-  cohortId    String?  @db.Uuid
-  title       String   @db.VarChar(255)
-  description String?  @db.Text
-  type        String   @default("PDF") @db.VarChar(50)
-  fileUrl     String?  @db.Text
-  fileName    String?  @db.VarChar(255)
-  uploadedBy  String?  @db.VarChar(255)
-  status      String   @default("active") @db.VarChar(50)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+model StoredFile {
+  id               String   @id @default(uuid()) @db.Uuid
+  tenantId         String   @db.Uuid
+  uploadedByUserId String?  @db.Uuid
+  purpose          String   @db.VarChar(50) // material | submission | document
+  originalName     String   @db.VarChar(255)
+  mimeType         String   @db.VarChar(150)
+  sizeBytes        Int
+  storageKey       String   @db.VarChar(500)
+  createdAt        DateTime @default(now())
 
-  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  subject     Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
-  cohort      Cohort?  @relation(fields: [cohortId], references: [id], onDelete: SetNull)
+  tenant           Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  uploadedBy       User?    @relation(fields: [uploadedByUserId], references: [id], onDelete: SetNull)
+  studyMaterials   StudyMaterial[]
+  submissions      AssignmentSubmission[]
+  leaveAttachments StudentLeaveRequest[]
+  certificates     StudentCertificateRequest[]
+  placementApplications PlacementApplication[]
+  careerProfiles   StudentCareerProfile[]
+  internshipApplications InternshipApplication[]
+  internshipSubmissions InternshipMilestoneSubmission[]
+
+  @@index([tenantId])
+  @@index([purpose])
+  @@map("stored_files")
+}
+
+model StudyMaterial {
+  id               String        @id @default(uuid()) @db.Uuid
+  tenantId         String        @db.Uuid
+  subjectId        String        @db.Uuid
+  cohortId         String?       @db.Uuid
+  sectionId        String?       @db.Uuid
+  fileId           String?       @db.Uuid
+  createdByStaffId String?       @db.Uuid
+  title            String        @db.VarChar(255)
+  description      String?       @db.Text
+  type             String        @default("PDF") @db.VarChar(50)
+  fileUrl          String?       @db.Text
+  fileName         String?       @db.VarChar(255)
+  uploadedBy       String?       @db.VarChar(255)
+  status           String        @default("active") @db.VarChar(50)
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  tenant           Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  subject          Subject       @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  cohort           Cohort?       @relation(fields: [cohortId], references: [id], onDelete: SetNull)
+  section          Section?      @relation(fields: [sectionId], references: [id], onDelete: SetNull)
+  file             StoredFile?   @relation(fields: [fileId], references: [id], onDelete: SetNull)
+  createdBy        StaffProfile? @relation("CreatedStudyMaterials", fields: [createdByStaffId], references: [id], onDelete: SetNull)
 
   @@index([tenantId])
   @@index([subjectId])
+  @@index([sectionId])
+  @@index([fileId])
   @@map("study_materials")
 }
 
@@ -693,6 +755,7 @@ model StudentProfile {
   libraryMembers      LibraryMember[]
   periodAttendances   PeriodAttendance[]
   continuousAssessmentMarks ContinuousAssessmentMark[]
+  assignmentSubmissions     AssignmentSubmission[]
   lmsEnrollments      LmsCourseEnrollment[]
   cbtExamSessions     CbtExamSession[]
   parentProfiles      ParentProfile[]
@@ -701,6 +764,15 @@ model StudentProfile {
   examBacklogs        ExamBacklog[]
   placementApplications PlacementApplication[]
   placementOffers     PlacementOffer[]
+  leaveRequests       StudentLeaveRequest[]
+  hostelRequests      HostelRequest[]
+  certificateRequests StudentCertificateRequest[]
+  examRegistrations   StudentExamRegistration[]
+  transportRequests   TransportRequest[]
+  careerProfile       StudentCareerProfile?
+  internshipApplications InternshipApplication[]
+  internshipSubmissions  InternshipMilestoneSubmission[]
+  lmsLessonProgress      LmsLessonProgress[]
 
   @@unique([tenantId, rollNumber])
   @@index([tenantId])
@@ -830,6 +902,8 @@ model StaffProfile {
   classSessions             ClassSession[]
   lessonPlans               LessonPlan[]
   lmsCourses                LmsCourse[]
+  mentoredInternships       InternshipApplication[]
+  reviewedInternshipSubs    InternshipMilestoneSubmission[]
   parentRemarks             ParentRemark[]
   timetableSlots            TimetableSlot[]
   duties                    StaffDuty[]
@@ -837,6 +911,9 @@ model StaffProfile {
   checklists                StaffChecklist[]
   libraryMembers            LibraryMember[]
   libraryIssues             LibraryIssue[]
+  createdStudyMaterials     StudyMaterial[]         @relation("CreatedStudyMaterials")
+  createdAssessments        ContinuousAssessment[]  @relation("CreatedAssessments")
+  gradedSubmissions         AssignmentSubmission[]  @relation("GradedSubmissions")
 
   @@unique([tenantId, employeeCode])
   @@index([tenantId])
@@ -1058,6 +1135,7 @@ model Exam {
   semester     Int            @default(1)
   startDate    DateTime?      @db.Date
   endDate      DateTime?      @db.Date
+  examFee      Decimal        @default(0) @db.Decimal(12, 2)
   status       String         @default("PUBLISHED") @db.VarChar(50)
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
@@ -1421,6 +1499,7 @@ model HostelRoom {
   roomType    String             @default("DOUBLE") @db.VarChar(50)
   capacity    Int                @default(2)
   occupied    Int                @default(0)
+  monthlyFee  Decimal            @default(0) @db.Decimal(12, 2)
   status      String             @default("AVAILABLE") @db.VarChar(50)
   createdAt   DateTime           @default(now())
   updatedAt   DateTime           @updatedAt
@@ -1513,6 +1592,7 @@ model TransportRoute {
   departureMorning String?                 @default("07:15 AM") @db.VarChar(50)
   departureEvening String?                 @default("04:45 PM") @db.VarChar(50)
   totalKm          Decimal                 @default(25.0) @db.Decimal(8, 2)
+  annualFee        Decimal                 @default(0.0) @db.Decimal(10, 2)
   status           String                  @default("Active") @db.VarChar(50)
   createdAt        DateTime                @default(now())
   updatedAt        DateTime                @updatedAt
@@ -1521,6 +1601,7 @@ model TransportRoute {
   vehicle          TransportVehicle?       @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
   stops            TransportStop[]
   subscriptions    TransportSubscription[]
+  requests         TransportRequest[]
 
   @@unique([tenantId, routeNumber])
   @@index([tenantId])
@@ -1574,6 +1655,34 @@ model TransportSubscription {
   @@index([studentId])
   @@index([routeId])
   @@map("transport_subscriptions")
+}
+
+model TransportRequest {
+  id               String         @id @default(uuid()) @db.Uuid
+  tenantId         String         @db.Uuid
+  studentId        String         @db.Uuid
+  routeId          String         @db.Uuid
+  stopId           String?        @db.Uuid
+  academicYear     String         @default("2026-2027") @db.VarChar(50)
+  reason           String?        @db.Text
+  status           String         @default("Pending") @db.VarChar(30)
+  decidedByStaffId String?        @db.Uuid
+  decidedAt        DateTime?
+  decisionNote     String?        @db.Text
+  subscriptionId   String?        @db.Uuid
+  invoiceId        String?        @db.Uuid
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  tenant           Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student          StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  route            TransportRoute @relation(fields: [routeId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([studentId])
+  @@index([routeId])
+  @@index([status])
+  @@map("transport_requests")
 }
 
 model TransportLog {
@@ -1864,12 +1973,15 @@ model FacultySubjectAllocation {
   tenant          Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   staff           StaffProfile  @relation(fields: [staffId], references: [id], onDelete: Cascade)
   subject         Subject       @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  cohort          Cohort?       @relation(fields: [cohortId], references: [id], onDelete: SetNull)
+  section         Section?      @relation(fields: [sectionId], references: [id], onDelete: SetNull)
   classSessions   ClassSession[]
 
-  @@unique([tenantId, staffId, subjectId, academicYear])
+  @@unique([tenantId, staffId, subjectId, sectionId, academicYear])
   @@index([tenantId])
   @@index([staffId])
   @@index([subjectId])
+  @@index([sectionId])
   @@map("faculty_subject_allocations")
 }
 
@@ -1877,6 +1989,7 @@ model ClassSession {
   id              String                    @id @default(uuid()) @db.Uuid
   tenantId        String                    @db.Uuid
   allocationId    String?                   @db.Uuid
+  sectionId       String?                   @db.Uuid
   staffId         String                    @db.Uuid
   subjectId       String                    @db.Uuid
   cohortName      String                    @db.VarChar(255)
@@ -1891,6 +2004,7 @@ model ClassSession {
 
   tenant          Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   allocation      FacultySubjectAllocation? @relation(fields: [allocationId], references: [id], onDelete: SetNull)
+  section         Section?                  @relation(fields: [sectionId], references: [id], onDelete: SetNull)
   staff           StaffProfile              @relation(fields: [staffId], references: [id], onDelete: Cascade)
   subject         Subject                   @relation(fields: [subjectId], references: [id], onDelete: Cascade)
   attendances     PeriodAttendance[]
@@ -1923,26 +2037,69 @@ model PeriodAttendance {
 }
 
 model ContinuousAssessment {
-  id              String                     @id @default(uuid()) @db.Uuid
-  tenantId        String                     @db.Uuid
-  subjectId       String                     @db.Uuid
-  name            String                     @db.VarChar(255) // e.g. Mid-Term Exam 1, Internal Assessment 2
-  cohortName      String                     @db.VarChar(255)
-  examType        String                     @default("Internal Assessment") @db.VarChar(100)
-  maxMarks        Decimal                    @default(25.0) @db.Decimal(5, 2)
-  weightage       Decimal                    @default(20.0) @db.Decimal(5, 2)
-  assessmentDate  DateTime?
-  status          String                     @default("ACTIVE") @db.VarChar(50)
-  createdAt       DateTime                   @default(now())
-  updatedAt       DateTime                   @updatedAt
+  id                  String                     @id @default(uuid()) @db.Uuid
+  tenantId            String                     @db.Uuid
+  subjectId           String                     @db.Uuid
+  cohortId            String?                    @db.Uuid
+  sectionId           String?                    @db.Uuid
+  createdByStaffId    String?                    @db.Uuid
+  name                String                     @db.VarChar(255) // e.g. Mid-Term Exam 1, Internal Assessment 2
+  cohortName          String                     @db.VarChar(255)
+  kind                String                     @default("INTERNAL") @db.VarChar(30) // ASSIGNMENT | INTERNAL
+  examType            String                     @default("Internal Assessment") @db.VarChar(100)
+  description         String?                    @db.Text
+  maxMarks            Decimal                    @default(25.0) @db.Decimal(5, 2)
+  weightage           Decimal                    @default(20.0) @db.Decimal(5, 2)
+  assessmentDate      DateTime?
+  dueAt               DateTime?
+  allowLateSubmission Boolean                    @default(false)
+  submissionType      String                     @default("BOTH") @db.VarChar(30) // TEXT | FILE | BOTH
+  status              String                     @default("ACTIVE") @db.VarChar(50)
+  createdAt           DateTime                   @default(now())
+  updatedAt           DateTime                   @updatedAt
 
-  tenant          Tenant                     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  subject         Subject                    @relation(fields: [subjectId], references: [id], onDelete: Cascade)
-  marks           ContinuousAssessmentMark[]
+  tenant              Tenant                     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  subject             Subject                    @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  cohort              Cohort?                    @relation(fields: [cohortId], references: [id], onDelete: SetNull)
+  section             Section?                   @relation(fields: [sectionId], references: [id], onDelete: SetNull)
+  createdBy           StaffProfile?              @relation("CreatedAssessments", fields: [createdByStaffId], references: [id], onDelete: SetNull)
+  marks               ContinuousAssessmentMark[]
+  submissions         AssignmentSubmission[]
 
   @@index([tenantId])
   @@index([subjectId])
+  @@index([sectionId])
+  @@index([kind])
   @@map("continuous_assessments")
+}
+
+model AssignmentSubmission {
+  id              String               @id @default(uuid()) @db.Uuid
+  tenantId        String               @db.Uuid
+  assessmentId    String               @db.Uuid
+  studentId       String               @db.Uuid
+  text            String?              @db.Text
+  fileId          String?              @db.Uuid
+  submittedAt     DateTime             @default(now())
+  isLate          Boolean              @default(false)
+  status          String               @default("SUBMITTED") @db.VarChar(30) // SUBMITTED | GRADED | RETURNED
+  score           Decimal?             @db.Decimal(5, 2)
+  feedback        String?              @db.Text
+  gradedByStaffId String?              @db.Uuid
+  gradedAt        DateTime?
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  tenant          Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  assessment      ContinuousAssessment @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+  student         StudentProfile       @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  file            StoredFile?          @relation(fields: [fileId], references: [id], onDelete: SetNull)
+  gradedBy        StaffProfile?        @relation("GradedSubmissions", fields: [gradedByStaffId], references: [id], onDelete: SetNull)
+
+  @@unique([assessmentId, studentId])
+  @@index([tenantId])
+  @@index([studentId])
+  @@map("assignment_submissions")
 }
 
 model ContinuousAssessmentMark {
@@ -2013,6 +2170,8 @@ model LmsCourse {
   instructor   StaffProfile?         @relation(fields: [instructorId], references: [id], onDelete: SetNull)
   modules      LmsCourseModule[]
   enrollments  LmsCourseEnrollment[]
+  licenses     LmsCourseLicense[]
+  lessonProgress LmsLessonProgress[]
 
   @@unique([tenantId, slug])
   @@index([tenantId])
@@ -2047,12 +2206,14 @@ model LmsCourseLesson {
   videoUrl        String?         @db.VarChar(500)
   durationMinutes Int             @default(10)
   textContent     String?         @db.Text
+  quizJson        Json?
   order           Int             @default(1)
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
 
   tenant          Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   module          LmsCourseModule @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+  progress        LmsLessonProgress[]
 
   @@index([tenantId])
   @@index([moduleId])
@@ -2079,6 +2240,49 @@ model LmsCourseEnrollment {
   @@index([courseId])
   @@index([studentId])
   @@map("lms_course_enrollments")
+}
+
+model LmsLessonProgress {
+  id                  String          @id @default(uuid()) @db.Uuid
+  tenantId            String          @db.Uuid
+  studentId           String          @db.Uuid
+  courseId            String          @db.Uuid
+  lessonId            String          @db.Uuid
+  secondsWatched      Int             @default(0)
+  lastPositionSeconds Int             @default(0)
+  lastHeartbeatAt     DateTime        @default(now())
+  completedAt         DateTime?
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  tenant              Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student             StudentProfile  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  course              LmsCourse       @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  lesson              LmsCourseLesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, studentId, lessonId])
+  @@index([tenantId])
+  @@index([studentId])
+  @@index([courseId])
+  @@map("lms_lesson_progress")
+}
+
+model LmsCourseLicense {
+  id         String    @id @default(uuid()) @db.Uuid
+  courseId   String    @db.Uuid
+  tenantId   String    @db.Uuid
+  assignedBy String?   @db.VarChar(255)
+  status     String    @default("Active") @db.VarChar(50) // Active, Revoked
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  course     LmsCourse @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  tenant     Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([courseId, tenantId])
+  @@index([tenantId])
+  @@index([courseId])
+  @@map("lms_course_licenses")
 }
 
 model CbtExamSession {
@@ -2276,6 +2480,7 @@ model PlacementDrive {
   deadlineDate  DateTime?              @db.Date
   requiredCgpa  Decimal                @default(6.5) @db.Decimal(3, 1)
   maxBacklogs   Int                    @default(0)
+  roundsCount   Int                    @default(2)
   location      String?                @db.VarChar(255)
   status        String                 @default("Active") @db.VarChar(50) // Active, Upcoming, Completed
   description   String?                @db.Text
@@ -2285,6 +2490,7 @@ model PlacementDrive {
   tenant        Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   company       PlacementCompany       @relation(fields: [companyId], references: [id], onDelete: Cascade)
   applications  PlacementApplication[]
+  eligibilities PlacementDriveEligibility[]
 
   @@index([tenantId])
   @@index([companyId])
@@ -2292,13 +2498,35 @@ model PlacementDrive {
   @@map("placement_drives")
 }
 
+model PlacementDriveEligibility {
+  id        String         @id @default(uuid()) @db.Uuid
+  tenantId  String         @db.Uuid
+  driveId   String         @db.Uuid
+  programId String?        @db.Uuid
+  cohortId  String?        @db.Uuid
+  createdAt DateTime       @default(now())
+
+  tenant    Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  drive     PlacementDrive @relation(fields: [driveId], references: [id], onDelete: Cascade)
+  program   Program?       @relation(fields: [programId], references: [id], onDelete: Cascade)
+  cohort    Cohort?        @relation(fields: [cohortId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([driveId])
+  @@index([programId])
+  @@index([cohortId])
+  @@map("placement_drive_eligibilities")
+}
+
 model PlacementApplication {
   id            String         @id @default(uuid()) @db.Uuid
   tenantId      String         @db.Uuid
   driveId       String         @db.Uuid
   studentId     String         @db.Uuid
-  currentRound  String         @default("Round 1: Online Assessment") @db.VarChar(150)
-  status        String         @default("In Progress") @db.VarChar(50) // In Progress, Selected, Rejected
+  currentRound  String         @default("Applied") @db.VarChar(150)
+  roundNumber   Int            @default(0)
+  status        String         @default("Applied") @db.VarChar(50) // Applied, Shortlisted, Round 1..n, Selected, Rejected, Offer issued, Accepted, Declined
+  resumeFileId  String?        @db.Uuid
   resumeUrl     String?        @db.VarChar(500)
   remarks       String?        @db.Text
   createdAt     DateTime       @default(now())
@@ -2307,6 +2535,7 @@ model PlacementApplication {
   tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   drive         PlacementDrive @relation(fields: [driveId], references: [id], onDelete: Cascade)
   student       StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  resumeFile    StoredFile?    @relation(fields: [resumeFileId], references: [id], onDelete: SetNull)
 
   @@unique([tenantId, driveId, studentId])
   @@index([tenantId])
@@ -2321,11 +2550,13 @@ model PlacementOffer {
   tenantId        String           @db.Uuid
   studentId       String           @db.Uuid
   companyId       String           @db.Uuid
+  driveId         String?          @db.Uuid
+  applicationId   String?          @db.Uuid
   jobRole         String           @db.VarChar(150)
   ctc             Decimal          @db.Decimal(12, 2)
   offerDate       DateTime?        @db.Date
   offerLetterRef  String?          @db.VarChar(100)
-  status          String           @default("Accepted") @db.VarChar(50) // Accepted, Rejected, Pending
+  status          String           @default("Offer issued") @db.VarChar(50) // Offer issued, Accepted, Declined
   department      String?          @db.VarChar(150)
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
@@ -2359,33 +2590,218 @@ model InternshipPosting {
   updatedAt       DateTime  @updatedAt
 
   tenant          Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  milestones      InternshipMilestone[]
+  applications    InternshipApplication[]
 
   @@index([tenantId])
   @@index([status])
   @@map("internship_postings")
 }
 
+model InternshipMilestone {
+  id          String            @id @default(uuid()) @db.Uuid
+  tenantId    String            @db.Uuid
+  postingId   String            @db.Uuid
+  title       String            @db.VarChar(255)
+  description String?           @db.Text
+  dueDate     DateTime?         @db.Date
+  weight      Int               @default(10)
+  order       Int               @default(1)
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  tenant      Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  posting     InternshipPosting @relation(fields: [postingId], references: [id], onDelete: Cascade)
+  submissions InternshipMilestoneSubmission[]
+
+  @@index([tenantId])
+  @@index([postingId])
+  @@map("internship_milestones")
+}
+
+model InternshipApplication {
+  id            String            @id @default(uuid()) @db.Uuid
+  tenantId      String            @db.Uuid
+  postingId     String            @db.Uuid
+  studentId     String            @db.Uuid
+  mentorStaffId String?           @db.Uuid
+  status        String            @default("Applied") @db.VarChar(50) // Applied, Selected, Accepted, Rejected
+  resumeFileId  String?           @db.Uuid
+  remarks       String?           @db.Text
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  tenant        Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  posting       InternshipPosting @relation(fields: [postingId], references: [id], onDelete: Cascade)
+  student       StudentProfile    @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  mentor        StaffProfile?     @relation(fields: [mentorStaffId], references: [id], onDelete: SetNull)
+  resumeFile    StoredFile?       @relation(fields: [resumeFileId], references: [id], onDelete: SetNull)
+  submissions   InternshipMilestoneSubmission[]
+  supervisorTokens InternshipSupervisorToken[]
+
+  @@unique([tenantId, postingId, studentId])
+  @@index([tenantId])
+  @@index([studentId])
+  @@index([mentorStaffId])
+  @@map("internship_applications")
+}
+
+model InternshipMilestoneSubmission {
+  id                   String                @id @default(uuid()) @db.Uuid
+  tenantId             String                @db.Uuid
+  applicationId        String                @db.Uuid
+  milestoneId          String                @db.Uuid
+  studentId            String                @db.Uuid
+  fileId               String?               @db.Uuid
+  note                 String?               @db.Text
+  status               String                @default("Submitted") @db.VarChar(50) // Submitted, Reviewed
+  score                Int?
+  feedback             String?               @db.Text
+  reviewedByStaffId    String?               @db.Uuid
+  reviewedBySupervisor String?               @db.VarChar(255)
+  reviewedAt           DateTime?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+
+  tenant               Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  application          InternshipApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  milestone            InternshipMilestone   @relation(fields: [milestoneId], references: [id], onDelete: Cascade)
+  student              StudentProfile        @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  file                 StoredFile?           @relation(fields: [fileId], references: [id], onDelete: SetNull)
+  reviewedBy           StaffProfile?         @relation(fields: [reviewedByStaffId], references: [id], onDelete: SetNull)
+
+  @@unique([applicationId, milestoneId])
+  @@index([tenantId])
+  @@index([applicationId])
+  @@map("internship_milestone_submissions")
+}
+
+model InternshipSupervisorToken {
+  id              String                @id @default(uuid()) @db.Uuid
+  tenantId        String                @db.Uuid
+  applicationId   String                @db.Uuid
+  tokenHash       String                @unique @db.VarChar(128)
+  supervisorName  String?               @db.VarChar(255)
+  supervisorEmail String?               @db.VarChar(255)
+  expiresAt       DateTime
+  revokedAt       DateTime?
+  createdAt       DateTime              @default(now())
+
+  tenant          Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  application     InternshipApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([applicationId])
+  @@map("internship_supervisor_tokens")
+}
+
+model StudentCareerProfile {
+  id                 String         @id @default(uuid()) @db.Uuid
+  tenantId           String         @db.Uuid
+  studentId          String         @unique @db.Uuid
+  educationJson      Json?
+  skillsJson         Json?
+  projectsJson       Json?
+  experienceJson     Json?
+  certificationsJson Json?
+  portfolioJson      Json?
+  resumeFileId       String?        @db.Uuid
+  isPortfolioPublic  Boolean        @default(false)
+  portfolioSlug      String?        @unique @db.VarChar(120)
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  tenant             Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student            StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  resumeFile         StoredFile?    @relation(fields: [resumeFileId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId])
+  @@map("student_career_profiles")
+}
+
 // ==========================================
 // PHASE 13: STUDENT SELF-SERVICE PORTAL & DIGITAL ID
 // ==========================================
 
-model StudentCertificateRequest {
-  id              String    @id @default(uuid()) @db.Uuid
-  tenantId        String    @db.Uuid
-  studentId       String?   @db.Uuid
-  certificateType String    @db.VarChar(150)
-  reason          String    @db.Text
-  paymentStatus   String    @default("Free") @db.VarChar(50)
-  status          String    @default("Under Review") @db.VarChar(50)
-  issuedDate      DateTime? @db.Date
-  downloadUrl     String?   @db.VarChar(500)
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+model StudentLeaveRequest {
+  id               String          @id @default(uuid()) @db.Uuid
+  tenantId         String          @db.Uuid
+  studentId        String          @db.Uuid
+  sectionId        String?         @db.Uuid
+  fromDate         DateTime        @db.Date
+  toDate           DateTime        @db.Date
+  sessions         String          @default("FULL") @db.VarChar(30) // FULL | FIRST_HALF | SECOND_HALF
+  reason           String          @db.Text
+  attachmentFileId String?         @db.Uuid
+  status           String          @default("Pending") @db.VarChar(30) // Pending | Approved | Rejected | Cancelled
+  decidedByStaffId String?         @db.Uuid
+  decidedAt        DateTime?
+  decisionNote     String?         @db.Text
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
 
-  tenant          Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant           Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student          StudentProfile  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  attachmentFile   StoredFile?     @relation(fields: [attachmentFileId], references: [id], onDelete: SetNull)
 
   @@index([tenantId])
   @@index([studentId])
+  @@index([sectionId])
+  @@index([status])
+  @@map("student_leave_requests")
+}
+
+model HostelRequest {
+  id                String         @id @default(uuid()) @db.Uuid
+  tenantId          String         @db.Uuid
+  studentId         String         @db.Uuid
+  preferredHostelId String?        @db.Uuid
+  roomType          String?        @db.VarChar(50)
+  fromDate          DateTime       @db.Date
+  reason            String?        @db.Text
+  status            String         @default("Pending") @db.VarChar(30) // Pending | Approved | Rejected | Cancelled
+  decidedByStaffId  String?        @db.Uuid
+  decidedAt         DateTime?
+  decisionNote      String?        @db.Text
+  allocationId      String?        @db.Uuid
+  invoiceId         String?        @db.Uuid
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  tenant            Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student           StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([studentId])
+  @@index([status])
+  @@map("hostel_requests")
+}
+
+model StudentCertificateRequest {
+  id                String          @id @default(uuid()) @db.Uuid
+  tenantId          String          @db.Uuid
+  studentId         String?         @db.Uuid
+  certificateType   String          @db.VarChar(150)
+  reason            String          @db.Text
+  paymentStatus     String          @default("Free") @db.VarChar(50)
+  status            String          @default("Pending") @db.VarChar(50) // Pending | Approved | Rejected | Cancelled
+  certificateNumber String?         @db.VarChar(100)
+  fileId            String?         @db.Uuid
+  issuedByStaffId   String?         @db.Uuid
+  issuedDate        DateTime?       @db.Date
+  issuedAt          DateTime?
+  rejectReason      String?         @db.Text
+  downloadUrl       String?         @db.VarChar(500)
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  tenant            Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student           StudentProfile? @relation(fields: [studentId], references: [id], onDelete: SetNull)
+  file              StoredFile?     @relation(fields: [fileId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId])
+  @@index([studentId])
+  @@index([status])
   @@map("student_certificate_requests")
 }
 
@@ -2448,22 +2864,28 @@ model AcademicNotice {
 }
 
 model StudentExamRegistration {
-  id               String   @id @default(uuid()) @db.Uuid
-  tenantId         String   @db.Uuid
-  studentId        String?  @db.Uuid
-  examId           String?  @db.Uuid
-  examName         String   @db.VarChar(255)
-  examType         String   @db.VarChar(100)
-  hallTicketNumber String   @db.VarChar(100)
-  feeStatus        String   @default("Paid (₹3,500)") @db.VarChar(100)
-  status           String   @default("Approved") @db.VarChar(50)
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  id                String          @id @default(uuid()) @db.Uuid
+  tenantId          String          @db.Uuid
+  studentId         String?         @db.Uuid
+  examId            String?         @db.Uuid
+  examName          String          @db.VarChar(255)
+  examType          String          @db.VarChar(100)
+  hallTicketNumber  String?         @db.VarChar(100)
+  feeStatus         String          @default("No Fee") @db.VarChar(100)
+  status            String          @default("Pending") @db.VarChar(50) // Pending | Approved | Rejected | Cancelled
+  approvedByStaffId String?         @db.Uuid
+  approvedAt        DateTime?
+  rejectReason      String?         @db.Text
+  invoiceId         String?         @db.Uuid
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
 
-  tenant           Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant            Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student           StudentProfile? @relation(fields: [studentId], references: [id], onDelete: SetNull)
 
   @@index([tenantId])
   @@index([studentId])
+  @@index([status])
   @@map("student_exam_registrations")
 }
 

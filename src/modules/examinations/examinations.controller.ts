@@ -190,4 +190,33 @@ export class ExaminationsController {
     const tenantId = this.ensureTenant(tenant);
     return this.examsService.deleteBacklog(tenantId, id);
   }
+
+  // --- EXAM APPLICATIONS DESK ---
+  @Get('applications')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List student exam registration applications for Examinations desk' })
+  async getApplications(
+    @CurrentTenant() tenant: Tenant,
+    @Query('programId') programId?: string,
+    @Query('cohortId') cohortId?: string,
+    @Query('sectionId') sectionId?: string,
+    @Query('examId') examId?: string,
+    @Query('status') status?: string,
+  ) {
+    const tenantId = this.ensureTenant(tenant);
+    return this.examsService.getApplications(tenantId, { programId, cohortId, sectionId, examId, status });
+  }
+
+  @Patch('applications/:id/decide')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Approve or reject a student exam application (issues hall ticket number on approval)' })
+  async decideApplication(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { decision: string; rejectReason?: string },
+  ) {
+    const tenantId = this.ensureTenant(tenant);
+    return this.examsService.decideApplication(tenantId, user, id, dto);
+  }
 }

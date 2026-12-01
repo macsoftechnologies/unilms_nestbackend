@@ -93,10 +93,23 @@ export class StudentsController {
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Query('studentId') studentId?: string,
+    @Query('programId') programId?: string,
+    @Query('cohortId') cohortId?: string,
+    @Query('sectionId') sectionId?: string,
+    @Query('status') status?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    const effectiveStudentId = await this.resolveStudentId(tenantId, user, studentId);
-    return this.studentsService.getCertificateRequests(tenantId, effectiveStudentId);
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    if (role === 'STUDENT' || role === 'PARENT') {
+      const effectiveStudentId = await this.resolveStudentId(tenantId, user, studentId);
+      return this.studentsService.getCertificateRequests(tenantId, effectiveStudentId);
+    }
+    return this.studentsService.getCertificateRequests(tenantId, studentId, {
+      programId,
+      cohortId,
+      sectionId,
+      status,
+    });
   }
 
   @Post('portal/certificate-requests')
@@ -109,6 +122,32 @@ export class StudentsController {
     const tenantId = this.getTenantId(tenant, user);
     const effectiveStudentId = await this.resolveStudentId(tenantId, user, dto?.studentId);
     return this.studentsService.createCertificateRequest(tenantId, { ...dto, studentId: effectiveStudentId });
+  }
+
+  @Patch('portal/certificate-requests/:id/cancel')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Cancel a pending certificate request as the signed-in student' })
+  async cancelCertificateRequest(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.studentsService.cancelCertificateRequest(tenantId, user.studentId, id);
+  }
+
+  @Patch('portal/certificate-requests/:id/decide')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Approve (issue PDF) or reject a student certificate request' })
+  async decideCertificateRequest(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { decision: string; rejectReason?: string },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.studentsService.decideCertificateRequest(tenantId, user, id, dto);
   }
 
   @Get('portal/complaints')
@@ -204,7 +243,7 @@ export class StudentsController {
   }
 
   @Post('portal/exam-registrations')
-  @ApiOperation({ summary: 'Register for upcoming exam cycle and generate hall ticket' })
+  @ApiOperation({ summary: 'Submit exam registration application (Pending exams desk approval)' })
   async createExamRegistration(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
@@ -215,16 +254,38 @@ export class StudentsController {
     return this.studentsService.createExamRegistration(tenantId, { ...dto, studentId: effectiveStudentId });
   }
 
+  @Patch('portal/exam-registrations/:id/cancel')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Cancel a pending exam registration application' })
+  async cancelExamRegistration(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.studentsService.cancelExamRegistration(tenantId, user.studentId, id);
+  }
+
+  @Get('me/teachers')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'List faculty teaching the signed-in student current subjects and section' })
+  async getMyTeachers(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.studentsService.getMyTeachers(tenantId, user.studentId);
+  }
+
   @Get()
   @Roles('CAMPUS_ADMIN', 'FACULTY', 'SUPER_ADMIN')
-  @ApiOperation({ summary: 'List student profiles with cohort, program & search filters' })
+  @ApiOperation({ summary: 'List student profiles (Faculty scoped to allocated sections; HOD to department)' })
   async getStudents(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Query() query: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.studentsService.findAll(tenantId, query);
+    return this.studentsService.findAll(tenantId, query, user);
   }
 
   @Post()
@@ -293,6 +354,60 @@ export class StudentsController {
   ) {
     const tenantId = this.getTenantId(tenant, user);
     return this.studentsService.bulkPromote(tenantId, dto);
+  }
+
+  @Get('me/assignments')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'List assignments scoped to the signed-in student current subjects and section' })
+  async getMyAssignments(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.studentsService.getMyAssignments(tenantId, user.studentId);
+  }
+
+  @Get('me/materials')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'List study materials scoped to the signed-in student current subjects and section' })
+  async getMyMaterials(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.studentsService.getMyMaterials(tenantId, user.studentId);
+  }
+
+  @Get('me/leaves')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'List leave requests submitted by the signed-in student' })
+  async getMyLeaves(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.studentsService.getMyLeaves(tenantId, user.studentId);
+  }
+
+  @Post('me/leaves')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Submit a new leave request as the signed-in student' })
+  async createMyLeave(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Body() dto: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    const userId = user?.id || user?.userId || user?.sub;
+    return this.studentsService.createLeaveRequest(tenantId, user.studentId, userId, dto);
+  }
+
+  @Patch('me/leaves/:id/cancel')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Cancel a pending leave request as the signed-in student' })
+  async cancelMyLeave(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.studentsService.cancelLeaveRequest(tenantId, user.studentId, id);
   }
 
   @Post('bulk-import')

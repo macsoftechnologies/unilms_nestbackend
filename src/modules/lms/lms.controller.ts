@@ -9,6 +9,7 @@ import {
   Query,
   UnauthorizedException,
   ForbiddenException,
+  BadRequestException,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
 import { LmsService } from './lms.service';
@@ -81,45 +82,65 @@ export class LmsController {
   }
 
   @Post('courses/:id/enroll')
+  @Roles('STUDENT', 'CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
   @ApiOperation({ summary: 'Enroll student into a course' })
   async enrollCourse(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Param('id') id: string,
-    @Body('studentId') studentId: string,
+    @Body('studentId') studentId?: string,
   ) {
     const role = (user?.role || '').toUpperCase().replace(/-/g, '_');
-    const targetStudentId = role === 'STUDENT' ? (user.studentId || studentId) : studentId;
+    let targetStudentId: string;
+    if (role === 'STUDENT') {
+      if (!user?.studentId) {
+        throw new ForbiddenException('Student profile not linked to your account.');
+      }
+      targetStudentId = user.studentId;
+    } else {
+      if (!studentId) {
+        throw new BadRequestException('studentId is required when enrolling a student.');
+      }
+      targetStudentId = studentId;
+    }
     return this.lmsService.enrollCourse(this.ensureTenant(tenant, user), id, targetStudentId);
   }
 
   @Get('my-courses')
-  @ApiOperation({ summary: 'Get enrolled courses and progress for active student' })
-  async getMyCourses(
-    @CurrentTenant() tenant: Tenant,
-    @CurrentUser() user: any,
-    @Query('studentId') studentId?: string,
-  ) {
-    const role = (user?.role || '').toUpperCase().replace(/-/g, '_');
-    const effectiveStudentId = role === 'STUDENT' ? (user?.studentId || '') : (studentId || user?.studentId || '');
-    return this.lmsService.getMyCourses(this.ensureTenant(tenant, user), effectiveStudentId);
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Get enrolled courses and server-computed progress for signed-in student' })
+  async getMyCourses(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return this.lmsService.getMyCourses(this.ensureTenant(tenant, user), user.studentId);
   }
 
   @Patch('courses/:id/progress')
-  @ApiOperation({ summary: 'Update student course completion percentage' })
-  async updateProgress(
+  @ApiOperation({ summary: 'Blocked: course progress is computed on the server from completed lessons' })
+  async updateProgress() {
+    throw new ForbiddenException('Course progress cannot be set directly; it is calculated by the server from completed lessons.');
+  }
+
+  @Post('lessons/:lessonId/progress')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Record video/lesson heartbeat progress (server caps watched time to real elapsed time)' })
+  async recordLessonProgress(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
-    @Param('id') id: string,
-    @Body() body: { studentId: string; progressPct: number },
+    @Param('lessonId') lessonId: string,
+    @Body() dto: { deltaSeconds?: number; positionSeconds?: number },
   ) {
-    const role = (user?.role || '').toUpperCase().replace(/-/g, '_');
-    const effectiveStudentId = role === 'STUDENT' ? (user?.studentId || '') : (body.studentId || user?.studentId || '');
-    return this.lmsService.updateProgress(
-      this.ensureTenant(tenant, user),
-      id,
-      effectiveStudentId,
-      Number(body.progressPct) || 0,
-    );
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return this.lmsService.recordLessonProgress(this.ensureTenant(tenant, user), user.studentId, lessonId, dto);
+  }
+
+  @Post('courses/:id/license')
+  @Roles('SUPER_ADMIN')
+  @ApiOperation({ summary: 'License a platform/creator course to a specific college tenant' })
+  async licenseCourse(
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { tenantId: string },
+  ) {
+    return this.lmsService.licenseCourseToTenant(id, dto.tenantId, user?.name || user?.email);
   }
 }

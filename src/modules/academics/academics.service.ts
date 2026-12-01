@@ -6,6 +6,7 @@ import { ALL_PERMISSION_IDS, sanitizePermissions } from '../../common/access/per
 import { STANDARD_PROGRAM_OUTCOMES, getStandardOutcomesForProgram } from '../obe/obe.service';
 import { AuditService } from '../../common/audit/audit.service';
 import { assertSameTenant } from '../../common/tenant-scope';
+import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
 
 @Injectable()
 export class AcademicsService {
@@ -37,12 +38,23 @@ export class AcademicsService {
       throw new ConflictException(`Department with code "${code}" already exists in this institution.`);
     }
 
+    let headOfDepartment = dto.headOfDepartment || null;
+    if (dto.headStaffId) {
+      const hodStaff = await this.prisma.staffProfile.findFirst({
+        where: { id: dto.headStaffId, tenantId },
+        select: { id: true, firstName: true, lastName: true },
+      });
+      if (!hodStaff) throw new BadRequestException('Selected Head of Department staff profile not found.');
+      headOfDepartment = `${hodStaff.firstName} ${hodStaff.lastName || ''}`.trim();
+    }
+
     const created = await this.prisma.department.create({
       data: {
         tenantId,
         code,
         name: dto.name,
-        headOfDepartment: dto.headOfDepartment || null,
+        headOfDepartment,
+        headStaffId: dto.headStaffId || null,
         status: dto.status || 'active',
       },
     });
@@ -60,12 +72,27 @@ export class AcademicsService {
   async updateDepartment(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.department.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Department not found in this institution');
+    let headOfDepartment = dto.headOfDepartment;
+    if (dto.headStaffId !== undefined) {
+      if (dto.headStaffId) {
+        const hodStaff = await this.prisma.staffProfile.findFirst({
+          where: { id: dto.headStaffId, tenantId },
+          select: { id: true, firstName: true, lastName: true },
+        });
+        if (!hodStaff) throw new BadRequestException('Selected Head of Department staff profile not found.');
+        headOfDepartment = `${hodStaff.firstName} ${hodStaff.lastName || ''}`.trim();
+      } else {
+        headOfDepartment = null;
+      }
+    }
+
     const updated = await this.prisma.department.update({
       where: { id },
       data: {
         name: dto.name,
         code: dto.code ? dto.code.toUpperCase().trim() : undefined,
-        headOfDepartment: dto.headOfDepartment,
+        headOfDepartment,
+        headStaffId: dto.headStaffId !== undefined ? (dto.headStaffId || null) : undefined,
         status: dto.status,
       },
     });
@@ -424,10 +451,29 @@ export class AcademicsService {
           include: { department: true },
         },
         academicYear: true,
+        regulation: true,
         sections: true,
       },
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  private async resolveCohortRegulationId(tenantId: string, requestedRegulationId?: string | null): Promise<string | null> {
+    if (requestedRegulationId) {
+      const reg = await this.prisma.regulation.findFirst({ where: { id: requestedRegulationId, tenantId } });
+      if (!reg) throw new BadRequestException('Selected regulation does not belong to this institution.');
+      return reg.id;
+    }
+    const activeRegs = await this.prisma.regulation.findMany({
+      where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
+      select: { id: true },
+      take: 2,
+    });
+    if (activeRegs.length === 1) return activeRegs[0].id;
+    if (activeRegs.length > 1) {
+      throw new BadRequestException('Multiple curriculum regulations exist. Please select a regulation for this batch.');
+    }
+    return null;
   }
 
   async createCohort(tenantId: string, dto: any) {
@@ -459,11 +505,14 @@ export class AcademicsService {
       }
     }
 
+    const regulationId = await this.resolveCohortRegulationId(tenantId, dto.regulationId || null);
+
     const cohort = await this.prisma.cohort.create({
       data: {
         tenantId,
         programId: dto.programId,
         academicYearId: dto.academicYearId || null,
+        regulationId,
         name: dto.name,
         semesterName: dto.semesterName || 'Semester 1',
         status: 'active',
@@ -481,7 +530,7 @@ export class AcademicsService {
             ],
         },
       },
-      include: { sections: true, program: true },
+      include: { sections: true, program: true, regulation: true },
     });
     await this.auditService?.log({
       tenantId,
@@ -497,16 +546,23 @@ export class AcademicsService {
   async updateCohort(tenantId: string, id: string, dto: any) {
     const cohort = await this.prisma.cohort.findFirst({ where: { id, tenantId } });
     if (!cohort) throw new NotFoundException(`Cohort not found.`);
+    let regulationId = cohort.regulationId;
+    if (dto.regulationId !== undefined) {
+      regulationId = dto.regulationId
+        ? await this.resolveCohortRegulationId(tenantId, dto.regulationId)
+        : null;
+    }
     const updated = await this.prisma.cohort.update({
       where: { id },
       data: {
         name: dto.name !== undefined ? dto.name : cohort.name,
         programId: dto.programId !== undefined ? dto.programId : cohort.programId,
         academicYearId: dto.academicYearId !== undefined ? dto.academicYearId : cohort.academicYearId,
+        regulationId,
         semesterName: dto.semesterName !== undefined ? dto.semesterName : cohort.semesterName,
         status: dto.status !== undefined ? dto.status : cohort.status,
       },
-      include: { sections: true, program: true, academicYear: true },
+      include: { sections: true, program: true, academicYear: true, regulation: true },
     });
     await this.auditService?.logDiff({
       tenantId,
@@ -1472,32 +1528,171 @@ export class AcademicsService {
     return { success: true };
   }
 
+  private async resolveStaffForUser(tenantId: string, user: any) {
+    const userId = user?.id || user?.userId || user?.sub;
+    if (!userId) return null;
+    return this.prisma.staffProfile.findFirst({
+      where: { tenantId, userId },
+      select: { id: true, firstName: true, lastName: true, departmentId: true, designation: true },
+    });
+  }
+
+  private async isHodForDepartment(tenantId: string, user: any, departmentId?: string | null): Promise<boolean> {
+    if (!departmentId) return false;
+    const staff = await this.resolveStaffForUser(tenantId, user);
+    if (!staff) return false;
+    const dept = await this.prisma.department.findFirst({
+      where: { id: departmentId, tenantId, headStaffId: staff.id },
+      select: { id: true },
+    });
+    return Boolean(dept);
+  }
+
   // --- STUDY MATERIALS ---
-  async getStudyMaterials(tenantId: string, query?: { subjectId?: string }) {
+  async getStudyMaterials(tenantId: string, query?: { subjectId?: string; sectionId?: string }) {
     const where: any = { tenantId };
-    if (query?.subjectId) where.subjectId = query.subjectId;
+    if (query?.subjectId && query.subjectId !== 'ALL') where.subjectId = query.subjectId;
+    if (query?.sectionId && query.sectionId !== 'ALL') where.sectionId = query.sectionId;
     return this.prisma.studyMaterial.findMany({
       where,
-      include: { subject: true, cohort: true },
+      include: {
+        subject: true,
+        cohort: true,
+        section: { select: { id: true, name: true } },
+        file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+        createdBy: { select: { id: true, firstName: true, lastName: true } },
+      },
       orderBy: { createdAt: 'desc' },
     });
   }
 
-  async createStudyMaterial(tenantId: string, dto: any) {
+  private async assertCanManageAcademicItem(
+    tenantId: string,
+    user: any,
+    item: { createdByStaffId?: string | null; subjectId: string; sectionId?: string | null; subject?: { departmentId?: string | null } | null },
+    allowHod = true,
+  ) {
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const isAdmin = role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin);
+    if (isAdmin) return;
+
+    const staff = await this.resolveStaffForUser(tenantId, user);
+    if (!staff) {
+      throw new ForbiddenException('Staff profile not linked to your account.');
+    }
+    if (item.createdByStaffId && item.createdByStaffId === staff.id) {
+      return;
+    }
+    const ownsAlloc = await this.prisma.facultySubjectAllocation.findFirst({
+      where: {
+        tenantId,
+        staffId: staff.id,
+        subjectId: item.subjectId,
+        ...(item.sectionId ? { sectionId: item.sectionId } : {}),
+      },
+      select: { id: true },
+    });
+    if (ownsAlloc) return;
+
+    if (allowHod && (await this.isHodForDepartment(tenantId, user, item.subject?.departmentId))) {
+      return;
+    }
+    throw new ForbiddenException('You do not have permission to modify or grade this record.');
+  }
+
+  async createStudyMaterial(tenantId: string, dto: any, user?: any) {
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const isAdmin = role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin);
+    const staff = user ? await this.resolveStaffForUser(tenantId, user) : null;
+
+    let subjectId: string | undefined = dto.subjectId;
+    let sectionId: string | null = dto.sectionId || null;
+    let cohortId: string | null = dto.cohortId || null;
+
+    if (dto.allocationId || (!isAdmin && role === 'FACULTY')) {
+      if (!staff) {
+        throw new ForbiddenException('Staff profile not linked to your account.');
+      }
+      const allocWhere: any = { tenantId, staffId: staff.id };
+      if (dto.allocationId) {
+        allocWhere.id = dto.allocationId;
+      } else {
+        if (subjectId) allocWhere.subjectId = subjectId;
+        if (sectionId) allocWhere.sectionId = sectionId;
+        else if (cohortId) allocWhere.cohortId = cohortId;
+      }
+      const matches = await this.prisma.facultySubjectAllocation.findMany({
+        where: allocWhere,
+        take: 2,
+      });
+      if (matches.length === 0) {
+        throw new ForbiddenException('You can only post study materials for your own allocated subject and section.');
+      }
+      if (matches.length > 1 && !dto.allocationId) {
+        throw new BadRequestException('Please select a specific section allocation for this subject.');
+      }
+      const alloc = matches[0];
+      subjectId = alloc.subjectId;
+      sectionId = alloc.sectionId;
+      cohortId = alloc.cohortId;
+    }
+
+    if (!subjectId) throw new BadRequestException('Subject is required.');
+    const subject = await this.prisma.subject.findFirst({ where: { id: subjectId, tenantId } });
+    if (!subject) throw new NotFoundException('Subject not found in this institution.');
+
+    if (sectionId) {
+      const section = await this.prisma.section.findFirst({ where: { id: sectionId, tenantId } });
+      if (!section) throw new NotFoundException('Selected section not found in this institution.');
+      cohortId = section.cohortId;
+    } else if (cohortId) {
+      const cohort = await this.prisma.cohort.findFirst({ where: { id: cohortId, tenantId } });
+      if (!cohort) throw new NotFoundException('Selected batch not found in this institution.');
+    }
+
+    let fileId: string | null = dto.fileId || null;
+    let fileName: string | null = dto.fileName || dto.file_name || null;
+    let fileUrl: string | null = dto.fileUrl || dto.url || null;
+
+    if (fileUrl && String(fileUrl).startsWith('https://storage.unilms.edu/')) {
+      fileUrl = null;
+    }
+
+    if (fileId) {
+      const stored = await this.prisma.storedFile.findFirst({
+        where: { id: fileId, tenantId, purpose: 'material' },
+      });
+      if (!stored) throw new BadRequestException('Uploaded material file not found.');
+      fileName = stored.originalName;
+      fileUrl = null;
+    }
+
+    const uploaderName = staff
+      ? `${staff.firstName} ${staff.lastName || ''}`.trim()
+      : user?.name || dto.uploadedBy || 'Academic Faculty';
+
     const created = await this.prisma.studyMaterial.create({
       data: {
         tenantId,
-        subjectId: dto.subjectId,
-        cohortId: dto.cohortId || null,
+        subjectId: subject.id,
+        cohortId,
+        sectionId,
+        fileId,
+        createdByStaffId: staff?.id || null,
         title: dto.title,
         description: dto.description || '',
         type: dto.type || 'PDF',
-        fileUrl: dto.fileUrl || dto.url || '',
-        fileName: dto.fileName || dto.file_name || '',
-        uploadedBy: dto.uploadedBy || 'Academic Faculty',
+        fileUrl,
+        fileName,
+        uploadedBy: uploaderName,
         status: dto.status || 'active',
       },
-      include: { subject: true },
+      include: {
+        subject: true,
+        cohort: true,
+        section: { select: { id: true, name: true } },
+        file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+      },
     });
     await this.auditService?.log({
       tenantId,
@@ -1510,9 +1705,15 @@ export class AcademicsService {
     return created;
   }
 
-  async deleteStudyMaterial(tenantId: string, id: string) {
-    const mat = await this.prisma.studyMaterial.findFirst({ where: { id, tenantId } });
+  async deleteStudyMaterial(tenantId: string, id: string, user?: any) {
+    const mat = await this.prisma.studyMaterial.findFirst({
+      where: { id, tenantId },
+      include: { subject: { select: { departmentId: true } } },
+    });
     if (!mat) throw new NotFoundException('Material not found.');
+    if (user) {
+      await this.assertCanManageAcademicItem(tenantId, user, mat, true);
+    }
     await this.prisma.studyMaterial.delete({ where: { id } });
     await this.auditService?.log({
       tenantId,
@@ -1526,22 +1727,55 @@ export class AcademicsService {
     return { success: true };
   }
 
-  async updateStudyMaterial(tenantId: string, id: string, dto: any) {
-    const mat = await this.prisma.studyMaterial.findFirst({ where: { id, tenantId } });
+  async updateStudyMaterial(tenantId: string, id: string, dto: any, user?: any) {
+    const mat = await this.prisma.studyMaterial.findFirst({
+      where: { id, tenantId },
+      include: { subject: { select: { departmentId: true } } },
+    });
     if (!mat) throw new NotFoundException('Material not found.');
+    if (user) {
+      await this.assertCanManageAcademicItem(tenantId, user, mat, true);
+    }
+
+    let sectionId = dto.sectionId !== undefined ? dto.sectionId : mat.sectionId;
+    let cohortId = dto.cohortId !== undefined ? dto.cohortId : mat.cohortId;
+    if (dto.sectionId) {
+      const sec = await this.prisma.section.findFirst({ where: { id: dto.sectionId, tenantId } });
+      if (!sec) throw new NotFoundException('Section not found.');
+      cohortId = sec.cohortId;
+    }
+
+    let fileId = dto.fileId !== undefined ? dto.fileId : mat.fileId;
+    let fileName = dto.fileName !== undefined ? (dto.fileName || dto.file_name) : mat.fileName;
+    let fileUrl = dto.fileUrl !== undefined || dto.url !== undefined ? (dto.fileUrl || dto.url || null) : mat.fileUrl;
+    if (fileUrl && String(fileUrl).startsWith('https://storage.unilms.edu/')) fileUrl = null;
+    if (dto.fileId) {
+      const stored = await this.prisma.storedFile.findFirst({ where: { id: dto.fileId, tenantId, purpose: 'material' } });
+      if (!stored) throw new BadRequestException('Uploaded material file not found.');
+      fileName = stored.originalName;
+      fileUrl = null;
+    }
+
     const updated = await this.prisma.studyMaterial.update({
       where: { id },
       data: {
         ...(dto.subjectId && { subjectId: dto.subjectId }),
-        ...(dto.cohortId !== undefined && { cohortId: dto.cohortId }),
+        cohortId,
+        sectionId,
+        fileId,
         ...(dto.title && { title: dto.title }),
         ...(dto.description !== undefined && { description: dto.description }),
         ...(dto.type && { type: dto.type }),
-        ...(dto.fileUrl !== undefined && { fileUrl: dto.fileUrl || dto.url }),
-        ...(dto.fileName !== undefined && { fileName: dto.fileName || dto.file_name }),
+        fileUrl,
+        fileName,
         ...(dto.status && { status: dto.status }),
       },
-      include: { subject: true },
+      include: {
+        subject: true,
+        cohort: true,
+        section: { select: { id: true, name: true } },
+        file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+      },
     });
     await this.auditService?.logDiff({
       tenantId,
@@ -1558,50 +1792,142 @@ export class AcademicsService {
   }
 
   // --- CONTINUOUS ASSESSMENTS & ASSIGNMENTS ---
-  async getAssessments(tenantId: string, query?: { subjectId?: string; cohortName?: string }) {
+  async getAssessments(tenantId: string, query?: { subjectId?: string; cohortName?: string; kind?: string }) {
     const where: any = { tenantId };
     if (query?.subjectId && query.subjectId !== 'ALL') where.subjectId = query.subjectId;
     if (query?.cohortName && query.cohortName !== 'ALL') where.cohortName = query.cohortName;
+    if (query?.kind && query.kind !== 'ALL') where.kind = String(query.kind).toUpperCase();
 
     return this.prisma.continuousAssessment.findMany({
       where,
       include: {
         subject: { select: { id: true, name: true, code: true, departmentId: true } },
-        _count: { select: { marks: true } },
+        cohort: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+        createdBy: { select: { id: true, firstName: true, lastName: true } },
+        _count: { select: { marks: true, submissions: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
   }
 
-  async createAssessment(tenantId: string, dto: any) {
+  async createAssessment(tenantId: string, dto: any, user?: any) {
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const isAdmin = role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin);
+    const staff = user ? await this.resolveStaffForUser(tenantId, user) : null;
+
+    const kind =
+      String(dto.kind || '').toUpperCase() === 'ASSIGNMENT' ||
+      String(dto.examType || dto.type || '').toLowerCase().includes('assignment')
+        ? 'ASSIGNMENT'
+        : 'INTERNAL';
+
+    let subjectId: string | undefined = dto.subjectId;
+    let cohortId: string | null = dto.cohortId || null;
+    let sectionId: string | null = dto.sectionId || null;
+    let cohortName: string = dto.cohortName || dto.cohort_name || '';
+    let createdByStaffId: string | null = staff?.id || null;
+
+    if (dto.allocationId || (!isAdmin && role === 'FACULTY')) {
+      if (!staff) {
+        throw new ForbiddenException('Staff profile not linked to your account.');
+      }
+      if (!dto.allocationId && !isAdmin) {
+        throw new BadRequestException('Please select a subject-section allocation (allocationId) for this assignment.');
+      }
+      const alloc = await this.prisma.facultySubjectAllocation.findFirst({
+        where: { tenantId, staffId: staff.id, id: dto.allocationId },
+        include: { cohort: true, section: true, subject: true },
+      });
+      if (!alloc) {
+        throw new ForbiddenException('You can only create assessments or assignments for your own allocated subject and section.');
+      }
+      subjectId = alloc.subjectId;
+      cohortId = alloc.cohortId;
+      sectionId = alloc.sectionId;
+      cohortName =
+        alloc.cohort && alloc.section
+          ? `${alloc.cohort.name} • ${alloc.section.name}`
+          : alloc.cohortName || alloc.subject?.name || 'Assigned Section';
+      createdByStaffId = staff.id;
+    } else {
+      if (!subjectId) throw new BadRequestException('Subject is required.');
+      const subject = await this.prisma.subject.findFirst({ where: { id: subjectId, tenantId } });
+      if (!subject) throw new NotFoundException('Subject not found in this institution.');
+      if (sectionId) {
+        const sec = await this.prisma.section.findFirst({
+          where: { id: sectionId, tenantId },
+          include: { cohort: true },
+        });
+        if (!sec) throw new NotFoundException('Selected section not found in this institution.');
+        cohortId = sec.cohortId;
+        if (!cohortName) cohortName = sec.cohort ? `${sec.cohort.name} • ${sec.name}` : sec.name;
+      } else if (cohortId) {
+        const coh = await this.prisma.cohort.findFirst({ where: { id: cohortId, tenantId } });
+        if (!coh) throw new NotFoundException('Selected batch not found in this institution.');
+        if (!cohortName) cohortName = coh.name;
+      }
+      if (!cohortName) cohortName = subject.name;
+    }
+
+    const rawDue = dto.dueAt || dto.dueDate || dto.assessmentDate;
+    const dueAt = rawDue ? new Date(rawDue) : null;
+    if (dueAt && Number.isNaN(dueAt.getTime())) {
+      throw new BadRequestException('Invalid due date format.');
+    }
+
+    const rawSubType = String(dto.submissionType || 'BOTH').toUpperCase();
+    const submissionType = ['TEXT', 'FILE', 'BOTH'].includes(rawSubType) ? rawSubType : 'BOTH';
+
     const created = await this.prisma.continuousAssessment.create({
       data: {
         tenantId,
-        subjectId: dto.subjectId,
+        subjectId: subjectId!,
+        cohortId,
+        sectionId,
+        createdByStaffId,
         name: dto.name || dto.title || 'Course Assignment',
-        cohortName: dto.cohortName || dto.cohort_name || 'General Batch',
-        examType: dto.examType || dto.type || 'Assignment',
+        cohortName,
+        kind,
+        examType: dto.examType || dto.type || (kind === 'ASSIGNMENT' ? 'Assignment' : 'Internal Assessment'),
+        description: dto.description || null,
         maxMarks: dto.maxMarks ? parseFloat(String(dto.maxMarks)) : 50.0,
         weightage: dto.weightage ? parseFloat(String(dto.weightage)) : 20.0,
-        assessmentDate: dto.assessmentDate || dto.dueDate ? new Date(dto.assessmentDate || dto.dueDate) : new Date(),
+        assessmentDate: dueAt || new Date(),
+        dueAt,
+        allowLateSubmission: Boolean(dto.allowLateSubmission),
+        submissionType,
         status: dto.status || 'ACTIVE',
       },
-      include: { subject: true },
+      include: {
+        subject: true,
+        cohort: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+      },
     });
     await this.auditService?.log({
       tenantId,
       module: 'Academics',
-      subModule: 'Assessments',
+      subModule: kind === 'ASSIGNMENT' ? 'Assignments' : 'Assessments',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Assessment: ${created.name} (${created.subject?.code || ''})`,
+      recordLabel: `${kind === 'ASSIGNMENT' ? 'Assignment' : 'Assessment'}: ${created.name} (${created.subject?.code || ''})`,
     });
     return created;
   }
 
-  async updateAssessment(tenantId: string, id: string, dto: any) {
-    const existing = await this.prisma.continuousAssessment.findFirst({ where: { id, tenantId } });
+  async updateAssessment(tenantId: string, id: string, dto: any, user?: any) {
+    const existing = await this.prisma.continuousAssessment.findFirst({
+      where: { id, tenantId },
+      include: { subject: { select: { departmentId: true } } },
+    });
     if (!existing) throw new NotFoundException('Assessment not found.');
+    if (user) {
+      await this.assertCanManageAcademicItem(tenantId, user, existing, true);
+    }
+
+    const rawDue = dto.dueAt !== undefined ? dto.dueAt : dto.dueDate;
+    const dueAt = rawDue ? new Date(rawDue) : rawDue === null ? null : existing.dueAt;
 
     const updated = await this.prisma.continuousAssessment.update({
       where: { id },
@@ -1609,12 +1935,16 @@ export class AcademicsService {
         name: dto.name || dto.title || existing.name,
         cohortName: dto.cohortName || dto.cohort_name || existing.cohortName,
         examType: dto.examType || dto.type || existing.examType,
+        description: dto.description !== undefined ? dto.description : existing.description,
         maxMarks: dto.maxMarks ? parseFloat(String(dto.maxMarks)) : existing.maxMarks,
         weightage: dto.weightage ? parseFloat(String(dto.weightage)) : existing.weightage,
         assessmentDate: dto.assessmentDate || dto.dueDate ? new Date(dto.assessmentDate || dto.dueDate) : existing.assessmentDate,
+        dueAt,
+        allowLateSubmission: dto.allowLateSubmission !== undefined ? Boolean(dto.allowLateSubmission) : existing.allowLateSubmission,
+        submissionType: dto.submissionType ? String(dto.submissionType).toUpperCase() : existing.submissionType,
         status: dto.status || existing.status,
       },
-      include: { subject: true },
+      include: { subject: true, cohort: true, section: true },
     });
     await this.auditService?.logDiff({
       tenantId,
@@ -1630,9 +1960,24 @@ export class AcademicsService {
     return updated;
   }
 
-  async deleteAssessment(tenantId: string, id: string) {
-    const existing = await this.prisma.continuousAssessment.findFirst({ where: { id, tenantId } });
+  async deleteAssessment(tenantId: string, id: string, user?: any) {
+    const existing = await this.prisma.continuousAssessment.findFirst({
+      where: { id, tenantId },
+      include: { subject: { select: { departmentId: true } } },
+    });
     if (!existing) throw new NotFoundException('Assessment not found.');
+    if (user) {
+      await this.assertCanManageAcademicItem(tenantId, user, existing, true);
+    }
+    const [subCount, markCount] = await Promise.all([
+      this.prisma.assignmentSubmission.count({ where: { tenantId, assessmentId: id } }),
+      this.prisma.continuousAssessmentMark.count({ where: { tenantId, assessmentId: id } }),
+    ]);
+    if (subCount > 0 || markCount > 0) {
+      throw new BadRequestException(
+        'Cannot delete an assessment or assignment that already has student submissions or marks. Close it instead.',
+      );
+    }
     await this.prisma.continuousAssessment.delete({ where: { id } });
     await this.auditService?.log({
       tenantId,
@@ -1668,13 +2013,54 @@ export class AcademicsService {
     });
   }
 
-  async saveAssessmentMarks(tenantId: string, assessmentId: string, marks: Array<{
-    studentId: string;
-    score: number;
-    remarks?: string;
-  }>) {
+  async saveAssessmentMarks(
+    tenantId: string,
+    assessmentId: string,
+    marks: Array<{
+      studentId: string;
+      score: number;
+      remarks?: string;
+    }>,
+    user?: any,
+  ) {
+    const assessment = await this.prisma.continuousAssessment.findFirst({
+      where: { id: assessmentId, tenantId },
+      include: { subject: { select: { departmentId: true } } },
+    });
+    if (!assessment) throw new NotFoundException('Assessment not found.');
+    if (user) {
+      await this.assertCanManageAcademicItem(tenantId, user, assessment, false);
+    }
+
+    const maxMarks = Number(assessment.maxMarks || 100);
+    const studentIds = Array.from(new Set(marks.map((m) => m.studentId).filter(Boolean)));
+    if (!assessment.sectionId && !assessment.cohortId) {
+      throw new BadRequestException('Assessment has no section or batch assigned.');
+    }
+
+    if (studentIds.length > 0) {
+      const allowedStudents = await this.prisma.studentProfile.findMany({
+        where: {
+          tenantId,
+          id: { in: studentIds },
+          ...(assessment.sectionId
+            ? { sectionId: assessment.sectionId }
+            : assessment.cohortId
+            ? { cohortId: assessment.cohortId }
+            : {}),
+        },
+        select: { id: true },
+      });
+      if (allowedStudents.length !== studentIds.length) {
+        throw new ForbiddenException('Marks can only be saved for students enrolled in this assessment section.');
+      }
+    }
+
     const ops = marks.map((m) => {
       const scoreVal = Number(m.score) || 0;
+      if (!Number.isFinite(scoreVal) || scoreVal < 0 || scoreVal > maxMarks) {
+        throw new BadRequestException(`Score must be between 0 and ${maxMarks}.`);
+      }
       return this.prisma.continuousAssessmentMark.upsert({
         where: {
           tenantId_assessmentId_studentId: {
@@ -1711,91 +2097,304 @@ export class AcademicsService {
     return { success: true, count: marks.length };
   }
 
-  async submitAssessment(tenantId: string, assessmentId: string, studentId: string, dto: any, userRole?: string) {
-    let isDbAssessment = false;
-    try {
-      const assessment = await this.prisma.continuousAssessment.findFirst({
-        where: { id: assessmentId, tenantId },
-      });
-      isDbAssessment = !!assessment;
-    } catch {}
+  async getAssessmentSubmissions(tenantId: string, assessmentId: string, user: any) {
+    const assessment = await this.prisma.continuousAssessment.findFirst({
+      where: { id: assessmentId, tenantId },
+      include: {
+        subject: { select: { id: true, code: true, name: true, departmentId: true } },
+        cohort: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+      },
+    });
+    if (!assessment) throw new NotFoundException('Assignment not found.');
 
-    const isStudent = (userRole || '').toUpperCase() === 'STUDENT';
-    const submissionRemarks = dto.remarks || (dto.essayText ? `Submitted essay (${dto.essayText.length} chars). ${dto.fileName || ''}` : `Uploaded deliverable: ${dto.fileName || 'Archive'}`);
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const isAdmin = role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin);
 
-    if (isDbAssessment) {
-      const existing = await this.prisma.continuousAssessmentMark.findUnique({
+    if (!isAdmin) {
+      const staff = await this.resolveStaffForUser(tenantId, user);
+      if (!staff) throw new ForbiddenException('Staff profile required.');
+      const ownsCreation = assessment.createdByStaffId === staff.id;
+      const hasAlloc = await this.prisma.facultySubjectAllocation.findFirst({
         where: {
-          tenantId_assessmentId_studentId: {
-            tenantId,
-            assessmentId,
-            studentId,
-          },
+          tenantId,
+          staffId: staff.id,
+          subjectId: assessment.subjectId,
+          ...(assessment.sectionId ? { sectionId: assessment.sectionId } : {}),
+        },
+        select: { id: true },
+      });
+      const isHod = await this.isHodForDepartment(tenantId, user, assessment.subject?.departmentId);
+      if (!ownsCreation && !hasAlloc && !isHod) {
+        throw new ForbiddenException('Only the allocated faculty member, department HOD, or administrator can view submissions.');
+      }
+    }
+
+    const studentWhere: any = { tenantId, status: { in: ['Active', 'active'] } };
+    if (assessment.sectionId) {
+      studentWhere.sectionId = assessment.sectionId;
+    } else if (assessment.cohortId) {
+      studentWhere.cohortId = assessment.cohortId;
+    } else {
+      studentWhere.id = '__none__';
+    }
+
+    const [students, submissions] = await Promise.all([
+      this.prisma.studentProfile.findMany({
+        where: studentWhere,
+        select: { id: true, rollNumber: true, firstName: true, lastName: true, email: true },
+        orderBy: { rollNumber: 'asc' },
+      }),
+      this.prisma.assignmentSubmission.findMany({
+        where: { tenantId, assessmentId },
+        include: {
+          file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+          gradedBy: { select: { id: true, firstName: true, lastName: true } },
+        },
+      }),
+    ]);
+
+    const subMap = new Map(submissions.map((s) => [s.studentId, s]));
+    const rows = students.map((st) => {
+      const sub = subMap.get(st.id) || null;
+      let displayStatus = 'Not submitted';
+      if (sub) {
+        if (sub.status === 'GRADED') displayStatus = 'Graded';
+        else if (sub.status === 'RETURNED') displayStatus = 'Returned';
+        else displayStatus = sub.isLate ? 'Late' : 'Submitted';
+      }
+      return {
+        studentId: st.id,
+        rollNumber: st.rollNumber,
+        studentName: `${st.firstName} ${st.lastName || ''}`.trim(),
+        email: st.email,
+        submissionId: sub?.id || null,
+        status: sub?.status || 'NOT_SUBMITTED',
+        displayStatus,
+        isLate: sub?.isLate || false,
+        text: sub?.text || null,
+        file: sub?.file || null,
+        submittedAt: sub?.submittedAt || null,
+        score: sub?.score !== null && sub?.score !== undefined ? Number(sub.score) : null,
+        feedback: sub?.feedback || null,
+        gradedAt: sub?.gradedAt || null,
+      };
+    });
+
+    return { assessment, submissions: rows };
+  }
+
+  async gradeSubmission(tenantId: string, submissionId: string, dto: any, user: any) {
+    const submission = await this.prisma.assignmentSubmission.findFirst({
+      where: { id: submissionId, tenantId },
+      include: {
+        assessment: {
+          include: { subject: { select: { id: true, departmentId: true } } },
+        },
+      },
+    });
+    if (!submission) throw new NotFoundException('Submission not found.');
+
+    const staff = await this.resolveStaffForUser(tenantId, user);
+    if (!staff) {
+      throw new ForbiddenException('Only the allocated faculty member can grade this submission.');
+    }
+
+    const ownsCreation = submission.assessment.createdByStaffId === staff.id;
+    const ownsAllocation = await this.prisma.facultySubjectAllocation.findFirst({
+      where: {
+        tenantId,
+        staffId: staff.id,
+        subjectId: submission.assessment.subjectId,
+        ...(submission.assessment.sectionId ? { sectionId: submission.assessment.sectionId } : {}),
+      },
+      select: { id: true },
+    });
+    if (!ownsCreation && !ownsAllocation) {
+      throw new ForbiddenException('Only the faculty member whose allocation owns this assignment can grade it.');
+    }
+
+    const numericScore = Number(dto.score);
+    const maxMarks = Number(submission.assessment.maxMarks || 100);
+    if (!Number.isFinite(numericScore) || numericScore < 0 || numericScore > maxMarks) {
+      throw new BadRequestException(`Score must be between 0 and ${maxMarks}.`);
+    }
+    const feedback = dto.feedback !== undefined ? String(dto.feedback || '').trim() : submission.feedback;
+    const now = new Date();
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const graded = await tx.assignmentSubmission.update({
+        where: { id: submission.id },
+        data: {
+          score: numericScore,
+          feedback: feedback || null,
+          status: 'GRADED',
+          gradedByStaffId: staff.id,
+          gradedAt: now,
+        },
+        include: {
+          file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
         },
       });
 
-      // Students cannot self-grade; marks are assigned by faculty
-      const assignedScore = isStudent ? (existing?.score ?? null) : (dto.score !== undefined ? Number(dto.score) : null);
-
-      return this.prisma.continuousAssessmentMark.upsert({
+      await tx.continuousAssessmentMark.upsert({
         where: {
           tenantId_assessmentId_studentId: {
             tenantId,
-            assessmentId,
-            studentId,
+            assessmentId: submission.assessmentId,
+            studentId: submission.studentId,
           },
         },
         update: {
-          score: assignedScore,
-          remarks: submissionRemarks,
+          score: numericScore,
+          remarks: feedback || 'Graded',
         },
         create: {
           tenantId,
-          assessmentId,
-          studentId,
-          score: assignedScore,
-          remarks: submissionRemarks,
+          assessmentId: submission.assessmentId,
+          studentId: submission.studentId,
+          score: numericScore,
+          remarks: feedback || 'Graded',
         },
       });
+
+      return graded;
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Assignment Grading',
+      action: 'UPDATE',
+      recordId: submission.id,
+      recordLabel: `Graded assignment ${submission.assessment.name}: ${numericScore}/${maxMarks}`,
+      fieldChanged: 'score',
+      newValue: String(numericScore),
+    });
+
+    return updated;
+  }
+
+  async submitAssessment(tenantId: string, assessmentId: string, studentId: string, dto: any, user?: any) {
+    const assessment = await this.prisma.continuousAssessment.findFirst({
+      where: { id: assessmentId, tenantId },
+      include: { subject: { select: { id: true, code: true, name: true } } },
+    });
+    if (!assessment) {
+      throw new NotFoundException('Assignment not found.');
+    }
+    if (assessment.kind !== 'ASSIGNMENT') {
+      throw new BadRequestException('Submissions are only accepted for assignments.');
+    }
+    if (String(assessment.status || '').toUpperCase() !== 'ACTIVE') {
+      throw new BadRequestException('This assignment is no longer accepting submissions.');
     }
 
-    const key = `${tenantId}:assessment_submission:${studentId}:${assessmentId}`;
-    const payload = {
-      tenantId,
-      studentId,
-      assessmentId,
-      submittedAt: new Date().toISOString(),
-      fileName: dto.fileName || null,
-      essayText: dto.essayText || null,
-      remarks: submissionRemarks,
-      score: isStudent ? null : (dto.score !== undefined ? Number(dto.score) : null),
-      status: 'Submitted',
-    };
+    const { student, subjects } = await getStudentCurrentSubjects(this.prisma, tenantId, studentId);
+    if (!student) {
+      throw new ForbiddenException('Student profile not found.');
+    }
+    const allowedSubjectIds = new Set(subjects.map((s) => s.id));
+    if (!allowedSubjectIds.has(assessment.subjectId)) {
+      throw new ForbiddenException('This assignment is not part of your current subjects.');
+    }
+    if (assessment.sectionId && assessment.sectionId !== student.sectionId) {
+      throw new ForbiddenException('This assignment belongs to a different class section.');
+    }
+    if (!assessment.sectionId && assessment.cohortId && assessment.cohortId !== student.cohortId) {
+      throw new ForbiddenException('This assignment belongs to a different batch.');
+    }
 
-    await this.prisma.platformSetting.upsert({
-      where: { key },
-      update: { value: payload },
-      create: { key, value: payload },
+    const existing = await this.prisma.assignmentSubmission.findUnique({
+      where: { assessmentId_studentId: { assessmentId, studentId } },
+    });
+    if (existing?.status === 'GRADED') {
+      throw new BadRequestException('This assignment has already been graded and cannot be resubmitted.');
+    }
+
+    const now = new Date();
+    let isLate = false;
+    if (assessment.dueAt && now > assessment.dueAt) {
+      if (!assessment.allowLateSubmission) {
+        throw new BadRequestException('The due date for this assignment has passed.');
+      }
+      isLate = true;
+    }
+
+    const text = dto.text !== undefined ? String(dto.text || '').trim() : (dto.essayText ? String(dto.essayText).trim() : null);
+    const fileId = dto.fileId || null;
+
+    if (assessment.submissionType === 'TEXT' && !text) {
+      throw new BadRequestException('Text response is required for this assignment.');
+    }
+    if (assessment.submissionType === 'FILE' && !fileId) {
+      throw new BadRequestException('A file upload is required for this assignment.');
+    }
+    if (!text && !fileId) {
+      throw new BadRequestException('Please provide text or upload a file to submit.');
+    }
+
+    if (fileId) {
+      const userId = user?.id || user?.userId || user?.sub;
+      const stored = await this.prisma.storedFile.findFirst({
+        where: { id: fileId, tenantId, purpose: 'submission' },
+      });
+      if (!stored) {
+        throw new BadRequestException('Uploaded submission file not found.');
+      }
+      if (userId && stored.uploadedByUserId !== userId) {
+        throw new ForbiddenException('You can only attach files that you uploaded.');
+      }
+    }
+
+    const submission = await this.prisma.assignmentSubmission.upsert({
+      where: { assessmentId_studentId: { assessmentId, studentId } },
+      update: {
+        text: text || null,
+        fileId: fileId || null,
+        submittedAt: now,
+        isLate,
+        status: 'SUBMITTED',
+      },
+      create: {
+        tenantId,
+        assessmentId,
+        studentId,
+        text: text || null,
+        fileId: fileId || null,
+        submittedAt: now,
+        isLate,
+        status: 'SUBMITTED',
+      },
+      include: {
+        file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+      },
     });
 
     return {
       success: true,
-      submission: payload,
+      submission,
     };
   }
 
   async getStudentSubmission(tenantId: string, assessmentId: string, studentId: string) {
-    try {
-      const mark = await this.prisma.continuousAssessmentMark.findFirst({
-        where: { tenantId, assessmentId, studentId },
-      });
-      if (mark) return mark;
-    } catch {}
-
-    const key = `${tenantId}:assessment_submission:${studentId}:${assessmentId}`;
-    const setting = await this.prisma.platformSetting.findUnique({
-      where: { key },
+    const assessment = await this.prisma.continuousAssessment.findFirst({
+      where: { id: assessmentId, tenantId },
+      include: {
+        subject: { select: { id: true, code: true, name: true } },
+        section: { select: { id: true, name: true } },
+        cohort: { select: { id: true, name: true } },
+      },
     });
-    return setting?.value || null;
+    if (!assessment) throw new NotFoundException('Assignment not found.');
+
+    const submission = await this.prisma.assignmentSubmission.findUnique({
+      where: { assessmentId_studentId: { assessmentId, studentId } },
+      include: {
+        file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+      },
+    });
+
+    return { assessment, submission };
   }
 }

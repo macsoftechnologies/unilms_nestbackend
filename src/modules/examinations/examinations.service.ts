@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 
@@ -571,5 +571,244 @@ export class ExaminationsService {
       recordLabel: `Backlog record deleted (#${id})`,
     });
     return deleted;
+  }
+
+  // --- EXAM APPLICATIONS DESK (Approve / Reject + Hall Ticket Sequence + Fee Invoice) ---
+  private async migrateLegacyExamApplicationsOnce(tenantId: string) {
+    const setting = await this.prisma.platformSetting.findFirst({
+      where: { key: 'exam_applications_live' },
+    });
+    if (!setting?.value) return;
+    let parsed: any[] = [];
+    try {
+      const val = typeof setting.value === 'string' ? JSON.parse(setting.value) : setting.value;
+      if (Array.isArray(val)) parsed = val;
+    } catch {
+      return;
+    }
+    if (parsed.length === 0) return;
+
+    for (const row of parsed) {
+      const studentId = row?.studentId;
+      if (!studentId) continue;
+      const examName = String(row?.examName || row?.examTitle || 'Semester Examination').trim();
+      const exists = await this.prisma.studentExamRegistration.findFirst({
+        where: { tenantId, studentId, examName },
+        select: { id: true },
+      });
+      if (!exists) {
+        await this.prisma.studentExamRegistration
+          .create({
+            data: {
+              tenantId,
+              studentId,
+              examId: row?.examId || null,
+              examName,
+              examType: row?.examType || 'Regular',
+              hallTicketNumber: row?.hallTicketNumber || null,
+              feeStatus: row?.feeStatus || 'Pending',
+              status: row?.status === 'Approved' || row?.status === 'Rejected' ? row.status : 'Pending',
+            },
+          })
+          .catch(() => null);
+      }
+    }
+    await this.prisma.platformSetting.update({
+      where: { id: setting.id },
+      data: { value: [] },
+    });
+  }
+
+  async getApplications(
+    tenantId: string,
+    query?: { programId?: string; cohortId?: string; sectionId?: string; examId?: string; status?: string },
+  ) {
+    await this.migrateLegacyExamApplicationsOnce(tenantId).catch(() => null);
+
+    const studentWhere: any = {};
+    if (query?.sectionId) studentWhere.sectionId = query.sectionId;
+    if (query?.cohortId) studentWhere.cohortId = query.cohortId;
+    if (query?.programId) studentWhere.programId = query.programId;
+
+    const where: any = { tenantId };
+    if (Object.keys(studentWhere).length > 0) where.student = studentWhere;
+    if (query?.examId) where.examId = query.examId;
+    if (query?.status && query.status !== 'All') where.status = query.status;
+
+    const rows = await this.prisma.studentExamRegistration.findMany({
+      where,
+      include: {
+        student: {
+          select: {
+            id: true,
+            rollNumber: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+            programId: true,
+            cohortId: true,
+            sectionId: true,
+            program: { select: { id: true, name: true, code: true } },
+            cohort: { select: { id: true, name: true } },
+            section: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    return rows.sort((a, b) => {
+      const aPend = a.status === 'Pending' ? 0 : 1;
+      const bPend = b.status === 'Pending' ? 0 : 1;
+      if (aPend !== bPend) return aPend - bPend;
+      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    });
+  }
+
+  async decideApplication(
+    tenantId: string,
+    user: any,
+    id: string,
+    dto: { decision: string; rejectReason?: string },
+  ) {
+    const decision = String(dto?.decision || '').trim();
+    if (decision !== 'Approved' && decision !== 'Rejected') {
+      throw new BadRequestException('Decision must be Approved or Rejected.');
+    }
+    const rejectReason = String(dto?.rejectReason || '').trim();
+    if (decision === 'Rejected' && !rejectReason) {
+      throw new BadRequestException('Rejection reason is required.');
+    }
+
+    const app = await this.prisma.studentExamRegistration.findFirst({
+      where: { id, tenantId },
+      include: {
+        student: { select: { id: true, userId: true, rollNumber: true, firstName: true, lastName: true } },
+      },
+    });
+    if (!app) {
+      throw new NotFoundException('Exam application not found.');
+    }
+    if (app.status !== 'Pending') {
+      throw new BadRequestException(`This exam application is already ${app.status}.`);
+    }
+
+    const exam = app.examId
+      ? await this.prisma.exam.findFirst({
+          where: { id: app.examId, tenantId },
+          select: { id: true, title: true, academicYear: true, semester: true, examFee: true },
+        })
+      : null;
+
+    const userId = user?.id || user?.userId || user?.sub;
+    const staff = userId
+      ? await this.prisma.staffProfile.findFirst({
+          where: { tenantId, userId },
+          select: { id: true, firstName: true, lastName: true },
+        })
+      : null;
+    const staffName = staff
+      ? `${staff.firstName} ${staff.lastName || ''}`.trim()
+      : user?.name || user?.email || 'Examinations Desk';
+
+    let hallTicketNumber: string | null = null;
+    if (decision === 'Approved') {
+      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`
+        SELECT nextval('hall_ticket_number_seq')::bigint AS seq
+      `;
+      const rawSeq = seqRows?.[0]?.seq;
+      if (!rawSeq) {
+        throw new InternalServerErrorException('Failed to generate hall ticket number from sequence.');
+      }
+      const seqVal = Number(rawSeq);
+      const year = new Date().getUTCFullYear();
+      hallTicketNumber = `HT-${year}-${String(seqVal).padStart(6, '0')}`;
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      let invoiceId: string | null = null;
+      const examFee = Number(exam?.examFee || 0);
+      if (decision === 'Approved' && examFee > 0) {
+        const invSeqRows = await tx.$queryRaw<Array<{ seq: bigint }>>`
+          SELECT nextval('invoice_number_seq')::bigint AS seq
+        `;
+        const invRawSeq = invSeqRows?.[0]?.seq;
+        if (!invRawSeq) {
+          throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
+        }
+        const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+        const inv = await tx.studentInvoice.create({
+          data: {
+            tenantId,
+            studentId: app.studentId!,
+            invoiceNumber: invNum,
+            title: `Exam Fee: ${app.examName}`,
+            academicYear: exam?.academicYear || '2026-2027',
+            semester: String(exam?.semester || '1'),
+            totalAmount: examFee,
+            paidAmount: 0,
+            balanceAmount: examFee,
+            dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+            status: 'PENDING',
+          },
+        });
+        invoiceId = inv.id;
+      }
+
+      const claim = await tx.studentExamRegistration.updateMany({
+        where: { id, tenantId, status: 'Pending' },
+        data: {
+          status: decision,
+          hallTicketNumber,
+          approvedByStaffId: staff?.id || null,
+          approvedAt: new Date(),
+          rejectReason: decision === 'Rejected' ? rejectReason : null,
+          invoiceId,
+          feeStatus: decision === 'Approved' ? (examFee > 0 ? 'Invoiced' : 'Free') : app.feeStatus,
+        },
+      });
+      if (claim.count !== 1) {
+        throw new BadRequestException('This exam application has already been decided or cancelled.');
+      }
+
+      if (app.student?.userId) {
+        await tx.notification.create({
+          data: {
+            tenantId,
+            userId: app.student.userId,
+            title:
+              decision === 'Approved'
+                ? `Exam Application Approved (${hallTicketNumber})`
+                : 'Exam Application Rejected',
+            message:
+              decision === 'Approved'
+                ? `Your application for ${app.examName} is approved. Hall Ticket: ${hallTicketNumber}.`
+                : `Your application for ${app.examName} was rejected: ${rejectReason}`,
+            type: 'examination',
+          },
+        });
+      }
+
+      return tx.studentExamRegistration.findFirst({
+        where: { id, tenantId },
+        include: {
+          student: { select: { id: true, rollNumber: true, firstName: true, lastName: true } },
+        },
+      });
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Applications',
+      action: decision === 'Approved' ? 'APPROVE' : 'REJECT',
+      recordId: id,
+      recordLabel: `${app.student?.rollNumber || app.studentId} ${app.examName}: ${decision}${hallTicketNumber ? ` (${hallTicketNumber})` : ''}`,
+      oldValue: 'Pending',
+      newValue: decision,
+      performedBy: staffName,
+    });
+
+    return updated;
   }
 }
