@@ -33,8 +33,16 @@ export class HttpExceptionFilter implements ExceptionFilter {
         error = resObj.error || error;
       }
     } else if (exception instanceof Error) {
-      message = exception.message;
-      this.logger.error(`Unhandled Exception: ${exception.message}`, exception.stack);
+      const known = mapDatabaseError(exception);
+      if (known) {
+        status = known.status;
+        message = known.message;
+        error = known.error;
+      } else {
+        // Never send internal details (SQL, stack, file paths) to the client.
+        message = 'Something went wrong. Please try again.';
+        this.logger.error(`Unhandled Exception: ${exception.message}`, exception.stack);
+      }
     }
 
     // Format validation error arrays into human-friendly strings if needed
@@ -51,3 +59,16 @@ export class HttpExceptionFilter implements ExceptionFilter {
   }
 }
 
+
+/** Turns common database errors into clear client errors instead of a 500 with internals. */
+function mapDatabaseError(e: Error): { status: number; message: string; error: string } | null {
+  const code = (e as any)?.code as string | undefined;
+  const text = e.message || '';
+  if (code === 'P2023' || text.includes('22P02') || /invalid input syntax for type uuid/i.test(text)) {
+    return { status: HttpStatus.BAD_REQUEST, message: 'One of the IDs in this request is not valid.', error: 'Bad Request' };
+  }
+  if (code === 'P2025') return { status: HttpStatus.NOT_FOUND, message: 'The record was not found.', error: 'Not Found' };
+  if (code === 'P2002') return { status: HttpStatus.CONFLICT, message: 'A record with these details already exists.', error: 'Conflict' };
+  if (code === 'P2003') return { status: HttpStatus.BAD_REQUEST, message: 'A linked record does not exist or is still in use.', error: 'Bad Request' };
+  return null;
+}

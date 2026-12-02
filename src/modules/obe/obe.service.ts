@@ -102,6 +102,18 @@ export class ObeService {
     }
 
     const userId = user?.id || user?.userId || user?.sub;
+    if (role === 'STUDENT' || role === 'PARENT') {
+      // Students (and parents) may read the outcomes of their own program only.
+      const profiles = await this.prisma.studentProfile.findMany({
+        where: role === 'STUDENT' ? { tenantId, userId } : { tenantId, parentProfiles: { some: { userId } } },
+        select: { programId: true },
+      });
+      const programIds = Array.from(new Set(profiles.map((p) => p.programId).filter(Boolean) as string[]));
+      const subjects = programIds.length
+        ? await this.prisma.subject.findMany({ where: { tenantId, programId: { in: programIds } }, select: { id: true } })
+        : [];
+      return { programIds, subjectIds: subjects.map((s) => s.id) };
+    }
     const staff = await this.prisma.staffProfile.findFirst({
       where: {
         tenantId,
