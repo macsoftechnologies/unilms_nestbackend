@@ -166,7 +166,13 @@ export class TenantsService {
     };
 
     await this.saveTenantSetting(tenant.id, 'org_college_details', collegeDetails);
-    await this.saveTenantSetting(tenant.id, 'org_contact_details', collegeDetails);
+    // The Systems > Contact screen reads admin_email / org_phone / org_address, so keep those in step.
+    await this.saveTenantSetting(tenant.id, 'org_contact_details', {
+      ...collegeDetails,
+      admin_email: collegeDetails.contact_email,
+      org_phone: collegeDetails.contact_phone,
+      org_address: collegeDetails.address,
+    });
 
     await this.invalidateTenantCache(updated.code, updated.domain || undefined);
     await this.auditService?.log({

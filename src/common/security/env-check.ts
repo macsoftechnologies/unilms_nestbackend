@@ -10,7 +10,9 @@ const KNOWN_WEAK_SECRETS = new Set([
   'your-secret-key',
 ]);
 
-export function checkProductionEnv(env: NodeJS.ProcessEnv = process.env): void {
+export function checkProductionEnv(
+  env: Record<string, string | undefined> = process.env,
+): void {
   if (env.NODE_ENV !== 'production') return;
 
   const problems: string[] = [];

@@ -996,6 +996,198 @@ async function main() {
   }
   for (const s of students['CSE-A'].slice(0, 2)) await ensure('lmsCourseEnrollment', { tenantId, courseId: softSkills.id, studentId: s.id }, { progressPct: 0, status: 'IN_PROGRESS' });
 
+  // =====================================================================================
+  // Every student (and parent) gets data on every page of their portal.
+  // The roll number 25VT1A0512 is kept without hostel/transport so those request flows can be tried.
+  // The main test student 25VT1A0501 is left free to apply where the Postman collection applies.
+  // =====================================================================================
+  const requestDemo = students['CSE-A'][SECTION_SIZE['CSE-A'] - 1];
+  const progOf = (s: any) => (s.programId === programs.CSE.id ? 'CSE' : 'ECE');
+  const sectionOf = (s: any) => Object.keys(students).find((k) => students[k].some((x) => x.id === s.id))!;
+
+  // Parents for every student (first ones were created above).
+  for (const key of Object.keys(students)) {
+    for (const st of students[key].slice(6)) {
+      const email = st.parentEmail || `parent.${st.rollNumber.toLowerCase()}@gmail.com`;
+      let pu = await prisma.user.findFirst({ where: { tenantId, email } });
+      if (!pu) {
+        pu = await prisma.user.create({ data: { tenantId, role: 'PARENT', name: st.parentName || `Parent of ${st.firstName}`, email, phone: st.parentPhone, passwordHash, studentId: st.id, status: 'active' } });
+        count('user');
+      }
+      if (pu.role !== 'PARENT') continue;
+      await ensure('parentProfile', { tenantId, studentId: st.id, email }, { userId: pu.id, fatherName: pu.name, motherName: `${FIRST_F[(st.rollNumber.length + key.length) % FIRST_F.length]} ${st.lastName}`, phone: st.parentPhone || '9700000000', occupation: 'Business', relationship: 'Father' });
+    }
+  }
+
+  // LMS: an ECE course, and every student enrolled in their courses with real progress.
+  const ssCourse = await course('signals-and-systems-primer', { tenantId, title: 'Signals and Systems Primer', description: 'Short videos on signals, LTI systems and convolution with practice quizzes.', category: 'Electronics', level: 'Beginner', authorUserId: staffUserId('VORG-T005'), instructorId: staff['VORG-T005'].id, isPublished: true, status: 'Published', submittedAt: d('2026-08-10'), reviewedAt: d('2026-08-12'), publishedAt: d('2026-08-12') }, ['Signals', 'LTI systems']);
+  const javaCourse = await prisma.lmsCourse.findFirst({ where: { tenantId, slug: 'java-oop-essentials' } });
+  const lessonCache: Record<string, any[]> = {};
+  const lessonsOf = async (courseId: string) => (lessonCache[courseId] ||= await prisma.lmsCourseLesson.findMany({ where: { module: { courseId } }, orderBy: [{ module: { order: 'asc' } }, { order: 'asc' }] }));
+  const enrol = async (s: any, c: any, done: number) => {
+    if (!c) return;
+    const lessons = await lessonsOf(c.id);
+    const n = Math.min(lessons.length, done);
+    const pct = lessons.length ? Math.round((n / lessons.length) * 100) : 0;
+    await ensure('lmsCourseEnrollment', { tenantId, courseId: c.id, studentId: s.id }, { progressPct: pct, status: pct >= 100 ? 'COMPLETED' : 'IN_PROGRESS', completedAt: pct >= 100 ? d('2026-11-25') : null });
+    for (const l of lessons.slice(0, n)) {
+      await ensure('lmsLessonProgress', { tenantId, studentId: s.id, lessonId: l.id }, { courseId: c.id, secondsWatched: l.durationSec || 300, lastPositionSeconds: l.durationSec || 300, lastHeartbeatAt: d('2026-11-25T10:00:00.000Z'), completedAt: d('2026-11-25T10:00:00.000Z') });
+    }
+  };
+  for (const [i, s] of allStudents.entries()) {
+    if (progOf(s) === 'CSE') {
+      await enrol(s, dsCourse, i % 7);
+      await enrol(s, javaCourse, (i * 3) % 7);
+    } else {
+      await enrol(s, ssCourse, i % 7);
+    }
+    await enrol(s, softSkills, i % 5);
+  }
+
+  // CBT: a published ECE quiz, and attempts for most students.
+  const ecQuiz = await ensure('cbtQuiz', { tenantId, title: 'Signals and Systems - Weekly Quiz 1' }, { subjectId: subjects.EC301.id, cohortId: cohorts.ECE.id, description: 'Ten minute quiz on signal properties.', durationMinutes: 10, totalMarks: 10, passMarks: 4, isPublished: true });
+  for (const [i, [text, opts, correct]] of ([
+    ['A signal x(t) = x(-t) is called', ['Odd', 'Even', 'Periodic', 'Causal'], 1],
+    ['The unit impulse response fully describes which systems?', ['All systems', 'Non-linear systems', 'LTI systems', 'Time-varying systems'], 2],
+  ] as const).entries()) {
+    await ensure('cbtQuizQuestion', { quizId: ecQuiz.id, order: i + 1 }, { questionText: text, optionsJson: JSON.stringify(opts), correctOption: correct, points: 5, explanation: `Correct answer: ${opts[correct]}.` });
+  }
+  for (const [i, s] of allStudents.entries()) {
+    const ece = progOf(s) === 'ECE';
+    const q = ece ? ecQuiz : quiz;
+    if (i % 6 === 5) continue; // a few students still have the quiz pending
+    const pct = [100, 75, 50, 25, 75, 100][i % 6];
+    const max = ece ? 10 : 20;
+    await ensure('cbtExamSession', { tenantId, studentId: s.id, quizId: q.id }, { title: q.title, examType: 'ONLINE_CBT', totalDurationMinutes: 10, remainingSeconds: 0, answersJson: '{}', status: 'SUBMITTED', score: pct, totalQuestions: ece ? 2 : 4, lastHeartbeat: d('2026-11-21T10:08:00.000Z'), submittedAt: d('2026-11-21T10:08:00.000Z'), marksObtained: (pct / 100) * max, maxMarks: max, passed: pct >= 40 });
+  }
+
+  // Exams: every student registered for the December exams; students with backlogs registered for supplementary.
+  for (const [i, s] of allStudents.entries()) {
+    await ensure('studentExamRegistration', { tenantId, studentId: s.id, examId: endSem3.id }, { examName: endSem3.title, examType: 'REGULAR', feeStatus: 'Pending', status: 'Pending' });
+    void i;
+  }
+  const backlogStudents = await prisma.examBacklog.findMany({ where: { tenantId, examId: endSem2.id }, select: { studentId: true }, distinct: ['studentId'] });
+  for (const b of backlogStudents) {
+    if (b.studentId === mainStudent.id) continue;
+    await ensure('studentExamRegistration', { tenantId, studentId: b.studentId, examId: supply.id }, { examName: supply.title, examType: 'SUPPLEMENTARY', feeStatus: 'Pending', status: 'Pending' });
+  }
+
+  // Placements and internships: everyone has at least one application.
+  const tcsDrive = drives[2];
+  const tiDrive = drives[1];
+  const zohoSummer = await prisma.internshipPosting.findFirst({ where: { tenantId, companyName: 'Zoho', roleTitle: 'Summer Product Intern' } });
+  const roundCycle = ['Applied', 'Shortlisted', 'Round 2', 'Rejected', 'Offer issued'];
+  for (const [i, s] of allStudents.entries()) {
+    if (s.id === mainStudent.id) continue;
+    const status = roundCycle[i % roundCycle.length];
+    const app = await ensure('placementApplication', { tenantId, driveId: tcsDrive.id, studentId: s.id }, { currentRound: status, roundNumber: roundCycle.indexOf(status), status, remarks: status === 'Rejected' ? 'Did not clear the aptitude round.' : null });
+    if (status === 'Offer issued') {
+      await ensure('placementOffer', { tenantId, studentId: s.id, companyId: companies[2].id, driveId: tcsDrive.id }, { applicationId: app.id, jobRole: 'Assistant System Engineer', ctc: 3.6, offerDate: d('2026-11-28'), offerLetterRef: `TCS/2026/${1000 + i}`, status: 'Offer issued', department: progOf(s) });
+    }
+    if (progOf(s) === 'ECE') await ensure('placementApplication', { tenantId, driveId: tiDrive.id, studentId: s.id }, { currentRound: 'Applied', roundNumber: 0, status: i % 2 ? 'Applied' : 'Rejected' });
+    const iStatus = ['Applied', 'Selected', 'Accepted', 'Rejected'][i % 4];
+    const target = i % 3 === 0 && zohoSummer ? zohoSummer : progOf(s) === 'ECE' ? tiPosting : posting;
+    const ia = await ensure('internshipApplication', { tenantId, postingId: target.id, studentId: s.id }, { status: iStatus, mentorStaffId: iStatus === 'Accepted' ? staff[progOf(s) === 'ECE' ? 'VORG-T006' : 'VORG-T003'].id : null });
+    if (iStatus === 'Accepted' && target.id === posting.id) {
+      await ensure('internshipMilestoneSubmission', { tenantId, applicationId: ia.id, milestoneId: milestones[0].id }, { studentId: s.id, note: 'Project plan and timeline.', status: 'Reviewed', score: 16, feedback: 'Good plan.', reviewedByStaffId: staff['VORG-T003'].id, reviewedAt: d('2026-11-18') });
+    }
+  }
+
+  // Career profile for every student.
+  for (const [i, s] of allStudents.entries()) {
+    const ece = progOf(s) === 'ECE';
+    await ensure('studentCareerProfile', { tenantId, studentId: s.id }, {
+      educationJson: [{ degree: `B.Tech ${progOf(s)}`, institution: tenant.name, year: '2025-2029', score: `${(7 + (i % 3) * 0.6).toFixed(1)} CGPA` }, { degree: 'Intermediate (MPC)', institution: pick(['Narayana Junior College', 'Sri Chaitanya Junior College', 'FIITJEE Junior College']), year: '2025', score: `${88 + (i % 10)}%` }],
+      skillsJson: ece ? ['Verilog', 'MATLAB', 'Embedded C', 'Circuit Design'] : ['Java', 'Python', 'SQL', i % 2 ? 'React' : 'Data Structures'],
+      projectsJson: [{ title: ece ? 'Smart Energy Meter' : 'Library Management App', description: ece ? 'IoT meter that reports usage to a dashboard.' : 'Issue/return tracker with fines.', link: 'https://github.com/example/project' }],
+      experienceJson: [], certificationsJson: [{ name: ece ? 'NPTEL - Digital Circuits' : 'NPTEL - Programming in Java', issuer: 'NPTEL', year: '2026' }],
+      portfolioJson: { headline: ece ? 'Aspiring hardware engineer' : 'Aspiring software engineer', about: 'Final-year goal: a strong project portfolio.' },
+      isPortfolioPublic: false,
+    });
+  }
+
+  // Requests and feedback for every student.
+  const certTypes = ['Bonafide Certificate', 'Study Certificate', 'Conduct Certificate', 'Bonafide Certificate'];
+  const certStatus = ['Approved', 'Pending', 'Approved', 'Rejected'];
+  const leaveReasons = ['Fever', 'Family function', 'Sports meet', 'Personal work'];
+  const leaveStatus = ['Approved', 'Pending', 'Approved', 'Rejected'];
+  const complaintSet = [
+    ['Infrastructure', 'Wi-Fi drops in the library', 'Internet disconnects every few minutes in the reading hall.'],
+    ['Academic', 'Lab manual not available', 'Printed lab manuals ran out for our section.'],
+    ['Transport', 'Bus stop timing', 'The bus leaves the stop two minutes early.'],
+    ['Hostel', 'Mess food quality', 'Dinner is served cold on most days.'],
+  ];
+  for (const [i, s] of allStudents.entries()) {
+    const key = sectionOf(s);
+    const ct = staff[CLASS_TEACHER[key]];
+    const cs = certStatus[i % 4];
+    await ensure('studentCertificateRequest', { tenantId, studentId: s.id, certificateType: certTypes[i % 4] }, { reason: 'Required for a scholarship application.', paymentStatus: 'Free', status: cs, certificateNumber: cs === 'Approved' ? `CERT-${2001 + i}` : null, issuedByStaffId: cs === 'Approved' ? staff['VORG-S005'].id : null, issuedAt: cs === 'Approved' ? d('2026-11-24') : null, issuedDate: cs === 'Approved' ? d('2026-11-24') : null, rejectReason: cs === 'Rejected' ? 'Please collect the fee clearance first.' : null });
+    const ls = leaveStatus[(i + 1) % 4];
+    const from = addDays(d('2026-11-02'), (i * 3) % 24);
+    await ensure('studentLeaveRequest', { tenantId, studentId: s.id, reason: leaveReasons[i % 4] }, { sectionId: s.sectionId, fromDate: from, toDate: addDays(from, i % 2), sessions: 'FULL', status: ls, decidedByStaffId: ls === 'Pending' ? null : ct.id, decidedAt: ls === 'Pending' ? null : addDays(from, -1), decisionNote: ls === 'Rejected' ? 'Internal exam on that day.' : ls === 'Approved' ? 'Approved.' : null });
+    const [cat4, subj, desc] = complaintSet[i % 4];
+    const resolved = i % 3 === 0;
+    await ensure('studentComplaint', { tenantId, studentId: s.id, subject: subj }, { category: cat4, description: desc, status: resolved ? 'Resolved' : i % 3 === 1 ? 'In Progress' : 'Open', resolutionRemarks: resolved ? 'Fixed by the maintenance team.' : null, resolvedAt: resolved ? d('2026-11-26') : null });
+    for (const code of Object.keys(TEACHING[key]).slice(0, 2)) {
+      await ensure('studentFeedback', { tenantId, studentId: s.id, subjectId: subjects[code].id }, { subjectName: subjects[code].name, facultyName: staffName(TEACHING[key][code]), rating: 3 + ((i + code.length) % 3), comments: pick(['Clear explanations.', 'More practice problems please.', 'Good pace.', 'Helpful in doubts.']), isAnonymous: i % 2 === 0 });
+    }
+  }
+
+  // Hostel / transport: everyone who is not a hosteller and not waiting on a request gets a bus pass (except the request demo student).
+  const hostelFeeTitle = `Hostel fee (${AY})`;
+  const busFeeTitle = `Transport fee (${AY})`;
+  const waiting = new Set([...hostelReqStudents, transportReq].filter(Boolean).map((s: any) => s.id));
+  for (const [i, s] of allStudents.entries()) {
+    if (hostellers.includes(s) || waiting.has(s.id) || s.id === requestDemo.id) continue;
+    const active = await prisma.transportSubscription.findFirst({ where: { tenantId, studentId: s.id, status: 'Active' } });
+    if (!active) {
+      const stop = stops[i % stops.length];
+      const pass = await nextSeq('transport_pass_number_seq');
+      await prisma.transportSubscription.create({ data: { tenantId, studentId: s.id, routeId: stop.routeId, stopId: stop.id, academicYear: AY, rfidCardNo: `RFID-${6000 + i}`, feeStatus: i % 3 ? 'Paid' : 'Pending', annualFee: Number(stop.stopFee), validTill: d('2027-05-31'), status: 'Active', passNumber: `PASS-2026-${String(pass).padStart(6, '0')}` } });
+      count('transportSubscription');
+    }
+  }
+  // Hostel and bus fee invoices for the students who use them.
+  for (const [i, s] of allStudents.entries()) {
+    const isHosteller = hostellers.includes(s);
+    const sub = isHosteller ? null : await prisma.transportSubscription.findFirst({ where: { tenantId, studentId: s.id, status: 'Active' } });
+    if (!isHosteller && !sub) continue;
+    const title = isHosteller ? hostelFeeTitle : busFeeTitle;
+    if (await prisma.studentInvoice.findFirst({ where: { tenantId, studentId: s.id, title } })) continue;
+    const total = isHosteller ? 54000 : Number(sub!.annualFee);
+    const paid = i % 3 === 0 ? 0 : total;
+    const seq = await nextSeq('invoice_number_seq');
+    const inv = await prisma.studentInvoice.create({ data: { tenantId, studentId: s.id, invoiceNumber: `INV-2026-${String(seq).padStart(6, '0')}`, title, academicYear: AY, semester: '3', totalAmount: total, paidAmount: paid, balanceAmount: total - paid, dueDate: d('2026-08-31'), status: paid ? 'PAID' : 'PENDING' } });
+    count('studentInvoice');
+    if (paid) {
+      await prisma.feePayment.create({ data: { tenantId, invoiceId: inv.id, receiptNumber: `RCP-FEE-2026-${inv.invoiceNumber.slice(-6)}`, amountPaid: paid, paymentMode: 'UPI', transactionRef: `UTR${between(100000000, 999999999)}`, paidAt: d('2026-08-20') } });
+      count('feePayment');
+    }
+  }
+
+  // Library: every student is a member; most have a book.
+  for (const [i, s] of allStudents.entries()) {
+    await ensure('libraryMember', { tenantId, studentId: s.id }, { cardNo: `LIB-S-${String(100 + i).padStart(4, '0')}`, memberType: 'student', maxBooksAllowed: 3, validTill: d('2029-05-31') });
+    if (i % 4 === 3 || i < 10) continue;
+    const book = bookRows[i % bookRows.length];
+    const exists = await prisma.libraryIssue.findFirst({ where: { tenantId, studentId: s.id } });
+    if (!exists) {
+      const returned = i % 3 === 0;
+      await prisma.libraryIssue.create({ data: { tenantId, bookId: book.id, studentId: s.id, issueDate: d('2026-11-16'), dueDate: d('2026-11-30'), returnDate: returned ? d('2026-11-27') : null, fineAmount: 0, status: returned ? 'RETURNED' : 'ISSUED' } });
+      if (!returned) await prisma.libraryBook.update({ where: { id: book.id }, data: { availableCopies: { decrement: 1 } } });
+      count('libraryIssue');
+    }
+  }
+
+  // Remarks to parents for every student, from their class teacher.
+  for (const [i, s] of allStudents.entries()) {
+    const key = sectionOf(s);
+    const [c5, text] = absentProne.has(s.id)
+      ? ['ATTENDANCE', 'Attendance is below 75% in two subjects. Please ensure regular attendance.']
+      : (i % 2 ? ['ACADEMIC', 'Good progress in internal assessments this semester.'] : ['COMMENDATION', 'Actively participates in class and lab sessions.']);
+    await ensure('parentRemark', { tenantId, studentId: s.id, staffId: staff[CLASS_TEACHER[key]].id, category: c5 }, { remark: text, isRead: i % 3 === 0 });
+  }
+
   // ---------------- notifications, broadcasts, logs
   const broadcast = await ensure('notificationBroadcast', { tenantId, title: 'Fee payment reminder' }, { message: 'Semester 3 fee is due. Please clear pending dues before 10 December to avoid a late fee.', audience: 'STUDENTS', targetLabel: 'All students', senderUserId: admin.id, senderName: admin.name, sentCount: allStudents.length });
   const notify = async (userId: string, title: string, message: string, type = 'info', extra: any = {}) => {
@@ -1006,6 +1198,17 @@ async function main() {
     }
   };
   for (const s of allStudents) if (s.userId) await notify(s.userId, 'Fee payment reminder', broadcast.message, 'warning', { broadcastId: broadcast.id });
+  for (const s of allStudents) {
+    if (!s.userId) continue;
+    await notify(s.userId, 'Hall tickets on 8 December', 'Hall tickets for the December end semester exams will be available in the portal from 8 December.', 'academic');
+    await notify(s.userId, 'Assignment due soon', 'Assignment 2 is due on 10 December. Submit it from Assessments & Assignments.', 'warning');
+    if (absentProne.has(s.id)) await notify(s.userId, 'Attendance warning', 'Your attendance is below the required 75% in some subjects.', 'danger');
+  }
+  const parentUsersAll = await prisma.parentProfile.findMany({ where: { tenantId, userId: { not: null } }, select: { userId: true, studentId: true } });
+  for (const pp of parentUsersAll) {
+    await notify(pp.userId!, 'Fee payment reminder', 'Semester 3 fee is due. Please clear pending dues before 10 December.', 'warning');
+    if (absentProne.has(pp.studentId)) await notify(pp.userId!, 'Attendance warning for your ward', 'Your ward\'s attendance is below 75% in some subjects.', 'danger');
+  }
   const firstStu = students['CSE-A'][0];
   await notify(firstStu.userId, 'Leave Request Approved', 'Your leave from 12 Nov to 13 Nov was approved by your class teacher.', 'success');
   await notify(firstStu.userId, 'Placement Update: Zoho', 'Your application for Member Technical Staff moved to: Offer issued.', 'info');
@@ -1032,18 +1235,104 @@ async function main() {
       count('platformSetting');
     }
   };
-  await setting('acad_rules', { minAttendancePct: 75, condonationMinPct: 65, maxCondonationsPerSemester: 1 });
-  await setting('org_holidays', [
-    { id: 'h1', name: "Children's Day (district celebrations)", date: '2026-11-14', type: 'Institutional' },
-    { id: 'h2', name: 'Christmas', date: '2026-12-25', type: 'Public' },
-    { id: 'h3', name: 'Sankranti', date: '2027-01-14', type: 'Public' },
+  // Repair: an earlier version of this script saved three settings in the wrong shape. Replace only those exact seeded values.
+  const repair = async (key: string, isOldSeed: (v: any) => boolean, value: any) => {
+    const full = `${tenantId}:${key}`;
+    const row = await prisma.platformSetting.findUnique({ where: { key: full } });
+    if (row && isOldSeed(row.value)) {
+      await prisma.platformSetting.update({ where: { key: full }, data: { value } });
+      count('platformSetting (repaired)');
+    }
+  };
+  const ACAD_RULES = { attendanceThresholdPct: 75, attendanceBasis: 'SUBJECT', condonationMinPct: 65, onDutyCapPct: 10, hallTicketOnShortage: 'BLOCK', internalAssessment: { maxMarks: 30, weightage: 40 }, assignment: { maxMarks: 20, weightage: 20, maxFileSizeMb: 10 } };
+  const HOLIDAYS = [
+    { id: 1001, title: "Children's Day (district celebrations)", start_date: '2026-11-14', end_date: '2026-11-14', type: 'Institutional' },
+    { id: 1002, title: 'Christmas', start_date: '2026-12-25', end_date: '2026-12-25', type: 'Public' },
+    { id: 1003, title: 'Winter vacation', start_date: '2026-12-26', end_date: '2027-01-01', type: 'Institutional' },
+    { id: 1004, title: 'Sankranti', start_date: '2027-01-13', end_date: '2027-01-15', type: 'Public' },
+    { id: 1005, title: 'Republic Day', start_date: '2027-01-26', end_date: '2027-01-26', type: 'Public' },
+  ];
+  const HALLS = [
+    { id: 2001, name: 'CSE-200', hall_type: 'Lecture Hall', capacity: 66 },
+    { id: 2002, name: 'CSE-201', hall_type: 'Lecture Hall', capacity: 66 },
+    { id: 2003, name: 'ECE-202', hall_type: 'Lecture Hall', capacity: 66 },
+    { id: 2004, name: 'CSE Lab 1', hall_type: 'Laboratory', capacity: 36 },
+    { id: 2005, name: 'ECE Lab 1', hall_type: 'Laboratory', capacity: 36 },
+    { id: 2006, name: 'Exam Hall 1', hall_type: 'Examination Hall', capacity: 120 },
+    { id: 2007, name: 'Seminar Hall', hall_type: 'Seminar Hall', capacity: 200 },
+  ];
+  await repair('acad_rules', (v) => v && typeof v === 'object' && 'minAttendancePct' in v, ACAD_RULES);
+  await repair('org_holidays', (v) => Array.isArray(v) && v.some((h: any) => h?.id === 'h1' && !h.title), HOLIDAYS);
+  await repair('org_lecture_halls', (v) => Array.isArray(v) && v.some((h: any) => h?.id === 'lh1' && !h.hall_type), HALLS);
+  await setting('acad_rules', ACAD_RULES);
+  await setting('org_holidays', HOLIDAYS);
+  await setting('org_lecture_halls', HALLS);
+
+  // Administration > College details / Systems > Contact details
+  const college = { name: tenant.name, affiliation: 'Jawaharlal Nehru Technological University Hyderabad (Autonomous)', naac_grade: 'A+', contact_email: `principal@${DOMAIN}`, contact_phone: '9100009999', address: 'Survey No. 42, Gandipet Road, Hyderabad, Telangana 500075', logo_url: tenant.logoUrl || '' };
+  await setting('org_college_details', college);
+  await setting('org_contact_details', { ...college, admin_email: college.contact_email, org_phone: college.contact_phone, org_address: college.address });
+  // Administration > Settings (general)
+  await setting('org_general_settings', { value: { default_academic_year: AY, timezone: 'Asia/Kolkata', sms_api_key: '', pg_api_key: '', attendance_grace_period_mins: '15', hall_ticket_auto_release: true } });
+  // Administration > Locations and Agents
+  await setting('org_locations', [
+    { id: 3001, name: 'A Block (CSE)', type: 'Building', capacity: 1200 },
+    { id: 3002, name: 'B Block (ECE)', type: 'Building', capacity: 900 },
+    { id: 3003, name: 'Central Library', type: 'Library', capacity: 250 },
+    { id: 3004, name: 'Main Auditorium', type: 'Auditorium', capacity: 600 },
+    { id: 3005, name: 'Sports Ground', type: 'Ground', capacity: 1500 },
   ]);
-  await setting('org_lecture_halls', [
-    { id: 'lh1', name: 'CSE-200', block: 'A Block', capacity: 66, type: 'Classroom' },
-    { id: 'lh2', name: 'CSE-201', block: 'A Block', capacity: 66, type: 'Classroom' },
-    { id: 'lh3', name: 'CSE Lab 1', block: 'A Block', capacity: 36, type: 'Laboratory' },
-    { id: 'lh4', name: 'ECE-202', block: 'B Block', capacity: 66, type: 'Classroom' },
+  await setting('org_agents', [
+    { id: 4001, name: 'Sri Chaitanya Admissions Desk', phone: '9100000501', email: 'desk@srichaitanya-consult.in', commission_rate: 5, status: 'Active' },
+    { id: 4002, name: 'EduPath Counselling', phone: '9100000502', email: 'hello@edupath.in', commission_rate: 4, status: 'Active' },
+    { id: 4003, name: 'Career Bridge Consultants', phone: '9100000503', email: 'info@careerbridge.in', commission_rate: 3, status: 'Inactive' },
   ]);
+  // HR > Settings
+  await setting('org_hr_settings', {
+    designations: [
+      { id: 1, name: 'Professor & Head of Department' }, { id: 2, name: 'Professor' }, { id: 3, name: 'Associate Professor' },
+      { id: 4, name: 'Assistant Professor' }, { id: 5, name: 'Librarian' }, { id: 6, name: 'Accounts Officer' }, { id: 7, name: 'Lab Assistant' },
+    ],
+    employmentTypes: [{ id: 1, name: 'Full-Time Regular' }, { id: 2, name: 'Contractual Faculty' }, { id: 3, name: 'Adjunct / Visiting Professor' }],
+    leavePolicies: [
+      { id: 1, empType: 'Full-Time Regular', leaveType: 'Casual Leave (CL)', annualQuota: 12 },
+      { id: 2, empType: 'Full-Time Regular', leaveType: 'Earned Leave (EL)', annualQuota: 30 },
+      { id: 3, empType: 'Full-Time Regular', leaveType: 'Medical Leave (ML)', annualQuota: 10 },
+      { id: 4, empType: 'Contractual Faculty', leaveType: 'Casual Leave (CL)', annualQuota: 8 },
+    ],
+  });
+  // Certificates > Templates
+  await setting('certificate_templates', { value: [
+    { id: 'tc-bonafide', name: 'Bonafide Student Certificate', category: 'Student', page_size: 'A4', orientation: 'Portrait', html_content: '<p>This is to certify that <strong>{{student_name}}</strong> (Roll No: <strong>{{roll_number}}</strong>) is a bona fide student of our institution enrolled in <strong>{{program_name}}</strong> for the academic year <strong>{{academic_year}}</strong>.</p>' },
+    { id: 'tc-study', name: 'Study Certificate', category: 'Student', page_size: 'A4', orientation: 'Portrait', html_content: '<p>Certified that <strong>{{student_name}}</strong> (Roll No: <strong>{{roll_number}}</strong>) is studying <strong>{{program_name}}</strong> at <strong>{{organization_name}}</strong> during <strong>{{academic_year}}</strong>.</p>' },
+    { id: 'tc-transfer', name: 'Transfer Certificate (TC)', category: 'Student', page_size: 'A4', orientation: 'Portrait', html_content: '<p>Transfer Certificate certifying that <strong>{{student_name}}</strong> has cleared all dues and is relieved from <strong>{{organization_name}}</strong> with good conduct.</p>' },
+    { id: 'tc-experience', name: 'Staff Experience Certificate', category: 'Staff', page_size: 'A4', orientation: 'Portrait', html_content: '<p>This is to certify that <strong>{{staff_name}}</strong> worked as <strong>{{designation}}</strong> at <strong>{{organization_name}}</strong>.</p>' },
+  ] });
+  // Correspondence > Templates and Festival campaigns
+  await setting('unilms_correspondence_templates', { value: [
+    { id: 5001, name: 'Diwali Greetings', type: 'Festival', body_text: 'Dear {name}, wishing you and your family a bright and joyful Diwali. - Vision Institute of Technology', created_at: '2026-10-25 10:00:00' },
+    { id: 5002, name: 'Fee Reminder', type: 'Reminder', body_text: 'Dear {name}, your semester fee is due on 10 December. Please pay through the student portal.', created_at: '2026-11-20 09:30:00' },
+    { id: 5003, name: 'Christmas Greetings', type: 'Festival', body_text: 'Dear {name}, Merry Christmas and a happy new year from all of us.', created_at: '2026-11-28 11:00:00' },
+  ] });
+  await setting('unilms_correspondence_festivals', { value: [
+    { id: 6001, festival_name: 'Diwali', audience: 'All', template_id: 5001, template_name: 'Diwali Greetings', send_date: '2026-11-08', status: 'Sent', created_at: '2026-11-08 08:00:00' },
+    { id: 6002, festival_name: 'Christmas', audience: 'Students', template_id: 5003, template_name: 'Christmas Greetings', send_date: '2026-12-25', status: 'Scheduled', created_at: '2026-11-28 11:05:00' },
+  ] });
+  // OBE > Attainment targets, Assessment configuration, Gap analysis
+  await setting('obe_attainment_targets', { value: { cie: { target_percentage: 60, level_1: 50, level_2: 65, level_3: 80 }, see: { target_percentage: 50, level_1: 50, level_2: 60, level_3: 75 }, weights: { direct_weight: 80, indirect_weight: 20 } } });
+  await setting('obe_assessment_config', { value: {
+    sessions: [{ id: 's-mid1', session_name: 'Mid Term 1', type: 'Internal' }, { id: 's-mid2', session_name: 'Mid Term 2', type: 'Internal' }, { id: 's-see', session_name: 'Semester End Exam', type: 'External' }],
+    configs: [
+      { id: 'c-1', sessionId: 's-mid1', short_name: 'MT1', max_marks: 30, passing_marks: 12, average_logic: 'Standard', n_value: 1 },
+      { id: 'c-2', sessionId: 's-mid2', short_name: 'MT2', max_marks: 30, passing_marks: 12, average_logic: 'Best of N', n_value: 1 },
+      { id: 'c-3', sessionId: 's-see', short_name: 'SEE', max_marks: 70, passing_marks: 28, average_logic: 'Standard', n_value: 1 },
+    ],
+  } });
+  await setting('obe_gap_analysis', { value: [
+    { id: 7001, subject_code: 'CS301', subject_name: 'Data Structures', co_code: 'CO3', attained_value: 54, target_value: 60, gap_identified: 'Students struggle with analysing tree algorithms.', action_plan: 'Two extra problem-solving sessions and a tree-traversal lab exercise.', status: 'IN PROGRESS' },
+    { id: 7002, subject_code: 'EC301', subject_name: 'Signals and Systems', co_code: 'CO2', attained_value: 57, target_value: 60, gap_identified: 'Weak application of Fourier transforms.', action_plan: 'Tutorial sheets every week until the end exam.', status: 'PENDING' },
+    { id: 7003, subject_code: 'MA301', subject_name: 'Discrete Mathematics', co_code: 'CO1', attained_value: 72, target_value: 60, gap_identified: 'Target met after remedial classes.', action_plan: 'Continue current approach.', status: 'COMPLETED' },
+  ] });
 
   // ---------------- summary
   console.log('\nRows added this run:');
