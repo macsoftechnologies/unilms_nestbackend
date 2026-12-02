@@ -9,6 +9,7 @@ import { assertStudentCapacity } from '../../common/subscription/subscription.po
 import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
 import { FilesService } from '../files/files.service';
 import { generateCertificatePdfBuffer } from '../../common/helpers/simple-pdf.helper';
+import { sanitizeQuizConfigForStudent } from '../../common/helpers/assessment-quiz.helper';
 
 @Injectable()
 export class StudentsService {
@@ -1083,7 +1084,11 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
         maxMarks: Number(a.maxMarks),
         dueAt: a.dueAt,
         allowLateSubmission: a.allowLateSubmission,
+        examType: a.examType,
         submissionType: a.submissionType,
+        videoUrl: a.videoUrl || null,
+        durationMinutes: a.durationMinutes ?? null,
+        quizConfigJson: sanitizeQuizConfigForStudent(a.quizConfigJson, sub?.status === 'GRADED'),
         submission: sub
           ? {
               id: sub.id,
@@ -1091,6 +1096,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
               isLate: sub.isLate,
               text: sub.text,
               file: sub.file,
+              answersJson: sub.answersJson || null,
               submittedAt: sub.submittedAt,
               score: sub.score !== null && sub.score !== undefined ? Number(sub.score) : null,
               feedback: sub.feedback,

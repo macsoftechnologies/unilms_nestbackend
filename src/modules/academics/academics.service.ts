@@ -7,6 +7,13 @@ import { STANDARD_PROGRAM_OUTCOMES, getStandardOutcomesForProgram } from '../obe
 import { AuditService } from '../../common/audit/audit.service';
 import { assertSameTenant } from '../../common/tenant-scope';
 import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
+import {
+  ALLOWED_ASSESSMENT_SUBMISSION_TYPES,
+  gradeAssessmentQuizAnswers,
+  normalizeAssessmentVideoUrl,
+  normalizeQuizConfig,
+  sanitizeQuizConfigForStudent,
+} from '../../common/helpers/assessment-quiz.helper';
 
 @Injectable()
 export class AcademicsService {
@@ -1952,7 +1959,18 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
     }
 
     const rawSubType = String(dto.submissionType || 'BOTH').toUpperCase();
-    const submissionType = ['TEXT', 'FILE', 'BOTH'].includes(rawSubType) ? rawSubType : 'BOTH';
+    const submissionType = (ALLOWED_ASSESSMENT_SUBMISSION_TYPES as readonly string[]).includes(rawSubType)
+      ? rawSubType
+      : 'BOTH';
+    const quizConfigJson = normalizeQuizConfig(
+      dto.quizConfigJson ?? dto.questions ?? dto.checkpoints,
+      submissionType,
+    );
+    const videoUrl = normalizeAssessmentVideoUrl(dto.videoUrl ?? dto.video_url, submissionType);
+    const durationMinutes =
+      submissionType === 'CBT_QUIZ' && dto.durationMinutes !== undefined && dto.durationMinutes !== '' && dto.durationMinutes !== null
+        ? Math.max(1, parseInt(String(dto.durationMinutes), 10) || 1)
+        : null;
 
     const created = await this.prisma.continuousAssessment.create({
       data: {
@@ -1972,6 +1990,9 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         dueAt,
         allowLateSubmission: Boolean(dto.allowLateSubmission),
         submissionType,
+        videoUrl,
+        durationMinutes,
+        quizConfigJson: quizConfigJson.length > 0 ? (quizConfigJson as any) : undefined,
         status: dto.status || 'ACTIVE',
       },
       include: {
@@ -2004,6 +2025,39 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
     const rawDue = dto.dueAt !== undefined ? dto.dueAt : dto.dueDate;
     const dueAt = rawDue ? new Date(rawDue) : rawDue === null ? null : existing.dueAt;
 
+    const rawSubType = dto.submissionType ? String(dto.submissionType).toUpperCase() : existing.submissionType;
+    const nextSubmissionType = (ALLOWED_ASSESSMENT_SUBMISSION_TYPES as readonly string[]).includes(rawSubType)
+      ? rawSubType
+      : existing.submissionType;
+
+    const hasQuizPayload =
+      dto.quizConfigJson !== undefined || dto.questions !== undefined || dto.checkpoints !== undefined;
+    const nextQuizConfig =
+      nextSubmissionType === 'CBT_QUIZ' || nextSubmissionType === 'INTERACTIVE_VIDEO'
+        ? normalizeQuizConfig(
+            hasQuizPayload ? (dto.quizConfigJson ?? dto.questions ?? dto.checkpoints) : existing.quizConfigJson,
+            nextSubmissionType,
+          )
+        : [];
+
+    const hasVideoPayload = dto.videoUrl !== undefined || dto.video_url !== undefined;
+    const nextVideoUrl =
+      nextSubmissionType === 'INTERACTIVE_VIDEO'
+        ? normalizeAssessmentVideoUrl(
+            hasVideoPayload ? (dto.videoUrl ?? dto.video_url) : existing.videoUrl,
+            nextSubmissionType,
+          )
+        : null;
+
+    const nextDuration =
+      nextSubmissionType === 'CBT_QUIZ'
+        ? dto.durationMinutes !== undefined
+          ? dto.durationMinutes === '' || dto.durationMinutes === null
+            ? null
+            : Math.max(1, parseInt(String(dto.durationMinutes), 10) || 1)
+          : existing.durationMinutes
+        : null;
+
     const updated = await this.prisma.continuousAssessment.update({
       where: { id },
       data: {
@@ -2016,7 +2070,10 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         assessmentDate: dto.assessmentDate || dto.dueDate ? new Date(dto.assessmentDate || dto.dueDate) : existing.assessmentDate,
         dueAt,
         allowLateSubmission: dto.allowLateSubmission !== undefined ? Boolean(dto.allowLateSubmission) : existing.allowLateSubmission,
-        submissionType: dto.submissionType ? String(dto.submissionType).toUpperCase() : existing.submissionType,
+        submissionType: nextSubmissionType,
+        videoUrl: nextVideoUrl,
+        durationMinutes: nextDuration,
+        quizConfigJson: nextQuizConfig.length > 0 ? (nextQuizConfig as any) : null,
         status: dto.status || existing.status,
       },
       include: { subject: true, cohort: true, section: true },
@@ -2249,6 +2306,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         isLate: sub?.isLate || false,
         text: sub?.text || null,
         file: sub?.file || null,
+        answersJson: sub?.answersJson || null,
         submittedAt: sub?.submittedAt || null,
         score: sub?.score !== null && sub?.score !== undefined ? Number(sub.score) : null,
         feedback: sub?.feedback || null,
@@ -2396,6 +2454,88 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
       isLate = true;
     }
 
+    if (assessment.submissionType === 'CBT_QUIZ' || assessment.submissionType === 'INTERACTIVE_VIDEO') {
+      const graded = gradeAssessmentQuizAnswers(
+        assessment.quizConfigJson,
+        dto.answers,
+        Number(assessment.maxMarks || 50),
+      );
+      const summaryText = `${graded.correctCount}/${graded.totalCount} correct (${graded.score}/${Number(assessment.maxMarks || 50)} marks)`;
+      const answersJson = {
+        answers: graded.breakdown,
+        correctCount: graded.correctCount,
+        totalCount: graded.totalCount,
+        videoWatchedSeconds:
+          dto.videoWatchedSeconds !== undefined && dto.videoWatchedSeconds !== null
+            ? Number(dto.videoWatchedSeconds)
+            : null,
+      };
+      const feedbackMsg = `Auto-graded: ${graded.correctCount} of ${graded.totalCount} correct`;
+
+      const submission = await this.prisma.$transaction(async (tx) => {
+        const sub = await tx.assignmentSubmission.upsert({
+          where: { assessmentId_studentId: { assessmentId, studentId } },
+          update: {
+            text: summaryText,
+            fileId: null,
+            answersJson: answersJson as any,
+            submittedAt: now,
+            isLate,
+            status: 'GRADED',
+            score: graded.score,
+            feedback: feedbackMsg,
+            gradedAt: now,
+          },
+          create: {
+            tenantId,
+            assessmentId,
+            studentId,
+            text: summaryText,
+            fileId: null,
+            answersJson: answersJson as any,
+            submittedAt: now,
+            isLate,
+            status: 'GRADED',
+            score: graded.score,
+            feedback: feedbackMsg,
+            gradedAt: now,
+          },
+          include: {
+            file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+          },
+        });
+
+        await tx.continuousAssessmentMark.upsert({
+          where: {
+            tenantId_assessmentId_studentId: {
+              tenantId,
+              assessmentId,
+              studentId,
+            },
+          },
+          update: {
+            score: graded.score,
+            remarks: feedbackMsg,
+          },
+          create: {
+            tenantId,
+            assessmentId,
+            studentId,
+            score: graded.score,
+            remarks: feedbackMsg,
+          },
+        });
+
+        return sub;
+      });
+
+      return {
+        success: true,
+        submission,
+        autoGraded: graded,
+      };
+    }
+
     const text = dto.text !== undefined ? String(dto.text || '').trim() : (dto.essayText ? String(dto.essayText).trim() : null);
     const fileId = dto.fileId || null;
 
@@ -2470,6 +2610,14 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
       },
     });
 
-    return { assessment, submission };
+    const sanitizedAssessment = {
+      ...assessment,
+      quizConfigJson: sanitizeQuizConfigForStudent(
+        assessment.quizConfigJson,
+        submission?.status === 'GRADED',
+      ),
+    };
+
+    return { assessment: sanitizedAssessment, submission };
   }
 }

@@ -509,13 +509,13 @@ export class AcademicsController {
   }
 
   @Post('assessments/:id/submit')
-  @ApiOperation({ summary: 'Submit student assignment deliverable or essay' })
+  @ApiOperation({ summary: 'Submit student assignment deliverable, essay, MCQ quiz, or interactive video checkpoints' })
   @Roles('STUDENT')
   async submitAssessment(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Param('id') id: string,
-    @Body() dto: { text?: string; essayText?: string; fileId?: string },
+    @Body() dto: { text?: string; essayText?: string; fileId?: string; answers?: any; videoWatchedSeconds?: number },
   ) {
     const tenantId = this.getTenantId(tenant, user);
     const studentId = user?.studentId;
