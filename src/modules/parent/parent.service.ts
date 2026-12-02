@@ -6,6 +6,7 @@ import { AuditService } from '../../common/audit/audit.service';
 import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
 import { computeStudentCgpaAndBacklogs } from '../../common/helpers/student-academics.helper';
 import { getAttendanceRules, getStudentAttendance, getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
+import { canStudentViewQuizResults } from '../../common/helpers/assessment-quiz.helper';
 
 @Injectable()
 export class ParentService {
@@ -535,15 +536,23 @@ export class ParentService {
       backlogsCount: activeBacklogs,
       setupIssues,
       examinationResults: examResults,
-      continuousAssessments: (student.continuousAssessmentMarks || []).map((ca) => ({
-        id: ca.id,
-        name: ca.assessment?.name || 'Internal Assessment',
-        courseName: ca.assessment?.subject?.name || 'Subject',
-        courseCode: ca.assessment?.subject?.code || 'SUB',
-        score: Number(ca.score),
-        maxMarks: Number(ca.assessment?.maxMarks) || 25,
-        remarks: ca.remarks,
-      })),
+      continuousAssessments: (student.continuousAssessmentMarks || [])
+        .filter((ca) => {
+          const st = String(ca.assessment?.submissionType || '').toUpperCase();
+          if (st === 'CBT_QUIZ' || st === 'INTERACTIVE_VIDEO') {
+            return Boolean(ca.assessment?.resultsPublished);
+          }
+          return true;
+        })
+        .map((ca) => ({
+          id: ca.id,
+          name: ca.assessment?.name || 'Internal Assessment',
+          courseName: ca.assessment?.subject?.name || 'Subject',
+          courseCode: ca.assessment?.subject?.code || 'SUB',
+          score: Number(ca.score),
+          maxMarks: Number(ca.assessment?.maxMarks) || 25,
+          remarks: ca.remarks,
+        })),
     };
   }
 
@@ -606,7 +615,19 @@ export class ParentService {
       assignments: assessments.map((a) => {
         const sub = subMap.get(a.id);
         const mark = marksMap.get(a.id);
-        const status = sub?.status === 'GRADED' || mark ? 'GRADED' : sub ? (sub.isLate ? 'LATE' : 'SUBMITTED') : 'PENDING';
+        const isQuizOrVideo =
+          a.submissionType === 'CBT_QUIZ' || a.submissionType === 'INTERACTIVE_VIDEO';
+        const canSeeScore = canStudentViewQuizResults(a, sub?.status) || (!isQuizOrVideo && Boolean(mark));
+        const hasRealSubmission = Boolean(sub && sub.status !== 'IN_PROGRESS');
+        const status = canSeeScore
+          ? 'GRADED'
+          : hasRealSubmission
+            ? sub!.isLate
+              ? 'LATE'
+              : 'SUBMITTED'
+            : !isQuizOrVideo && mark
+              ? 'GRADED'
+              : 'PENDING';
         return {
           id: a.id,
           title: a.name,
@@ -616,11 +637,14 @@ export class ParentService {
           dueDate: a.dueAt || a.assessmentDate,
           dueAt: a.dueAt || a.assessmentDate,
           submissionType: a.submissionType,
+          resultsPublished: Boolean(a.resultsPublished),
           maxScore: Number(a.maxMarks) || 50,
           weightage: Number(a.weightage) || 20,
           submissionStatus: status,
-          score: sub?.score !== null && sub?.score !== undefined ? Number(sub.score) : mark ? Number(mark.score) : null,
-          remarks: sub?.feedback || mark?.remarks || null,
+          score: canSeeScore
+            ? (sub?.score !== null && sub?.score !== undefined ? Number(sub.score) : mark ? Number(mark.score) : null)
+            : null,
+          remarks: canSeeScore ? (sub?.feedback || mark?.remarks || null) : null,
         };
       }),
       materials: materials.map((m) => ({

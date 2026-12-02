@@ -98,7 +98,7 @@ export function normalizeAssessmentVideoUrl(
   return parsed.embedUrl;
 }
 
-/** Strips answer keys before returning an ungraded MCQ / Video assessment to a student. */
+/** Strips answer keys before returning an ungraded or unpublished MCQ / Video assessment to a student. */
 export function sanitizeQuizConfigForStudent(
   quizConfigJson: any,
   includeAnswers: boolean,
@@ -106,6 +106,90 @@ export function sanitizeQuizConfigForStudent(
   const list = Array.isArray(quizConfigJson) ? quizConfigJson : [];
   if (includeAnswers) return list;
   return list.map(({ correctIndex: _omit, correctOption: _omit2, ...rest }: any) => rest);
+}
+
+/** Extracts clean { [questionId]: selectedIndex } draft/answer map from raw client or stored answersJson. */
+export function extractStudentAnswerMap(raw: any): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw) return out;
+  if (raw.myAnswers && typeof raw.myAnswers === 'object' && !Array.isArray(raw.myAnswers)) {
+    for (const [k, v] of Object.entries(raw.myAnswers)) {
+      const n = Number(v);
+      if (Number.isInteger(n) && n >= 0) out[String(k)] = n;
+    }
+    return out;
+  }
+  const source = Array.isArray(raw.answers) ? raw.answers : Array.isArray(raw) ? raw : raw.answers || raw;
+  if (Array.isArray(source)) {
+    for (const entry of source) {
+      if (entry && entry.questionId !== undefined && entry.selectedIndex !== null && entry.selectedIndex !== undefined) {
+        const n = Number(entry.selectedIndex);
+        if (Number.isInteger(n) && n >= 0) out[String(entry.questionId)] = n;
+      }
+    }
+  } else if (source && typeof source === 'object') {
+    for (const [k, v] of Object.entries(source)) {
+      const n = Number(v);
+      if (Number.isInteger(n) && n >= 0) out[String(k)] = n;
+    }
+  }
+  return out;
+}
+
+/**
+ * Hides scores, feedback, correct counts, and grading breakdowns for CBT_QUIZ / INTERACTIVE_VIDEO
+ * until the faculty has explicitly published results.
+ */
+export function canStudentViewQuizResults(
+  assessment: { submissionType?: string; resultsPublished?: boolean } | null | undefined,
+  submissionStatus?: string | null,
+): boolean {
+  const st = String(assessment?.submissionType || '').toUpperCase();
+  if (st === 'CBT_QUIZ' || st === 'INTERACTIVE_VIDEO') {
+    return Boolean(assessment?.resultsPublished) && submissionStatus === 'GRADED';
+  }
+  return submissionStatus === 'GRADED';
+}
+
+export function sanitizeStudentSubmission(
+  assessment: { submissionType?: string; resultsPublished?: boolean },
+  submission: any,
+) {
+  if (!submission) return null;
+  const st = String(assessment?.submissionType || '').toUpperCase();
+  const isQuizVideo = st === 'CBT_QUIZ' || st === 'INTERACTIVE_VIDEO';
+  if (!isQuizVideo) return submission;
+
+  const canSeeResults = canStudentViewQuizResults(assessment, submission.status);
+  const myAnswers = extractStudentAnswerMap(submission.answersJson);
+  const watched = Number(
+    submission.videoWatchedSeconds ?? submission.answersJson?.videoWatchedSeconds ?? 0,
+  );
+
+  if (canSeeResults) {
+    return {
+      ...submission,
+      score: submission.score !== null && submission.score !== undefined ? Number(submission.score) : null,
+      answersJson: {
+        ...(submission.answersJson && typeof submission.answersJson === 'object' ? submission.answersJson : {}),
+        myAnswers,
+        videoWatchedSeconds: watched,
+      },
+    };
+  }
+
+  return {
+    ...submission,
+    text: submission.status === 'IN_PROGRESS' ? null : 'Submitted — awaiting result publication',
+    score: null,
+    feedback: null,
+    gradedAt: null,
+    answersJson: {
+      myAnswers,
+      videoWatchedSeconds: watched,
+      timedOut: Boolean(submission.answersJson?.timedOut),
+    },
+  };
 }
 
 /** Grades student's answers against quizConfigJson and scales to assessment maxMarks. */

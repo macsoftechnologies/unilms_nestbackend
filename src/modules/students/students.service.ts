@@ -9,7 +9,11 @@ import { assertStudentCapacity } from '../../common/subscription/subscription.po
 import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
 import { FilesService } from '../files/files.service';
 import { generateCertificatePdfBuffer } from '../../common/helpers/simple-pdf.helper';
-import { sanitizeQuizConfigForStudent } from '../../common/helpers/assessment-quiz.helper';
+import {
+  canStudentViewQuizResults,
+  sanitizeQuizConfigForStudent,
+  sanitizeStudentSubmission,
+} from '../../common/helpers/assessment-quiz.helper';
 
 @Injectable()
 export class StudentsService {
@@ -1072,6 +1076,8 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
 
     const assignments = assessments.map((a) => {
       const sub = a.submissions[0] || null;
+      const canSeeResults = canStudentViewQuizResults(a, sub?.status);
+      const sanitizedSub = sanitizeStudentSubmission(a, sub);
       return {
         id: a.id,
         name: a.name,
@@ -1088,19 +1094,20 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
         submissionType: a.submissionType,
         videoUrl: a.videoUrl || null,
         durationMinutes: a.durationMinutes ?? null,
-        quizConfigJson: sanitizeQuizConfigForStudent(a.quizConfigJson, sub?.status === 'GRADED'),
-        submission: sub
+        resultsPublished: Boolean(a.resultsPublished),
+        quizConfigJson: sanitizeQuizConfigForStudent(a.quizConfigJson, canSeeResults),
+        submission: sanitizedSub
           ? {
-              id: sub.id,
-              status: sub.status,
-              isLate: sub.isLate,
-              text: sub.text,
-              file: sub.file,
-              answersJson: sub.answersJson || null,
-              submittedAt: sub.submittedAt,
-              score: sub.score !== null && sub.score !== undefined ? Number(sub.score) : null,
-              feedback: sub.feedback,
-              gradedAt: sub.gradedAt,
+              id: sanitizedSub.id,
+              status: sanitizedSub.status,
+              isLate: sanitizedSub.isLate,
+              text: sanitizedSub.text,
+              file: sanitizedSub.file,
+              answersJson: sanitizedSub.answersJson || null,
+              submittedAt: sanitizedSub.submittedAt,
+              score: sanitizedSub.score !== null && sanitizedSub.score !== undefined ? Number(sanitizedSub.score) : null,
+              feedback: sanitizedSub.feedback,
+              gradedAt: sanitizedSub.gradedAt,
             }
           : null,
       };

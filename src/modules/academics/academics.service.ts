@@ -9,10 +9,13 @@ import { assertSameTenant } from '../../common/tenant-scope';
 import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
 import {
   ALLOWED_ASSESSMENT_SUBMISSION_TYPES,
+  canStudentViewQuizResults,
+  extractStudentAnswerMap,
   gradeAssessmentQuizAnswers,
   normalizeAssessmentVideoUrl,
   normalizeQuizConfig,
   sanitizeQuizConfigForStudent,
+  sanitizeStudentSubmission,
 } from '../../common/helpers/assessment-quiz.helper';
 
 @Injectable()
@@ -1887,7 +1890,12 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         cohort: { select: { id: true, name: true } },
         section: { select: { id: true, name: true } },
         createdBy: { select: { id: true, firstName: true, lastName: true } },
-        _count: { select: { marks: true, submissions: true } },
+        _count: {
+          select: {
+            marks: true,
+            submissions: { where: { status: { not: 'IN_PROGRESS' } } },
+          },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -1993,6 +2001,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         videoUrl,
         durationMinutes,
         quizConfigJson: quizConfigJson.length > 0 ? (quizConfigJson as any) : undefined,
+        resultsPublished: Boolean(dto.resultsPublished),
         status: dto.status || 'ACTIVE',
       },
       include: {
@@ -2074,6 +2083,8 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         videoUrl: nextVideoUrl,
         durationMinutes: nextDuration,
         quizConfigJson: nextQuizConfig.length > 0 ? (nextQuizConfig as any) : null,
+        resultsPublished:
+          dto.resultsPublished !== undefined ? Boolean(dto.resultsPublished) : existing.resultsPublished,
         status: dto.status || existing.status,
       },
       include: { subject: true, cohort: true, section: true },
@@ -2124,6 +2135,19 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
   }
 
   async getAssessmentMarks(tenantId: string, assessmentId: string, studentId?: string) {
+    if (studentId) {
+      const assessment = await this.prisma.continuousAssessment.findFirst({
+        where: { id: assessmentId, tenantId },
+        select: { submissionType: true, resultsPublished: true },
+      });
+      if (
+        assessment &&
+        (assessment.submissionType === 'CBT_QUIZ' || assessment.submissionType === 'INTERACTIVE_VIDEO') &&
+        !assessment.resultsPublished
+      ) {
+        return [];
+      }
+    }
     return this.prisma.continuousAssessmentMark.findMany({
       where: {
         tenantId,
@@ -2291,7 +2315,8 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
       const sub = subMap.get(st.id) || null;
       let displayStatus = 'Not submitted';
       if (sub) {
-        if (sub.status === 'GRADED') displayStatus = 'Graded';
+        if (sub.status === 'IN_PROGRESS') displayStatus = 'In progress';
+        else if (sub.status === 'GRADED') displayStatus = 'Graded';
         else if (sub.status === 'RETURNED') displayStatus = 'Returned';
         else displayStatus = sub.isLate ? 'Late' : 'Submitted';
       }
@@ -2408,6 +2433,378 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
     return updated;
   }
 
+  async publishAssessmentResults(
+    tenantId: string,
+    assessmentId: string,
+    published: boolean,
+    user?: any,
+  ) {
+    const assessment = await this.prisma.continuousAssessment.findFirst({
+      where: { id: assessmentId, tenantId },
+      include: { subject: { select: { departmentId: true } } },
+    });
+    if (!assessment) throw new NotFoundException('Assessment not found.');
+    if (user) {
+      await this.assertCanManageAcademicItem(tenantId, user, assessment, false);
+    }
+
+    const now = new Date();
+    const nextPublished = Boolean(published);
+    const isQuizOrVideo =
+      assessment.submissionType === 'CBT_QUIZ' ||
+      assessment.submissionType === 'INTERACTIVE_VIDEO';
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const updatedAssessment = await tx.continuousAssessment.update({
+        where: { id: assessmentId },
+        data: { resultsPublished: nextPublished },
+      });
+
+      if (isQuizOrVideo) {
+        if (nextPublished) {
+          const subsToRelease = await tx.assignmentSubmission.findMany({
+            where: {
+              tenantId,
+              assessmentId,
+              status: { in: ['SUBMITTED', 'GRADED'] },
+            },
+          });
+
+          if (subsToRelease.length > 0) {
+            await tx.assignmentSubmission.updateMany({
+              where: {
+                tenantId,
+                assessmentId,
+                status: 'SUBMITTED',
+              },
+              data: {
+                status: 'GRADED',
+                gradedAt: now,
+              },
+            });
+
+            for (const sub of subsToRelease) {
+              if (sub.score !== null && sub.score !== undefined) {
+                await tx.continuousAssessmentMark.upsert({
+                  where: {
+                    tenantId_assessmentId_studentId: {
+                      tenantId,
+                      assessmentId,
+                      studentId: sub.studentId,
+                    },
+                  },
+                  update: {
+                    score: Number(sub.score),
+                    remarks: sub.feedback || 'Results Published',
+                  },
+                  create: {
+                    tenantId,
+                    assessmentId,
+                    studentId: sub.studentId,
+                    score: Number(sub.score),
+                    remarks: sub.feedback || 'Results Published',
+                  },
+                });
+              }
+            }
+          }
+        } else {
+          await tx.assignmentSubmission.updateMany({
+            where: {
+              tenantId,
+              assessmentId,
+              status: 'GRADED',
+            },
+            data: {
+              status: 'SUBMITTED',
+              gradedAt: null,
+            },
+          });
+        }
+      }
+
+      return updatedAssessment;
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'Assessments',
+      action: 'UPDATE',
+      recordId: assessmentId,
+      recordLabel: `${nextPublished ? 'Published' : 'Hidden'} results for ${assessment.name}`,
+      fieldChanged: 'resultsPublished',
+      newValue: String(nextPublished),
+    });
+
+    return {
+      success: true,
+      resultsPublished: updated.resultsPublished,
+    };
+  }
+
+  private async assertStudentAssessmentEligibility(
+    tenantId: string,
+    assessment: any,
+    studentId: string,
+  ) {
+    const { student, subjects } = await getStudentCurrentSubjects(this.prisma, tenantId, studentId);
+    if (!student) {
+      throw new ForbiddenException('Student profile not found.');
+    }
+    const allowedSubjectIds = new Set(subjects.map((s) => s.id));
+    if (!allowedSubjectIds.has(assessment.subjectId)) {
+      throw new ForbiddenException('This assignment is not part of your current subjects.');
+    }
+    if (assessment.sectionId && assessment.sectionId !== student.sectionId) {
+      throw new ForbiddenException('This assignment belongs to a different class section.');
+    }
+    if (!assessment.sectionId && assessment.cohortId && assessment.cohortId !== student.cohortId) {
+      throw new ForbiddenException('This assignment belongs to a different batch.');
+    }
+    return student;
+  }
+
+  private async finalizeQuizAttempt(
+    tenantId: string,
+    assessment: any,
+    studentId: string,
+    rawAnswers: any,
+    opts: {
+      isLate: boolean;
+      watchedSeconds?: number;
+      timedOut?: boolean;
+      now?: Date;
+    },
+  ) {
+    const now = opts.now || new Date();
+    const myAnswers = extractStudentAnswerMap(rawAnswers);
+    const graded = gradeAssessmentQuizAnswers(
+      assessment.quizConfigJson,
+      myAnswers,
+      Number(assessment.maxMarks || 50),
+    );
+    const summaryText = `${graded.correctCount}/${graded.totalCount} correct (${graded.score}/${Number(assessment.maxMarks || 50)} marks)${opts.timedOut ? ' [Timed Out]' : ''}`;
+    const watched = Math.max(0, Math.floor(Number(opts.watchedSeconds || 0)));
+    const answersJson = {
+      myAnswers,
+      answers: graded.breakdown,
+      correctCount: graded.correctCount,
+      totalCount: graded.totalCount,
+      videoWatchedSeconds: watched,
+      timedOut: Boolean(opts.timedOut),
+    };
+    const feedbackMsg = `Auto-graded: ${graded.correctCount} of ${graded.totalCount} correct${opts.timedOut ? ' (Time Expired)' : ''}`;
+    const isPublished = Boolean(assessment.resultsPublished);
+    const nextStatus = isPublished ? 'GRADED' : 'SUBMITTED';
+
+    const submission = await this.prisma.$transaction(async (tx) => {
+      const sub = await tx.assignmentSubmission.upsert({
+        where: { assessmentId_studentId: { assessmentId: assessment.id, studentId } },
+        update: {
+          text: summaryText,
+          fileId: null,
+          answersJson: answersJson as any,
+          videoWatchedSeconds: watched,
+          lastHeartbeatAt: now,
+          submittedAt: now,
+          isLate: opts.isLate,
+          status: nextStatus,
+          score: graded.score,
+          feedback: feedbackMsg,
+          gradedAt: isPublished ? now : null,
+        },
+        create: {
+          tenantId,
+          assessmentId: assessment.id,
+          studentId,
+          text: summaryText,
+          fileId: null,
+          answersJson: answersJson as any,
+          startedAt: now,
+          videoWatchedSeconds: watched,
+          lastHeartbeatAt: now,
+          submittedAt: now,
+          isLate: opts.isLate,
+          status: nextStatus,
+          score: graded.score,
+          feedback: feedbackMsg,
+          gradedAt: isPublished ? now : null,
+        },
+        include: {
+          file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+        },
+      });
+
+      if (isPublished) {
+        await tx.continuousAssessmentMark.upsert({
+          where: {
+            tenantId_assessmentId_studentId: {
+              tenantId,
+              assessmentId: assessment.id,
+              studentId,
+            },
+          },
+          update: {
+            score: graded.score,
+            remarks: feedbackMsg,
+          },
+          create: {
+            tenantId,
+            assessmentId: assessment.id,
+            studentId,
+            score: graded.score,
+            remarks: feedbackMsg,
+          },
+        });
+      }
+
+      return sub;
+    });
+
+    const sanitizedSub = sanitizeStudentSubmission(assessment, submission);
+    if (!isPublished) {
+      return {
+        success: true,
+        submitted: true,
+        resultsPublished: false,
+        timedOut: Boolean(opts.timedOut),
+        submission: sanitizedSub,
+      };
+    }
+
+    return {
+      success: true,
+      submitted: true,
+      resultsPublished: true,
+      timedOut: Boolean(opts.timedOut),
+      submission: sanitizedSub,
+      autoGraded: graded,
+    };
+  }
+
+  async saveAssessmentProgress(
+    tenantId: string,
+    assessmentId: string,
+    studentId: string,
+    dto: { answers?: any; deltaSeconds?: number },
+  ) {
+    const assessment = await this.prisma.continuousAssessment.findFirst({
+      where: { id: assessmentId, tenantId },
+    });
+    if (!assessment) throw new NotFoundException('Assignment not found.');
+    if (
+      assessment.submissionType !== 'CBT_QUIZ' &&
+      assessment.submissionType !== 'INTERACTIVE_VIDEO'
+    ) {
+      throw new BadRequestException('Progress tracking is only supported for MCQ Quiz and Interactive Video assessments.');
+    }
+
+    await this.assertStudentAssessmentEligibility(tenantId, assessment, studentId);
+
+    const now = new Date();
+    let existing = await this.prisma.assignmentSubmission.findUnique({
+      where: { assessmentId_studentId: { assessmentId, studentId } },
+    });
+
+    if (existing && existing.status !== 'IN_PROGRESS') {
+      return {
+        alreadySubmitted: true,
+        resultsPublished: Boolean(assessment.resultsPublished),
+        submission: sanitizeStudentSubmission(assessment, existing),
+      };
+    }
+
+    if (!existing) {
+      existing = await this.prisma.assignmentSubmission.create({
+        data: {
+          tenantId,
+          assessmentId,
+          studentId,
+          status: 'IN_PROGRESS',
+          startedAt: now,
+          lastHeartbeatAt: now,
+          videoWatchedSeconds: 0,
+          answersJson: { myAnswers: {} } as any,
+        },
+      });
+    }
+
+    const mergedAnswers = {
+      ...extractStudentAnswerMap(existing.answersJson),
+      ...(dto.answers ? extractStudentAnswerMap(dto.answers) : {}),
+    };
+
+    // Check server-side timer expiration for CBT_QUIZ
+    if (
+      assessment.submissionType === 'CBT_QUIZ' &&
+      assessment.durationMinutes &&
+      existing.startedAt
+    ) {
+      const deadlineMs =
+        new Date(existing.startedAt).getTime() +
+        Number(assessment.durationMinutes) * 60 * 1000;
+      const remainingSeconds = Math.max(
+        0,
+        Math.floor((deadlineMs - now.getTime()) / 1000),
+      );
+      if (remainingSeconds <= 0) {
+        const isLate = Boolean(assessment.dueAt && now > assessment.dueAt);
+        const finalized = await this.finalizeQuizAttempt(
+          tenantId,
+          assessment,
+          studentId,
+          mergedAnswers,
+          { isLate, timedOut: true, now },
+        );
+        return {
+          ...finalized,
+          expired: true,
+          remainingSeconds: 0,
+        };
+      }
+    }
+
+    // Cap video watch delta using elapsed real wall-clock time since last heartbeat
+    let nextWatched = Number(existing.videoWatchedSeconds || 0);
+    if (assessment.submissionType === 'INTERACTIVE_VIDEO' && dto.deltaSeconds !== undefined) {
+      const elapsedSec = existing.lastHeartbeatAt
+        ? Math.max(0, Math.floor((now.getTime() - new Date(existing.lastHeartbeatAt).getTime()) / 1000))
+        : 0;
+      const requestedDelta = Math.max(0, Math.floor(Number(dto.deltaSeconds || 0)));
+      const boundedDelta = Math.min(requestedDelta, elapsedSec + 3);
+      nextWatched += boundedDelta;
+    }
+
+    const updated = await this.prisma.assignmentSubmission.update({
+      where: { id: existing.id },
+      data: {
+        answersJson: {
+          ...(existing.answersJson && typeof existing.answersJson === 'object' ? existing.answersJson : {}),
+          myAnswers: mergedAnswers,
+          videoWatchedSeconds: nextWatched,
+        } as any,
+        videoWatchedSeconds: nextWatched,
+        lastHeartbeatAt: now,
+      },
+    });
+
+    let remainingSeconds: number | null = null;
+    if (assessment.submissionType === 'CBT_QUIZ' && assessment.durationMinutes && updated.startedAt) {
+      const deadlineMs =
+        new Date(updated.startedAt).getTime() +
+        Number(assessment.durationMinutes) * 60 * 1000;
+      remainingSeconds = Math.max(0, Math.floor((deadlineMs - now.getTime()) / 1000));
+    }
+
+    return {
+      success: true,
+      remainingSeconds,
+      videoWatchedSeconds: updated.videoWatchedSeconds,
+      myAnswers: mergedAnswers,
+    };
+  }
+
   async submitAssessment(tenantId: string, assessmentId: string, studentId: string, dto: any, user?: any) {
     const assessment = await this.prisma.continuousAssessment.findFirst({
       where: { id: assessmentId, tenantId },
@@ -2423,26 +2820,19 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
       throw new BadRequestException('This assignment is no longer accepting submissions.');
     }
 
-    const { student, subjects } = await getStudentCurrentSubjects(this.prisma, tenantId, studentId);
-    if (!student) {
-      throw new ForbiddenException('Student profile not found.');
-    }
-    const allowedSubjectIds = new Set(subjects.map((s) => s.id));
-    if (!allowedSubjectIds.has(assessment.subjectId)) {
-      throw new ForbiddenException('This assignment is not part of your current subjects.');
-    }
-    if (assessment.sectionId && assessment.sectionId !== student.sectionId) {
-      throw new ForbiddenException('This assignment belongs to a different class section.');
-    }
-    if (!assessment.sectionId && assessment.cohortId && assessment.cohortId !== student.cohortId) {
-      throw new ForbiddenException('This assignment belongs to a different batch.');
-    }
+    await this.assertStudentAssessmentEligibility(tenantId, assessment, studentId);
 
     const existing = await this.prisma.assignmentSubmission.findUnique({
       where: { assessmentId_studentId: { assessmentId, studentId } },
     });
     if (existing?.status === 'GRADED') {
       throw new BadRequestException('This assignment has already been graded and cannot be resubmitted.');
+    }
+    if (
+      (assessment.submissionType === 'CBT_QUIZ' || assessment.submissionType === 'INTERACTIVE_VIDEO') &&
+      existing?.status === 'SUBMITTED'
+    ) {
+      throw new BadRequestException('You have already submitted this assessment.');
     }
 
     const now = new Date();
@@ -2455,85 +2845,60 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
     }
 
     if (assessment.submissionType === 'CBT_QUIZ' || assessment.submissionType === 'INTERACTIVE_VIDEO') {
-      const graded = gradeAssessmentQuizAnswers(
-        assessment.quizConfigJson,
-        dto.answers,
-        Number(assessment.maxMarks || 50),
+      let submittedAnswers = dto.answers;
+      let timedOut = false;
+
+      if (assessment.submissionType === 'CBT_QUIZ' && assessment.durationMinutes) {
+        if (!existing?.startedAt) {
+          throw new BadRequestException('Quiz session was not initialized. Please reload and try again.');
+        }
+        const deadlineMs =
+          new Date(existing.startedAt).getTime() +
+          Number(assessment.durationMinutes) * 60 * 1000;
+        // 15-second grace buffer for automatic submission in transit; beyond that lock to saved server draft
+        if (now.getTime() > deadlineMs + 15_000) {
+          timedOut = true;
+          submittedAnswers = extractStudentAnswerMap(existing.answersJson);
+        }
+      }
+
+      let serverWatchedSeconds = Number(existing?.videoWatchedSeconds || 0);
+      if (assessment.submissionType === 'INTERACTIVE_VIDEO') {
+        const elapsedSinceBeat = existing?.lastHeartbeatAt
+          ? Math.max(0, Math.floor((now.getTime() - new Date(existing.lastHeartbeatAt).getTime()) / 1000))
+          : 0;
+        const clientClaim = Math.max(0, Math.floor(Number(dto.videoWatchedSeconds || 0)));
+        const tailDelta = Math.min(Math.max(0, clientClaim - serverWatchedSeconds), elapsedSinceBeat + 4);
+        serverWatchedSeconds += tailDelta;
+
+        const answerMap = extractStudentAnswerMap(submittedAnswers);
+        const checkpoints = Array.isArray(assessment.quizConfigJson) ? assessment.quizConfigJson : [];
+        let maxAnsweredPauseSec = 0;
+        checkpoints.forEach((cp: any, idx: number) => {
+          const cpId = String(cp?.id || `q-${idx + 1}`);
+          if (answerMap[cpId] !== undefined) {
+            maxAnsweredPauseSec = Math.max(maxAnsweredPauseSec, Number(cp?.pauseAtSeconds || 0));
+          }
+        });
+        if (maxAnsweredPauseSec > 0 && serverWatchedSeconds + 5 < maxAnsweredPauseSec) {
+          throw new BadRequestException(
+            'Please watch the video through each checkpoint without skipping ahead before submitting.',
+          );
+        }
+      }
+
+      return this.finalizeQuizAttempt(
+        tenantId,
+        assessment,
+        studentId,
+        submittedAnswers,
+        {
+          isLate,
+          watchedSeconds: serverWatchedSeconds,
+          timedOut,
+          now,
+        },
       );
-      const summaryText = `${graded.correctCount}/${graded.totalCount} correct (${graded.score}/${Number(assessment.maxMarks || 50)} marks)`;
-      const answersJson = {
-        answers: graded.breakdown,
-        correctCount: graded.correctCount,
-        totalCount: graded.totalCount,
-        videoWatchedSeconds:
-          dto.videoWatchedSeconds !== undefined && dto.videoWatchedSeconds !== null
-            ? Number(dto.videoWatchedSeconds)
-            : null,
-      };
-      const feedbackMsg = `Auto-graded: ${graded.correctCount} of ${graded.totalCount} correct`;
-
-      const submission = await this.prisma.$transaction(async (tx) => {
-        const sub = await tx.assignmentSubmission.upsert({
-          where: { assessmentId_studentId: { assessmentId, studentId } },
-          update: {
-            text: summaryText,
-            fileId: null,
-            answersJson: answersJson as any,
-            submittedAt: now,
-            isLate,
-            status: 'GRADED',
-            score: graded.score,
-            feedback: feedbackMsg,
-            gradedAt: now,
-          },
-          create: {
-            tenantId,
-            assessmentId,
-            studentId,
-            text: summaryText,
-            fileId: null,
-            answersJson: answersJson as any,
-            submittedAt: now,
-            isLate,
-            status: 'GRADED',
-            score: graded.score,
-            feedback: feedbackMsg,
-            gradedAt: now,
-          },
-          include: {
-            file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
-          },
-        });
-
-        await tx.continuousAssessmentMark.upsert({
-          where: {
-            tenantId_assessmentId_studentId: {
-              tenantId,
-              assessmentId,
-              studentId,
-            },
-          },
-          update: {
-            score: graded.score,
-            remarks: feedbackMsg,
-          },
-          create: {
-            tenantId,
-            assessmentId,
-            studentId,
-            score: graded.score,
-            remarks: feedbackMsg,
-          },
-        });
-
-        return sub;
-      });
-
-      return {
-        success: true,
-        submission,
-        autoGraded: graded,
-      };
     }
 
     const text = dto.text !== undefined ? String(dto.text || '').trim() : (dto.essayText ? String(dto.essayText).trim() : null);
@@ -2603,21 +2968,83 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
     });
     if (!assessment) throw new NotFoundException('Assignment not found.');
 
-    const submission = await this.prisma.assignmentSubmission.findUnique({
+    let submission = await this.prisma.assignmentSubmission.findUnique({
       where: { assessmentId_studentId: { assessmentId, studentId } },
       include: {
         file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
       },
     });
 
+    const isQuizOrVideo =
+      assessment.submissionType === 'CBT_QUIZ' ||
+      assessment.submissionType === 'INTERACTIVE_VIDEO';
+    const now = new Date();
+    let remainingSeconds: number | null = null;
+
+    if (isQuizOrVideo) {
+      await this.assertStudentAssessmentEligibility(tenantId, assessment, studentId);
+
+      const canStartAttempt =
+        !submission &&
+        String(assessment.status || '').toUpperCase() === 'ACTIVE' &&
+        (!assessment.dueAt || now <= assessment.dueAt || Boolean(assessment.allowLateSubmission));
+
+      if (canStartAttempt) {
+        submission = await this.prisma.assignmentSubmission.create({
+          data: {
+            tenantId,
+            assessmentId,
+            studentId,
+            status: 'IN_PROGRESS',
+            startedAt: now,
+            lastHeartbeatAt: now,
+            videoWatchedSeconds: 0,
+            answersJson: { myAnswers: {} } as any,
+          },
+          include: {
+            file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+          },
+        });
+      }
+
+      if (
+        submission &&
+        submission.status === 'IN_PROGRESS' &&
+        assessment.submissionType === 'CBT_QUIZ' &&
+        assessment.durationMinutes &&
+        submission.startedAt
+      ) {
+        const deadlineMs =
+          new Date(submission.startedAt).getTime() +
+          Number(assessment.durationMinutes) * 60 * 1000;
+        remainingSeconds = Math.max(0, Math.floor((deadlineMs - now.getTime()) / 1000));
+
+        if (remainingSeconds <= 0) {
+          const isLate = Boolean(assessment.dueAt && now > assessment.dueAt);
+          const finalized = await this.finalizeQuizAttempt(
+            tenantId,
+            assessment,
+            studentId,
+            extractStudentAnswerMap(submission.answersJson),
+            { isLate, timedOut: true, now },
+          );
+          submission = finalized.submission;
+          remainingSeconds = 0;
+        }
+      }
+    }
+
+    const canSeeResults = canStudentViewQuizResults(assessment, submission?.status);
     const sanitizedAssessment = {
       ...assessment,
-      quizConfigJson: sanitizeQuizConfigForStudent(
-        assessment.quizConfigJson,
-        submission?.status === 'GRADED',
-      ),
+      quizConfigJson: sanitizeQuizConfigForStudent(assessment.quizConfigJson, canSeeResults),
     };
 
-    return { assessment: sanitizedAssessment, submission };
+    return {
+      assessment: sanitizedAssessment,
+      submission: sanitizeStudentSubmission(assessment, submission),
+      remainingSeconds,
+      resultsPublished: Boolean(assessment.resultsPublished),
+    };
   }
 }

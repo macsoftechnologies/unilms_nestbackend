@@ -508,6 +508,39 @@ export class AcademicsController {
     return this.academicsService.gradeSubmission(tenantId, id, dto, user);
   }
 
+  @Post('assessments/:id/publish-results')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Publish or hide quiz/video assessment results and answer keys for students' })
+  async publishAssessmentResults(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { published?: boolean },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.academicsService.publishAssessmentResults(
+      tenantId,
+      id,
+      dto?.published !== undefined ? Boolean(dto.published) : true,
+      user,
+    );
+  }
+
+  @Patch('assessments/:id/progress')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Persist draft answers and server-bounded video watch progress' })
+  async saveAssessmentProgress(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { answers?: any; deltaSeconds?: number },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const studentId = user?.studentId;
+    if (!studentId) throw new UnauthorizedException('Student profile required.');
+    return this.academicsService.saveAssessmentProgress(tenantId, id, studentId, dto);
+  }
+
   @Post('assessments/:id/submit')
   @ApiOperation({ summary: 'Submit student assignment deliverable, essay, MCQ quiz, or interactive video checkpoints' })
   @Roles('STUDENT')
