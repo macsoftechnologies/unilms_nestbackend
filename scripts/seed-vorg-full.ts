@@ -1093,6 +1093,9 @@ async function main() {
     }
   }
 
+  // An off-campus offer for the main test student (answered from the Offers list, not a drive).
+  await ensure('placementOffer', { tenantId, studentId: mainStudent.id, companyId: companies[1].id, driveId: null }, { jobRole: 'Embedded Software Engineer (off-campus)', ctc: 12, offerDate: d('2026-11-30'), offerLetterRef: 'TI/OFF/2026/0501', status: 'Offer issued', department: 'CSE' });
+
   // Career profile for every student.
   for (const [i, s] of allStudents.entries()) {
     const ece = progOf(s) === 'ECE';
