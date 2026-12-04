@@ -11,6 +11,16 @@ export class ExaminationsService {
     @Optional() private readonly auditService?: AuditService,
   ) {}
 
+  private async ensureAcademicYearBelongsToTenant(tenantId: string, academicYear: string) {
+    const year = await this.prisma.academicYear.findFirst({
+      where: { tenantId, name: academicYear },
+      select: { id: true },
+    });
+    if (!year) {
+      throw new BadRequestException('Select an academic year configured for this institution.');
+    }
+  }
+
   // --- EXAM CYCLES ---
   async findAllExams(tenantId: string) {
     return this.prisma.exam.findMany({
@@ -37,11 +47,18 @@ export class ExaminationsService {
     if (!title) {
       throw new BadRequestException('Exam title is required.');
     }
-    let academicYear = dto.academicYear;
+    if (dto.academicYear !== undefined && typeof dto.academicYear !== 'string') {
+      throw new BadRequestException('Academic year must be a configured year name.');
+    }
+    let academicYear = dto.academicYear?.trim();
     if (!academicYear) {
       const activeYear = await getActiveAcademicYear(this.prisma, tenantId);
-      academicYear = activeYear!.name;
+      if (!activeYear) {
+        throw new BadRequestException('Set an active academic year first.');
+      }
+      academicYear = activeYear.name;
     }
+    await this.ensureAcademicYearBelongsToTenant(tenantId, academicYear);
 
     const created = await this.prisma.exam.create({
       data: {
@@ -73,12 +90,20 @@ export class ExaminationsService {
     const existing = await this.prisma.exam.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Exam cycle not found.');
 
+    if (dto.academicYear !== undefined && typeof dto.academicYear !== 'string') {
+      throw new BadRequestException('Academic year must be a configured year name.');
+    }
+    const academicYear = typeof dto.academicYear === 'string' ? dto.academicYear.trim() : '';
+    if (academicYear && academicYear !== existing.academicYear) {
+      await this.ensureAcademicYearBelongsToTenant(tenantId, academicYear);
+    }
+
     const updated = await this.prisma.exam.update({
       where: { id },
       data: {
         title: dto.title || dto.name || existing.title,
         examType: dto.examType || dto.type || existing.examType,
-        academicYear: dto.academicYear || existing.academicYear,
+        academicYear: academicYear || existing.academicYear,
         semester: dto.semester ? parseInt(String(dto.semester), 10) : existing.semester,
         startDate: dto.startDate ? new Date(dto.startDate) : existing.startDate,
         endDate: dto.endDate ? new Date(dto.endDate) : existing.endDate,
