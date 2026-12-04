@@ -447,15 +447,109 @@ await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Progr
       include: { department: true },
     });
 
-    return { subject, cos };
+    const mappings: Record<string, Record<string, string>> = {};
+    let hasMappings = false;
+    for (const co of cos) {
+      mappings[co.code] = {};
+      for (const m of co.mappings || []) {
+        const poCode = m.programOutcome?.code;
+        if (poCode) {
+          mappings[co.code][poCode] = String(m.correlationLevel);
+          hasMappings = true;
+        }
+      }
+    }
+
+    return { subject, cos, mappings, approvalStatus: hasMappings ? 'Saved' : 'Draft' };
   }
 
   async saveCoPoMapping(tenantId: string, dto: {
-    coId: string;
-    poId: string;
-    correlationLevel: number; // 1, 2, or 3
+    coId?: string;
+    poId?: string;
+    correlationLevel?: number; // 1, 2, or 3
+    subjectId?: string;
+    matrix?: Record<string, Record<string, string | number>>;
   }, user?: any) {
     const scope = await this.getFacultyObeScope(tenantId, user);
+
+    if (dto?.subjectId && dto?.matrix && typeof dto.matrix === 'object') {
+      if (scope && !scope.subjectIds.includes(dto.subjectId)) {
+        throw new ForbiddenException('You can only map Course Outcomes for your assigned subjects.');
+      }
+      const subject = await this.prisma.subject.findFirst({
+        where: { id: dto.subjectId, tenantId },
+        select: { id: true, programId: true },
+      });
+      if (!subject) throw new NotFoundException('Subject not found.');
+
+      const [cos, pos] = await Promise.all([
+        this.prisma.courseOutcome.findMany({
+          where: { tenantId, subjectId: subject.id },
+          select: { id: true, code: true },
+        }),
+        this.prisma.programOutcome.findMany({
+          where: { tenantId, ...(subject.programId ? { programId: subject.programId } : {}) },
+          select: { id: true, code: true },
+        }),
+      ]);
+
+      const coByCode = new Map(cos.map((c) => [c.code.toUpperCase(), c.id]));
+      const poByCode = new Map(pos.map((p) => [p.code.toUpperCase(), p.id]));
+      const coIds = cos.map((c) => c.id);
+
+      const rowsToInsert: Array<{
+        tenantId: string;
+        coId: string;
+        poId: string;
+        correlationLevel: number;
+      }> = [];
+
+      for (const [coCode, row] of Object.entries(dto.matrix || {})) {
+        const coId = coByCode.get(coCode.toUpperCase());
+        if (!coId || !row || typeof row !== 'object') continue;
+        for (const [poCode, rawVal] of Object.entries(row)) {
+          const poId = poByCode.get(poCode.toUpperCase());
+          if (!poId) continue;
+          if (rawVal !== '' && rawVal !== null && rawVal !== undefined) {
+            const level = Math.max(1, Math.min(3, parseInt(String(rawVal), 10) || 1));
+            rowsToInsert.push({ tenantId, coId, poId, correlationLevel: level });
+          }
+        }
+      }
+
+      if (coIds.length > 0) {
+        const ops: any[] = [
+          this.prisma.coPoMapping.deleteMany({
+            where: { tenantId, coId: { in: coIds } },
+          }),
+        ];
+        if (rowsToInsert.length > 0) {
+          ops.push(
+            this.prisma.coPoMapping.createMany({
+              data: rowsToInsert,
+              skipDuplicates: true,
+            }),
+          );
+        }
+        await this.prisma.$transaction(ops);
+      }
+
+      await this.auditService?.log({
+        tenantId,
+        module: 'OBE & Quality',
+        subModule: 'CO-PO Matrix',
+        action: 'UPDATE',
+        recordId: subject.id,
+        recordLabel: `Bulk CO-PO matrix saved (${rowsToInsert.length} mappings)`,
+      })?.catch(() => {});
+
+      return { savedCount: rowsToInsert.length, approvalStatus: rowsToInsert.length > 0 ? 'Saved' : 'Draft' };
+    }
+
+    if (!dto?.coId || !dto?.poId) {
+      throw new BadRequestException('Either (subjectId + matrix) or (coId + poId) is required.');
+    }
+
     if (scope) {
       const co = await this.prisma.courseOutcome.findFirst({ where: { id: dto.coId, tenantId }, select: { subjectId: true } });
       if (!co || !scope.subjectIds.includes(co.subjectId)) {
@@ -500,25 +594,38 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
     }
     const cos = await this.prisma.courseOutcome.findMany({
       where: { tenantId, subjectId },
+      orderBy: { code: 'asc' },
       include: {
         mappings: { include: { programOutcome: true } },
       },
     });
 
-    // Compute synthetic or direct mark percentages from exam marks
-    const examMarks = await this.prisma.examMark.findMany({
-      where: {
-        tenantId,
-        schedule: { subjectId },
-      },
-    });
+    // Compute real attainment % from both Exam Marks and CIE Assessment Marks
+    const [examMarks, cieMarks] = await Promise.all([
+      this.prisma.examMark.findMany({
+        where: { tenantId, schedule: { subjectId } },
+        select: { marksObtained: true, maxMarks: true },
+      }),
+      this.prisma.continuousAssessmentMark.findMany({
+        where: { tenantId, assessment: { subjectId } },
+        select: { score: true, assessment: { select: { maxMarks: true } } },
+      }),
+    ]);
 
-    let overallAttainment = 72.5; // default benchmark
-    if (examMarks.length > 0) {
-      const totalMarks = examMarks.reduce((sum, m) => sum + Number(m.marksObtained), 0);
-      const totalMax = examMarks.reduce((sum, m) => sum + Number(m.maxMarks), 0);
-      overallAttainment = totalMax > 0 ? Math.round((totalMarks / totalMax) * 1000) / 10 : 70.0;
+    let totalObtained = 0;
+    let totalMax = 0;
+    for (const m of examMarks) {
+      totalObtained += Number(m.marksObtained || 0);
+      totalMax += Number(m.maxMarks || 0);
     }
+    for (const m of cieMarks) {
+      totalObtained += Number(m.score || 0);
+      totalMax += Number(m.assessment?.maxMarks || 0);
+    }
+
+    const hasMarks = totalMax > 0;
+    const overallAttainment = hasMarks ? Math.round((totalObtained / totalMax) * 1000) / 10 : 0;
+    const toNbaLevel = (pct: number) => (pct >= 70 ? 3 : pct >= 60 ? 2 : pct >= 50 ? 1 : 0);
 
     const coAttainments = cos.map((co) => ({
       coId: co.id,
@@ -527,18 +634,49 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
       bloomLevel: co.bloomLevel,
       target: 60.0,
       directAttainment: overallAttainment,
-      status: overallAttainment >= 60.0 ? 'ATTAINED' : 'NOT_ATTAINED',
+      level: hasMarks ? toNbaLevel(overallAttainment) : 0,
+      status: hasMarks && overallAttainment >= 60.0 ? 'ATTAINED' : 'NOT_ATTAINED',
       mappedPos: co.mappings.map((m) => ({
         poCode: m.programOutcome.code,
         correlation: m.correlationLevel,
       })),
     }));
 
+    const attainments = hasMarks
+      ? coAttainments.map((c) => ({
+          coCode: c.code,
+          description: c.description,
+          targetPercent: c.target,
+          attainedPercent: c.directAttainment,
+          level: c.level,
+        }))
+      : [];
+
+    const poAcc = new Map<string, { weighted: number; weight: number }>();
+    if (hasMarks) {
+      for (const co of coAttainments) {
+        for (const mp of co.mappedPos) {
+          const cur = poAcc.get(mp.poCode) || { weighted: 0, weight: 0 };
+          cur.weighted += co.level * Number(mp.correlation || 0);
+          cur.weight += Number(mp.correlation || 0);
+          poAcc.set(mp.poCode, cur);
+        }
+      }
+    }
+    const poAttainments: Record<string, number> = {};
+    for (const [poCode, val] of poAcc.entries()) {
+      if (val.weight > 0) {
+        poAttainments[poCode] = Math.round((val.weighted / val.weight) * 100) / 100;
+      }
+    }
+
     return {
       academicYear: resolvedYear,
       overallAttainment,
       totalCos: cos.length,
       cos: coAttainments,
+      attainments,
+      poAttainments,
     };
   }
 

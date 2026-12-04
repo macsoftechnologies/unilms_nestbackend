@@ -97,7 +97,7 @@ export async function getActiveAcademicYear(
   const now = new Date();
   const covering = activeYears.find((y) => y.startDate <= now && y.endDate >= now);
   const started = activeYears.find((y) => y.startDate <= now);
-  const chosen = covering || started || null;
+  const chosen = covering || started || activeYears[0] || null;
   if (!chosen && !allowNoActiveYear) {
     throw new BadRequestException('Set an active academic year first.');
   }

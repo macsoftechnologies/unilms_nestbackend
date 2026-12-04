@@ -319,8 +319,8 @@ export const ROUTE_PERMISSIONS: Record<string, RouteRequirement> = {
   'PATCH hostel/requests/:id/decide': need('hostel_allot'),
 
   // ---------- Leaves (staff & student leave register) ----------
-  'GET leaves': { ...need('hr_leaves', 'acad_attendance'), self: true },
-  'POST leaves': { self: true },
+  'GET leaves': { ...need('hr_leaves', 'acad_attendance'), self: true, staffOnly: true },
+  'POST leaves': { self: true, staffOnly: true },
   'PATCH leaves/:id/status': need('hr_leaves', 'acad_attendance'),
   'DELETE leaves/:id': need('hr_leaves'),
 

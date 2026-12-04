@@ -10,7 +10,7 @@ import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects
 import { LocalDiskStorageProvider, StorageProvider } from './storage.interface';
 import { validateUploadedFile } from './file-validation';
 
-const VALID_PURPOSES = new Set(['material', 'submission', 'document', 'certificate', 'resume', 'internship']);
+const VALID_PURPOSES = new Set(['material', 'submission', 'document', 'certificate', 'resume', 'internship', 'leave']);
 
 @Injectable()
 export class FilesService {
@@ -34,8 +34,8 @@ export class FilesService {
     }
 
     const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
-    if (role === 'STUDENT' && !['submission', 'resume', 'internship'].includes(purpose)) {
-      throw new ForbiddenException('Students may only upload submission, resume, or internship files.');
+    if (role === 'STUDENT' && !['submission', 'resume', 'internship', 'leave'].includes(purpose)) {
+      throw new ForbiddenException('Students may only upload submission, resume, internship, or leave files.');
     }
     if (role === 'PARENT') {
       throw new ForbiddenException('Parents cannot upload files.');
@@ -236,7 +236,7 @@ export class FilesService {
       throw new ForbiddenException('Access denied to student submission.');
     }
 
-    if (file.purpose === 'resume' || file.purpose === 'internship') {
+    if (file.purpose === 'resume' || file.purpose === 'internship' || file.purpose === 'leave') {
       if (role === 'STUDENT') {
         if (file.uploadedByUserId === userId) return;
         throw new ForbiddenException(`You can only download your own ${file.purpose} file.`);

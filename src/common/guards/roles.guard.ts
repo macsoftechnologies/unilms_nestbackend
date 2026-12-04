@@ -119,13 +119,16 @@ export class RolesGuard implements CanActivate {
 
     if (dbRole === 'STUDENT' || dbRole === 'PARENT' || dbRole === 'CREATOR' || dbRole === 'SUPERVISOR') {
       if (requirement?.staffOnly) throw this.denied(requirement);
+      if (requirement?.any?.length && !requirement?.self && requiredRoles.length === 0) {
+        throw this.denied(requirement, requiredRoles);
+      }
       if (requiredRoles.length === 0 || requiredRoles.includes(dbRole)) return true;
       throw this.denied(requirement, requiredRoles);
     }
 
-    // Faculty keep their own teaching routes exactly as before (their role, their scope).
-    // actingAsAdmin tells a route that this faculty member also holds the desk permission.
-    if (dbRole === 'FACULTY' && (requiredRoles.length === 0 || requiredRoles.includes('FACULTY'))) {
+    // Faculty keep their own teaching routes (explicitly tagged with 'FACULTY') with their own scope.
+    // Routes without @Roles('FACULTY') fall through to ROUTE_PERMISSIONS checks below.
+    if (dbRole === 'FACULTY' && requiredRoles.includes('FACULTY')) {
       if (requirement?.any?.some((p) => ctx.permissions.has(p))) user.actingAsAdmin = true;
       return true;
     }

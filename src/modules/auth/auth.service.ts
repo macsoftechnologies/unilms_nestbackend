@@ -126,7 +126,15 @@ export class AuthService {
           { phone: identifier },
         ],
       },
-      include: { studentProfile: true, staffProfile: true },
+      include: {
+        studentProfile: {
+          include: {
+            program: { select: { name: true, code: true, termType: true } },
+            cohort: { select: { name: true, regulation: { select: { code: true, name: true } } } },
+          },
+        },
+        staffProfile: true,
+      },
       take: 2,
     });
 
@@ -199,6 +207,11 @@ export class AuthService {
         employeeCode: user.employeeCode,
         studentId: user.studentProfile?.id,
         staffId: user.staffProfile?.id,
+        programName: (user.studentProfile as any)?.program?.name || null,
+        termType: (user.studentProfile as any)?.program?.termType || 'SEMESTER',
+        cohortName: (user.studentProfile as any)?.cohort?.name || null,
+        regulationCode: (user.studentProfile as any)?.cohort?.regulation?.code || null,
+        currentSemester: user.studentProfile?.currentSemester || 1,
         tenant: {
           id: tenant.id,
           code: tenant.code,

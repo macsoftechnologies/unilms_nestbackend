@@ -29,6 +29,7 @@ export class LeavesController {
   }
 
   @Get()
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
   @ApiOperation({ summary: 'List employee leave applications' })
   async getLeaves(
     @CurrentTenant() tenant: Tenant,
@@ -40,6 +41,7 @@ export class LeavesController {
   }
 
   @Post()
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
   @ApiOperation({ summary: 'Submit new leave application' })
   async applyLeave(
     @CurrentTenant() tenant: Tenant,

@@ -354,6 +354,14 @@ export class PlacementsController {
     return this.placementsService.applyForInternship(tenantId, id, user.studentId, userId, dto);
   }
 
+  @Get('internships/mentors')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List faculty members eligible to be assigned as internship mentors' })
+  async getInternshipMentors(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.placementsService.getInternshipMentors(tenantId);
+  }
+
   @Get('internships/applications')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
   @ApiOperation({ summary: 'List internship applications (Faculty see only mentees; TPO/Admin see all)' })

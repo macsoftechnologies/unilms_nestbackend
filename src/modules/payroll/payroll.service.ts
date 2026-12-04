@@ -10,11 +10,6 @@ export class PayrollService {
   ) {}
 
   async findAllRuns(tenantId: string) {
-    const count = await this.prisma.payrollRun.count({ where: { tenantId } });
-    if (count === 0) {
-      await this.seedInitialPayrollRun(tenantId);
-    }
-
     return this.prisma.payrollRun.findMany({
       where: { tenantId },
       orderBy: [{ year: 'desc' }, { month: 'desc' }],
@@ -228,11 +223,6 @@ export class PayrollService {
   // PAYROLL COMPONENTS
   // ==========================================
   async findAllComponents(tenantId: string) {
-    const count = await this.prisma.payrollComponent.count({ where: { tenantId } });
-    if (count === 0) {
-      await this.seedInitialComponents(tenantId);
-    }
-
     return this.prisma.payrollComponent.findMany({
       where: { tenantId },
       orderBy: { name: 'asc' },
@@ -332,11 +322,6 @@ export class PayrollService {
   // SALARY STRUCTURES
   // ==========================================
   async findAllStructures(tenantId: string) {
-    const count = await this.prisma.salaryStructure.count({ where: { tenantId } });
-    if (count === 0) {
-      await this.seedInitialStructures(tenantId);
-    }
-
     return this.prisma.salaryStructure.findMany({
       where: { tenantId },
       orderBy: { name: 'asc' },

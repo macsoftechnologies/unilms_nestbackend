@@ -202,6 +202,7 @@ export class SuperAdminService {
         obeEnabled: dto.obeEnabled ?? dto.obe_enabled ?? false,
         adminEmail: dto.adminEmail,
         primaryColor: dto.primaryColor || '#7C3AED',
+        logoUrl: dto.logoUrl || null,
         status: TenantStatus.ACTIVE,
         subscriptionEndDate,
       },
@@ -265,6 +266,7 @@ export class SuperAdminService {
     if (dto.domain !== undefined) data.domain = dto.domain;
     if (dto.adminEmail !== undefined) data.adminEmail = dto.adminEmail;
     if (dto.primaryColor !== undefined) data.primaryColor = dto.primaryColor;
+    if (dto.logoUrl !== undefined) data.logoUrl = dto.logoUrl;
     if (dto.planId !== undefined) data.planId = Number(dto.planId);
     if (dto.cmsEnabled !== undefined) data.cmsEnabled = Boolean(dto.cmsEnabled);
     if (dto.lmsEnabled !== undefined) data.lmsEnabled = Boolean(dto.lmsEnabled);

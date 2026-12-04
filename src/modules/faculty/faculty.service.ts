@@ -105,9 +105,38 @@ export class FacultyService {
         : Promise.resolve([] as any[]),
     ]);
 
-    const classTeacherSectionIds = Array.from(
-      new Set(allocations.filter((a) => a.isClassTeacher && a.sectionId).map((a) => a.sectionId as string)),
+    const classTeacherSectionSet = new Set(
+      allocations.filter((a) => a.isClassTeacher && a.sectionId).map((a) => a.sectionId as string),
     );
+    if (userId) {
+      const setting = await this.prisma.platformSetting.findFirst({
+        where: { key: `user_class_teacher:${userId}` },
+        select: { value: true },
+      });
+      if (setting?.value) {
+        let labels: string[] = [];
+        try {
+          const parsed = typeof setting.value === 'string' ? JSON.parse(setting.value) : setting.value;
+          if (Array.isArray(parsed)) labels = parsed.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean);
+        } catch {
+          labels = [];
+        }
+        if (labels.length > 0) {
+          const sections = await this.prisma.section.findMany({
+            where: { tenantId },
+            include: { cohort: { select: { name: true } } },
+          });
+          for (const sec of sections) {
+            const fullLabel = `${sec.cohort?.name || ''} • ${sec.name}`.trim().toLowerCase();
+            const secName = String(sec.name || '').trim().toLowerCase();
+            if (labels.includes(fullLabel) || labels.includes(secName)) {
+              classTeacherSectionSet.add(sec.id);
+            }
+          }
+        }
+      }
+    }
+    const classTeacherSectionIds = Array.from(classTeacherSectionSet);
 
     return {
       isAdmin,
@@ -911,19 +940,9 @@ export class FacultyService {
     const where: any = { tenantId };
     if (user) {
       const scope = await this.getActorScope(tenantId, user);
-      const visible = this.buildVisibilityFilter(scope, {
-        staffField: 'createdByStaffId',
-        sectionField: 'sectionId',
-        subjectRelation: 'subject',
-      });
-      if (visible) {
-        // Also include assessments on the user's own subject + section allocations
-        // (e.g. created by an admin on their behalf).
-        const ownPairs = scope.allocations
-          .filter((a) => a.sectionId)
-          .map((a) => ({ subjectId: a.subjectId, sectionId: a.sectionId }));
-        if (ownPairs.length && visible.OR) visible.OR.push(...ownPairs);
-        where.AND = [visible];
+      if (!scope.isAdmin) {
+        if (!scope.staffId) return [];
+        where.createdByStaffId = scope.staffId;
       }
     }
     if (query?.sectionId) where.sectionId = query.sectionId;
@@ -2209,6 +2228,9 @@ export class FacultyService {
     const rows = await this.prisma.studentLeaveRequest.findMany({
       where,
       include: {
+        attachmentFile: {
+          select: { id: true, originalName: true, mimeType: true, sizeBytes: true },
+        },
         student: {
           select: {
             id: true,
@@ -2262,6 +2284,9 @@ export class FacultyService {
     const leave = await this.prisma.studentLeaveRequest.findFirst({
       where: { id: leaveId, tenantId },
       include: {
+        attachmentFile: {
+          select: { id: true, originalName: true, mimeType: true, sizeBytes: true },
+        },
         student: {
           select: {
             id: true,

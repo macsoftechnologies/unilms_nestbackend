@@ -1234,6 +1234,28 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
     }
   }
 
+  async getInternshipMentors(tenantId: string) {
+    return this.prisma.staffProfile.findMany({
+      where: {
+        tenantId,
+        OR: [
+          { staffType: { in: ['Teaching', 'teaching', 'Faculty', 'faculty', 'FACULTY'] } },
+          { designation: { contains: 'Prof', mode: 'insensitive' } },
+          { designation: { contains: 'Lecturer', mode: 'insensitive' } },
+          { user: { role: 'FACULTY' } },
+        ],
+      },
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        designation: true,
+        department: { select: { code: true, name: true } },
+      },
+      orderBy: { firstName: 'asc' },
+    });
+  }
+
   async getInternshipApplications(tenantId: string, user?: any) {
     const role = String(user?.baseRole || user?.role || '').toUpperCase();
     const userId = user?.id || user?.userId || user?.sub;
@@ -1248,8 +1270,21 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
       where,
       include: {
         posting: { include: { milestones: { orderBy: { order: 'asc' } } } },
-        student: { select: { id: true, rollNumber: true, firstName: true, lastName: true, program: { select: { name: true } } } },
+        student: {
+          select: {
+            id: true,
+            rollNumber: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+            phone: true,
+            program: { select: { name: true } },
+            cohort: { select: { name: true } },
+            section: { select: { name: true } },
+          },
+        },
         mentor: { select: { id: true, firstName: true, lastName: true, designation: true } },
+        resumeFile: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
         submissions: {
           include: {
             milestone: true,

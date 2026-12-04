@@ -203,6 +203,7 @@ await assertSameTenant(this.prisma, tenantId, [['department', dto.departmentId, 
         name: dto.name,
         type: dto.type || 'UG',
         durationYears: dto.durationYears ? Number(dto.durationYears) : 4,
+        termType: String(dto.termType || 'SEMESTER').toUpperCase() === 'ANNUAL' ? 'ANNUAL' : 'SEMESTER',
         pos: dto.pos || null,
         status: 'active',
       },
@@ -252,6 +253,9 @@ await assertSameTenant(this.prisma, tenantId, [['department', dto.departmentId, 
         name: dto.name || program.name,
         type: dto.type || program.type,
         durationYears: dto.durationYears ? Number(dto.durationYears) : program.durationYears,
+        termType: dto.termType
+          ? (String(dto.termType).toUpperCase() === 'ANNUAL' ? 'ANNUAL' : 'SEMESTER')
+          : (program as any).termType || 'SEMESTER',
       },
       include: { department: true },
     });
@@ -264,7 +268,7 @@ await assertSameTenant(this.prisma, tenantId, [['department', dto.departmentId, 
       recordLabel: `Program: ${updated.code} - ${updated.name}`,
       before: program,
       after: updated,
-      fields: ['departmentId', 'code', 'name', 'type', 'durationYears'],
+      fields: ['departmentId', 'code', 'name', 'type', 'durationYears', 'termType'],
     });
     return updated;
   }
@@ -545,6 +549,10 @@ await assertSameTenant(this.prisma, tenantId, [['department', dto.departmentId, 
     const regulationId = await this.resolveCohortRegulationId(tenantId, dto.regulationId || null);
 // Linked records must belong to this institution.
 await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYearId, 'Academic year'], ['program', dto.programId, 'Program']]);
+    const targetProgram = dto.programId
+      ? await this.prisma.program.findFirst({ where: { id: dto.programId, tenantId }, select: { termType: true } })
+      : null;
+    const defaultTermName = (targetProgram as any)?.termType === 'ANNUAL' ? 'Year 1' : 'Semester 1';
 
     const cohort = await this.prisma.cohort.create({
       data: {
@@ -553,7 +561,7 @@ await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYear
         academicYearId: dto.academicYearId || null,
         regulationId,
         name: dto.name,
-        semesterName: dto.semesterName || 'Semester 1',
+        semesterName: dto.semesterName || defaultTermName,
         status: 'active',
         sections: {
           create: dto.sections?.map((s: any) => ({
@@ -1593,9 +1601,14 @@ await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYear
   async getStudyMaterials(tenantId: string, query?: { subjectId?: string; sectionId?: string }, user?: any) {
     const where: any = { tenantId };
     if (user) {
-      // Same rule as assessments: own, own subject + section, class-teacher sections, HOD department.
-      const visible = await this.assessmentVisibilityFilter(tenantId, user);
-      if (visible) where.AND = [visible];
+      const base = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+      const staffDesk = base === 'STAFF' && String(user?.role || '').toUpperCase() === 'CAMPUS_ADMIN' && Boolean(user?.actingAsAdmin);
+      const isAdmin = base === 'SUPER_ADMIN' || base === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin) || staffDesk;
+      if (!isAdmin) {
+        const staff = await this.resolveStaffForUser(tenantId, user);
+        if (!staff) return [];
+        where.createdByStaffId = staff.id;
+      }
     }
     if (query?.subjectId && query.subjectId !== 'ALL') where.subjectId = query.subjectId;
     if (query?.sectionId && query.sectionId !== 'ALL') where.sectionId = query.sectionId;
@@ -1674,13 +1687,16 @@ await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYear
       if (matches.length === 0) {
         throw new ForbiddenException('You can only post study materials for your own allocated subject and section.');
       }
-      if (matches.length > 1 && !dto.allocationId) {
-        throw new BadRequestException('Please select a specific section allocation for this subject.');
-      }
       const alloc = matches[0];
       subjectId = alloc.subjectId;
-      sectionId = alloc.sectionId;
-      cohortId = alloc.cohortId;
+      if (dto.allocationId || sectionId) {
+        sectionId = alloc.sectionId;
+        cohortId = alloc.cohortId;
+      } else {
+        // Faculty chose "All Sections in Batch": keep sectionId = null so all sections in cohort see it
+        cohortId = cohortId || alloc.cohortId;
+        sectionId = null;
+      }
     }
 
     if (!subjectId) throw new BadRequestException('Subject is required.');
@@ -1875,8 +1891,14 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
   ) {
     const where: any = { tenantId };
     if (user) {
-      const visible = await this.assessmentVisibilityFilter(tenantId, user);
-      if (visible) where.AND = [visible];
+      const base = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+      const staffDesk = base === 'STAFF' && String(user?.role || '').toUpperCase() === 'CAMPUS_ADMIN' && Boolean(user?.actingAsAdmin);
+      const isAdmin = base === 'SUPER_ADMIN' || base === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin) || staffDesk;
+      if (!isAdmin) {
+        const staff = await this.resolveStaffForUser(tenantId, user);
+        if (!staff) return [];
+        where.createdByStaffId = staff.id;
+      }
     }
     if (query?.sectionId && query.sectionId !== 'ALL') where.sectionId = query.sectionId;
     if (query?.subjectId && query.subjectId !== 'ALL') where.subjectId = query.subjectId;

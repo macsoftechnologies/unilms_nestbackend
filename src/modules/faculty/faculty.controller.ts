@@ -54,6 +54,7 @@ export class FacultyController {
 
   // --- 1B. Faculty Dynamic Multi-Role Privileges ---
   @Get('me/privileges')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Get current faculty verified permissions (isClassTeacher, isHOD, department)' })
   async getMyPrivileges(
     @CurrentTenant() tenant: Tenant,
@@ -65,6 +66,7 @@ export class FacultyController {
   }
 
   @Get('privileges')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Get verified faculty permissions by staffId or email' })
   async getPrivileges(
     @CurrentTenant() tenant: Tenant,
@@ -83,6 +85,7 @@ export class FacultyController {
 
   // --- 2. Subject Allocations ---
   @Get('allocations')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'List subject allocations for faculty' })
   async findAllocations(
     @CurrentTenant() tenant: Tenant,
@@ -179,6 +182,7 @@ export class FacultyController {
 
   // --- 3. Class Sessions & Period Attendance ---
   @Get('sessions')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'List class lecture sessions and period attendance' })
   async findSessions(
     @CurrentTenant() tenant: Tenant,
@@ -205,6 +209,7 @@ export class FacultyController {
   }
 
   @Get('sessions/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Get session details with full attendance roster' })
   async getSessionById(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
@@ -221,6 +226,7 @@ export class FacultyController {
 
   // --- 4. Continuous Assessments & Marks ---
   @Get('assessments')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'List continuous evaluation assessments (IA1, IA2, Practical, etc.)' })
   async findAssessments(
     @CurrentTenant() tenant: Tenant,
@@ -363,6 +369,7 @@ export class FacultyController {
 
   // --- 7. Faculty Timetable ---
   @Get('timetable')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Get faculty weekly timetable schedule' })
   async getTimetable(
     @CurrentTenant() tenant: Tenant,
@@ -487,6 +494,7 @@ export class FacultyController {
 
   // --- 9. Faculty Profiles Directory ---
   @Get('profiles')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'List faculty directory profiles' })
   async findProfiles(
     @CurrentTenant() tenant: Tenant,

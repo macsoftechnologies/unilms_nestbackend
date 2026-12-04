@@ -10,16 +10,15 @@ export class LeavesService {
   ) { }
 
   async findAll(tenantId: string, query?: { staffId?: string; status?: string; leaveType?: string }, currentUser?: any) {
-    const count = await this.prisma.leaveApplication.count({ where: { tenantId } });
-    if (count === 0) {
-      await this.seedInitialLeaves(tenantId);
-    }
-
     const where: any = { tenantId };
 
-    // Scoping: faculty and staff without leave-approval rights see only their own leaves
+    // Scoping: only admins or users acting with leave-approval permission may view all staff leaves
     const role = (currentUser?.role || '').toUpperCase().replace(/-/g, '_');
-    if ((role === 'FACULTY' || role === 'STAFF') && currentUser?.id) {
+    const isAdminOrApprover = role === 'CAMPUS_ADMIN' || role === 'SUPER_ADMIN' || Boolean(currentUser?.actingAsAdmin);
+    if (!isAdminOrApprover) {
+      if (role === 'STUDENT' || role === 'PARENT' || !currentUser?.id) {
+        throw new ForbiddenException('Only staff members may view staff leave applications.');
+      }
       const staffRecord = await this.prisma.staffProfile.findFirst({
         where: { tenantId, userId: currentUser.id },
       });
@@ -55,8 +54,25 @@ export class LeavesService {
   }
 
   async apply(tenantId: string, dto: any, currentUser?: any) {
+    const role = (currentUser?.role || '').toUpperCase().replace(/-/g, '_');
+    if (role === 'STUDENT' || role === 'PARENT') {
+      throw new ForbiddenException('Students and parents cannot submit staff leave applications.');
+    }
+    const isAdminOrApprover = role === 'CAMPUS_ADMIN' || role === 'SUPER_ADMIN' || Boolean(currentUser?.actingAsAdmin);
+
     let resolvedStaffId = dto.staffId || dto.staff_id;
-    if (!resolvedStaffId && currentUser?.id) {
+    if (!isAdminOrApprover) {
+      const staff = currentUser?.id
+        ? await this.prisma.staffProfile.findFirst({ where: { tenantId, userId: currentUser.id } })
+        : null;
+      if (!staff) {
+        throw new ForbiddenException('No staff profile linked to your account.');
+      }
+      if (resolvedStaffId && resolvedStaffId !== staff.id) {
+        throw new ForbiddenException('You can only submit leave applications for yourself.');
+      }
+      resolvedStaffId = staff.id;
+    } else if (!resolvedStaffId && currentUser?.id) {
       const staff = await this.prisma.staffProfile.findFirst({
         where: { tenantId, userId: currentUser.id },
       });
@@ -85,7 +101,7 @@ export class LeavesService {
         endDate: end,
         daysCount: dto.daysCount ? parseInt(dto.daysCount, 10) : days,
         reason: (dto.reason || 'Personal leave').trim(),
-        status: dto.status || 'pending',
+        status: isAdminOrApprover ? (dto.status || 'pending') : 'pending',
       },
       include: {
         staff: true,
@@ -104,6 +120,12 @@ export class LeavesService {
   }
 
   async updateStatus(tenantId: string, id: string, status: string, approvedBy?: string, currentUser?: any) {
+    const role = (currentUser?.role || '').toUpperCase().replace(/-/g, '_');
+    const isAdminOrApprover = role === 'CAMPUS_ADMIN' || role === 'SUPER_ADMIN' || Boolean(currentUser?.actingAsAdmin);
+    if (!isAdminOrApprover) {
+      throw new ForbiddenException('You do not have permission to approve or reject staff leave applications.');
+    }
+
     const existing = await this.prisma.leaveApplication.findFirst({
       where: { id, tenantId },
       include: {

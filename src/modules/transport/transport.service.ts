@@ -345,28 +345,75 @@ await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId ||
     }
     const rfidCardNo = dto.rfidCardNo || dto.rfid_card_no || null;
     const academicYear = dto.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
+    const studentId = dto.studentId || dto.student_id;
+    const routeId = dto.routeId || dto.route_id;
+    const stopId = dto.stopId || dto.halt_id;
+
+    const activeHostel = await this.prisma.hostelAllocation.findFirst({
+      where: { tenantId, studentId, status: 'ACTIVE' },
+    });
+    if (activeHostel) {
+      throw new BadRequestException(
+        'Cannot add to Transport: this student already has an active Hostel allocation. Vacate their hostel bed first.',
+      );
+    }
+
     // Linked records must belong to this institution.
-    await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId || dto.route_id, 'Route'], ['transportStop', dto.stopId || dto.halt_id, 'Stop'], ['studentProfile', dto.studentId || dto.student_id, 'Student']]);
+    await assertSameTenant(this.prisma, tenantId, [['transportRoute', routeId, 'Route'], ['transportStop', stopId, 'Stop'], ['studentProfile', studentId, 'Student']]);
+    const stopRow = await this.prisma.transportStop.findFirst({
+      where: { id: stopId, tenantId },
+      select: { stopFee: true },
+    });
+    const fee = Number(dto.annualFee ?? dto.annual_fee ?? stopRow?.stopFee ?? 0);
+
     const created = await this.prisma.transportSubscription.create({
       data: {
         tenant: { connect: { id: tenantId } },
-        student: { connect: { id: dto.studentId || dto.student_id } },
-        route: { connect: { id: dto.routeId || dto.route_id } },
-        stop: { connect: { id: dto.stopId || dto.halt_id } },
+        student: { connect: { id: studentId } },
+        route: { connect: { id: routeId } },
+        stop: { connect: { id: stopId } },
         academicYear,
         rfidCardNo,
-        feeStatus: dto.feeStatus || dto.fee_status || 'Paid',
-        annualFee: Number(dto.annualFee || dto.annual_fee || 16000),
+        feeStatus: dto.feeStatus || dto.fee_status || (fee > 0 ? 'Invoiced' : 'Free'),
+        annualFee: fee,
         validTill: dto.validTill || dto.valid_till ? new Date(dto.validTill || dto.valid_till) : new Date('2027-05-31'),
         passNumber,
         status: dto.status || 'Active',
       },
       include: {
-        student: { select: { id: true, firstName: true, lastName: true, rollNumber: true } },
+        student: { select: { id: true, firstName: true, lastName: true, rollNumber: true, currentSemester: true } },
         route: true,
         stop: true,
       },
     });
+
+    let invoice: any = null;
+    if (fee > 0) {
+      const invSeqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`
+        SELECT nextval('invoice_number_seq')::bigint AS seq
+      `;
+      const invRawSeq = invSeqRows?.[0]?.seq;
+      if (!invRawSeq) {
+        throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
+      }
+      const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+      invoice = await this.prisma.studentInvoice.create({
+        data: {
+          tenantId,
+          studentId,
+          invoiceNumber: invNum,
+          title: `Transport Pass (${passNumber}): Route ${created.route?.routeNumber || ''}`,
+          academicYear,
+          semester: String(created.student?.currentSemester || 1),
+          totalAmount: fee,
+          paidAmount: 0,
+          balanceAmount: fee,
+          dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+          status: 'PENDING',
+        },
+      });
+    }
+
     await this.auditService?.log({
       tenantId,
       module: 'Transport',
@@ -375,7 +422,7 @@ await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId ||
       recordId: created.id,
       recordLabel: `Bus Pass ${created.passNumber}: ${created.student?.rollNumber || ''} on ${created.route?.routeNumber || ''}`,
     });
-    return created;
+    return { ...created, invoice };
   }
 
   async updateSubscription(tenantId: string, id: string, dto: any) {

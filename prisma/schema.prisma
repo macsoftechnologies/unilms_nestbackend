@@ -383,6 +383,7 @@ model Program {
   name          String      @db.VarChar(255)
   type          String      @default("UG") @db.VarChar(50)
   durationYears Int         @default(4)
+  termType      String      @default("SEMESTER") @db.VarChar(20)
   pos           Json?
   status        String      @default("active") @db.VarChar(50)
   createdAt     DateTime    @default(now())
@@ -456,6 +457,7 @@ model Regulation {
   tenant         Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   subjects       Subject[]
   cohorts        Cohort[]
+  applications   Application[]
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -736,10 +738,12 @@ model Application {
   tenantId          String    @db.Uuid
   applicationNumber String    @db.VarChar(100)
   fullName          String    @db.VarChar(255)
+  photoUrl          String?   @db.Text
   email             String?   @db.VarChar(255)
   phone             String    @db.VarChar(50)
   programId         String?   @db.Uuid
   programName       String?   @db.VarChar(255)
+  regulationId      String?   @db.Uuid
   admissionCategory String    @default("General") @db.VarChar(100)
   qualification     String?   @db.VarChar(100)
   board             String?   @db.VarChar(100)
@@ -753,8 +757,9 @@ model Application {
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
-  tenant            Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  program           Program?  @relation(fields: [programId], references: [id], onDelete: SetNull)
+  tenant            Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  program           Program?    @relation(fields: [programId], references: [id], onDelete: SetNull)
+  regulation        Regulation? @relation(fields: [regulationId], references: [id], onDelete: SetNull)
   documents         AdmissionDocument[]
   payments          AdmissionPayment[]
 
@@ -771,20 +776,27 @@ model StudentProfile {
   rollNumber      String    @db.VarChar(100)
   firstName       String    @db.VarChar(100)
   lastName        String?   @db.VarChar(100)
+  photoUrl        String?   @db.Text
   email           String?   @db.VarChar(255)
   phone           String?   @db.VarChar(50)
   programId       String?   @db.Uuid
   cohortId        String?   @db.Uuid
   sectionId       String?   @db.Uuid
   currentSemester Int       @default(1)
-  parentName      String?   @db.VarChar(255)
-  parentPhone     String?   @db.VarChar(50)
-  parentEmail     String?   @db.VarChar(255)
-  gender          String?   @db.VarChar(20)
-  dob             DateTime?
-  bloodGroup      String?   @db.VarChar(10)
-  address         String?   @db.Text
-  status          String    @default("active") @db.VarChar(50)
+  parentName       String?   @db.VarChar(255)
+  parentPhone      String?   @db.VarChar(50)
+  parentEmail      String?   @db.VarChar(255)
+  motherName       String?   @db.VarChar(255)
+  gender           String?   @db.VarChar(20)
+  dob              DateTime?
+  bloodGroup       String?   @db.VarChar(10)
+  aadharNumber     String?   @db.VarChar(20)
+  emergencyContact String?   @db.VarChar(50)
+  address          String?   @db.Text
+  city             String?   @db.VarChar(100)
+  state            String?   @db.VarChar(100)
+  pincode          String?   @db.VarChar(20)
+  status           String    @default("active") @db.VarChar(50)
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
@@ -855,6 +867,7 @@ model AdmissionDocument {
   applicationId   String   @db.Uuid
   documentType    String   @db.VarChar(100)
   documentName    String?  @db.VarChar(255)
+  fileId          String?  @db.Uuid
   status          String   @default("Pending") @db.VarChar(50)
   verifiedBy      String?  @db.VarChar(255)
   verifiedAt      DateTime?
@@ -932,6 +945,8 @@ model StaffProfile {
   staffType       String             @default("Teaching") @db.VarChar(50)
   joiningDate     DateTime?
   qualification   String?            @db.VarChar(255)
+  specialization  String?            @db.VarChar(255)
+  photoUrl        String?            @db.Text
   experienceYears Int                @default(0)
   panNumber       String?            @db.VarChar(50)
   bankAccount     String?            @db.VarChar(100)

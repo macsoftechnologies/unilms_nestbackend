@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
+import { randomBytes } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { getStaffSectionScope } from '../../common/helpers/staff-section-scope.helper';
 import { assertSameTenant } from '../../common/tenant-scope';
@@ -425,36 +426,60 @@ export class ParentService {
     }
 
     await this.verifyWardAccess(tenantId, studentId, effectiveUser);
-    const invoice = await this.prisma.studentInvoice.findFirst({
-      where: { id: invoiceId, studentId, tenantId },
-    });
 
-    if (!invoice) throw new NotFoundException('Fee invoice not found');
+    const rcptNum = `RCP-PAR-${new Date().getFullYear()}-${randomBytes(3).toString('hex').toUpperCase()}`;
+    const txRef = dto.transactionRef || `UPI-PAR-${Date.now()}-${randomBytes(2).toString('hex').toUpperCase()}`;
 
-    const paymentAmount = Number(dto.amount || invoice.balanceAmount);
-    const rcptNum = `RCP-PAR-2026-${Date.now().toString().slice(-5)}`;
-    const txRef = dto.transactionRef || `UPI-PAR-${Date.now()}`;
+    const { payment, updatedInv, oldStatus, paymentAmount } = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM student_invoices WHERE id = ${invoiceId}::uuid AND "tenantId" = ${tenantId}::uuid FOR UPDATE`;
 
-    const [payment, updatedInv] = await this.prisma.$transaction([
-      this.prisma.feePayment.create({
+      const invoice = await tx.studentInvoice.findFirst({
+        where: { id: invoiceId, studentId, tenantId },
+      });
+
+      if (!invoice) throw new NotFoundException('Fee invoice not found');
+
+      const currentBalance = Number(invoice.balanceAmount);
+      if (invoice.status === 'PAID' || currentBalance <= 0) {
+        throw new BadRequestException('This invoice is already fully paid.');
+      }
+
+      const amount = dto.amount !== undefined ? Number(dto.amount) : currentBalance;
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new BadRequestException('Payment amount must be a positive number.');
+      }
+      if (amount > currentBalance + 0.01) {
+        throw new BadRequestException(`Payment amount (₹${amount}) exceeds remaining balance (₹${currentBalance}).`);
+      }
+
+      const newBalance = Math.max(0, currentBalance - amount);
+      const createdPayment = await tx.feePayment.create({
         data: {
           tenant: { connect: { id: tenantId } },
           invoice: { connect: { id: invoiceId } },
           receiptNumber: rcptNum,
-          amountPaid: paymentAmount,
+          amountPaid: amount,
           paymentMode: dto.paymentMode || 'UPI',
           transactionRef: txRef,
         },
-      }),
-      this.prisma.studentInvoice.update({
+      });
+
+      const updated = await tx.studentInvoice.update({
         where: { id: invoiceId },
         data: {
-          paidAmount: Number(invoice.paidAmount) + paymentAmount,
-          balanceAmount: Math.max(0, Number(invoice.balanceAmount) - paymentAmount),
-          status: Number(invoice.balanceAmount) - paymentAmount <= 0 ? 'PAID' : 'PARTIAL',
+          paidAmount: Number(invoice.paidAmount) + amount,
+          balanceAmount: newBalance,
+          status: newBalance <= 0.01 ? 'PAID' : 'PARTIAL',
         },
-      }),
-    ]);
+      });
+
+      return {
+        payment: createdPayment,
+        updatedInv: updated,
+        oldStatus: invoice.status,
+        paymentAmount: amount,
+      };
+    });
 
     await this.auditService?.log({
       tenantId,
@@ -462,9 +487,9 @@ export class ParentService {
       subModule: 'Parent Fee Payments',
       action: 'CREATE',
       recordId: payment.id,
-      recordLabel: `Parent Receipt ${rcptNum}: ₹${paymentAmount} for Inv ${invoice.invoiceNumber}`,
+      recordLabel: `Parent Receipt ${rcptNum}: ₹${paymentAmount} for Inv ${updatedInv.invoiceNumber}`,
       fieldChanged: 'status',
-      oldValue: invoice.status,
+      oldValue: oldStatus,
       newValue: updatedInv.status,
       performedBy: effectiveUser?.email,
     });

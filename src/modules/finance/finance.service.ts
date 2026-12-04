@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import { randomBytes } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
@@ -409,37 +410,54 @@ await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Progr
     referenceNo?: string;
   }) {
     const rawAmount = dto.amountPaid !== undefined ? dto.amountPaid : dto.amount;
-    if (!dto.invoiceId || !rawAmount) {
-      throw new BadRequestException('Invoice ID and amount paid are required.');
+    const amount = Number(rawAmount);
+    if (!dto.invoiceId || rawAmount === undefined || !Number.isFinite(amount) || amount <= 0) {
+      throw new BadRequestException('Invoice ID and a positive payment amount are required.');
     }
 
-    const invoice = await this.prisma.studentInvoice.findFirst({
-      where: { tenantId, id: dto.invoiceId },
-      include: {
-        student: {
-          include: {
-            user: { select: { name: true, email: true } },
-            program: true,
-            cohort: true,
-            section: true,
+    const pMode = dto.paymentMode || 'UPI';
+    const isCashMode = String(pMode).toUpperCase() === 'CASH';
+    const year = new Date().getFullYear();
+    const rcptNum = `RCP-FEE-${year}-${randomBytes(3).toString('hex').toUpperCase()}`;
+    const rawTxRef = (dto.transactionRef || dto.referenceNo || '').trim();
+    if (!isCashMode && !rawTxRef) {
+      throw new BadRequestException('Transaction / UTR reference number is required for non-cash payments.');
+    }
+    const txRef = rawTxRef || (isCashMode ? 'Cash' : null);
+
+    const { payment, invoice, newBalance, newStatus } = await this.prisma.$transaction(async (tx) => {
+      // Lock the invoice row to prevent concurrent payment race conditions / double-payments
+      await tx.$queryRaw`SELECT id FROM student_invoices WHERE id = ${dto.invoiceId}::uuid AND "tenantId" = ${tenantId}::uuid FOR UPDATE`;
+
+      const lockedInvoice = await tx.studentInvoice.findFirst({
+        where: { tenantId, id: dto.invoiceId },
+        include: {
+          student: {
+            include: {
+              user: { select: { name: true, email: true } },
+              program: true,
+              cohort: true,
+              section: true,
+            },
           },
         },
-      },
-    });
+      });
 
-    if (!invoice) throw new NotFoundException('Student invoice not found.');
+      if (!lockedInvoice) throw new NotFoundException('Student invoice not found.');
 
-    const amount = Number(rawAmount);
-    const newPaid = Number(invoice.paidAmount) + amount;
-    const newBalance = Math.max(0, Number(invoice.totalAmount) - newPaid);
-    const newStatus = newBalance <= 0 ? 'PAID' : 'PARTIAL';
+      const currentBalance = Number(lockedInvoice.balanceAmount);
+      if (lockedInvoice.status === 'PAID' || currentBalance <= 0) {
+        throw new BadRequestException('This invoice is already fully paid.');
+      }
+      if (amount > currentBalance + 0.01) {
+        throw new BadRequestException(`Payment amount (₹${amount}) exceeds remaining balance (₹${currentBalance}).`);
+      }
 
-    const rcptNum = `RCP-FEE-2026-${Date.now().toString().slice(-5)}`;
-    const txRef = dto.transactionRef || dto.referenceNo || `UPI-${Date.now()}`;
-    const pMode = dto.paymentMode || 'UPI';
+      const newPaid = Number(lockedInvoice.paidAmount) + amount;
+      const computedBalance = Math.max(0, Number(lockedInvoice.totalAmount) - newPaid);
+      const computedStatus = computedBalance <= 0.01 ? 'PAID' : 'PARTIAL';
 
-    const [payment] = await this.prisma.$transaction([
-      this.prisma.feePayment.create({
+      const createdPayment = await tx.feePayment.create({
         data: {
           tenantId,
           invoiceId: dto.invoiceId,
@@ -448,26 +466,49 @@ await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Progr
           paymentMode: pMode,
           transactionRef: txRef,
         },
-      }),
-      this.prisma.studentInvoice.update({
+      });
+
+      await tx.studentInvoice.update({
         where: { id: dto.invoiceId },
         data: {
           paidAmount: newPaid,
-          balanceAmount: newBalance,
-          status: newStatus,
+          balanceAmount: computedBalance,
+          status: computedStatus,
         },
-      }),
-      this.prisma.daybookEntry.create({
+      });
+
+      await tx.daybookEntry.create({
         data: {
           tenantId,
           entryType: 'INCOME',
           category: 'Student Tuition & Fee Collection',
           amount,
           paymentMode: pMode,
-          description: `Fee Receipt ${rcptNum} for ${invoice.student?.user?.name || 'Student'} (Inv: ${invoice.invoiceNumber})`,
+          description: `Fee Receipt ${rcptNum} for ${lockedInvoice.student?.user?.name || 'Student'} (Inv: ${lockedInvoice.invoiceNumber})`,
         },
-      }),
-    ]);
+      });
+
+      await tx.financialTransaction.create({
+        data: {
+          tenantId,
+          voucherNumber: `VCH-${rcptNum}`,
+          voucherType: 'Receipt',
+          transactionType: 'Credit',
+          amount,
+          partyName: lockedInvoice.student?.user?.name || 'Student',
+          referenceNo: rcptNum,
+          description: `Fee Receipt ${rcptNum} (Inv: ${lockedInvoice.invoiceNumber}) via ${pMode}`,
+          status: 'POSTED',
+        },
+      });
+
+      return {
+        payment: createdPayment,
+        invoice: lockedInvoice,
+        newBalance: computedBalance,
+        newStatus: computedStatus,
+      };
+    });
 
     await this.auditService?.log({
       tenantId,

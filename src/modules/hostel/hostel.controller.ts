@@ -96,6 +96,7 @@ export class HostelController {
 
   // --- ALLOCATIONS ---
   @Get('allocations')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STUDENT')
   @ApiOperation({ summary: 'List active student hostel allocations' })
   async findAllocations(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query('roomId') roomId?: string) {
     const tenantId = this.getTenantId(tenant, user);

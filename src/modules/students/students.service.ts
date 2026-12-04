@@ -7,6 +7,7 @@ import { Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
 import { assertStudentCapacity } from '../../common/subscription/subscription.policy';
 import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
+import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 import { FilesService } from '../files/files.service';
 import { generateCertificatePdfBuffer } from '../../common/helpers/simple-pdf.helper';
 import {
@@ -106,6 +107,44 @@ export class StudentsService {
         cohort: true,
         section: true,
         user: { select: { id: true, email: true, status: true, createdAt: true } },
+        invoices: {
+          orderBy: { createdAt: 'desc' },
+          include: {
+            payments: { orderBy: { paidAt: 'desc' } },
+          },
+        },
+        transportSubscriptions: {
+          orderBy: { createdAt: 'desc' },
+          include: {
+            route: { select: { id: true, routeName: true, routeNumber: true } },
+            stop: { select: { id: true, stopName: true, stopFee: true } },
+          },
+        },
+        hostelAllocations: {
+          orderBy: { createdAt: 'desc' },
+          include: {
+            room: {
+              include: {
+                hostel: { select: { id: true, name: true, type: true } },
+              },
+            },
+          },
+        },
+        attendanceRecords: {
+          include: {
+            subject: { select: { id: true, code: true, name: true } },
+          },
+        },
+        examMarks: {
+          include: {
+            schedule: {
+              include: {
+                subject: { select: { id: true, code: true, name: true, credits: true } },
+                exam: true,
+              },
+            },
+          },
+        },
       },
     });
 
@@ -113,7 +152,79 @@ export class StudentsService {
       throw new NotFoundException(`Student #${id} not found.`);
     }
 
-    return student;
+    const [parentAccounts, programSubjects] = await Promise.all([
+      this.prisma.parentProfile.findMany({
+        where: { tenantId, studentId: id },
+        select: {
+          id: true,
+          fatherName: true,
+          email: true,
+          phone: true,
+          relationship: true,
+          userId: true,
+        },
+      }),
+      student.programId
+        ? this.prisma.subject.findMany({
+            where: { tenantId, programId: student.programId },
+            orderBy: { code: 'asc' },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const attRecords = student.attendanceRecords || [];
+    const totalSessions = attRecords.length;
+    const presentSessions = attRecords.filter((r: any) =>
+      ['PRESENT', 'LATE', 'OD'].includes(String(r.status || '').toUpperCase()),
+    ).length;
+    const attendancePct = totalSessions > 0 ? Number(((presentSessions / totalSessions) * 100).toFixed(1)) : null;
+
+    const invoices = (student.invoices || []).map((inv: any) => {
+      const amount = Number(inv.totalAmount || 0);
+      const paidAmount = Number(inv.paidAmount || 0);
+      const balance = Number(inv.balanceAmount ?? Math.max(0, amount - paidAmount));
+      const latestPayment = (inv.payments || [])[0] || null;
+      return {
+        ...inv,
+        amount,
+        paidAmount,
+        balance,
+        description: inv.title || inv.semester || 'Academic / Term Fee',
+        paymentDate: latestPayment?.paidAt || null,
+        paymentMode: latestPayment?.paymentMode || null,
+        transactionRef: latestPayment?.transactionRef || null,
+      };
+    });
+    const feeBalance = invoices.reduce((sum: number, inv: any) => sum + inv.balance, 0);
+
+    const courses = (programSubjects || []).map((subj: any) => {
+      const subjAtt = attRecords.filter((r: any) => r.subjectId === subj.id);
+      const subjPresent = subjAtt.filter((r: any) =>
+        ['PRESENT', 'LATE', 'OD'].includes(String(r.status || '').toUpperCase()),
+      ).length;
+      const subjMarks = (student.examMarks || []).filter((m: any) => m.schedule?.subjectId === subj.id);
+      const latestMark = subjMarks[0] || null;
+      return {
+        id: subj.id,
+        code: subj.code,
+        title: subj.name,
+        credits: subj.credits ?? 3,
+        semesterNumber: subj.semesterNumber || null,
+        attendancePct: subjAtt.length > 0 ? Math.round((subjPresent / subjAtt.length) * 100) : null,
+        internalMarks: latestMark ? `${latestMark.marksObtained ?? '—'}${latestMark.maxMarks ? ` / ${latestMark.maxMarks}` : ''}` : null,
+        grade: latestMark?.grade || null,
+      };
+    });
+
+    return {
+      ...student,
+      invoices,
+      feeBalance,
+      attendancePct,
+      attendanceSummary: totalSessions > 0 ? `${presentSessions}/${totalSessions} Sessions Attended` : 'No Attendance Records',
+      courses,
+      parentAccounts,
+    };
   }
 
   async create(tenantId: string, dto: any) {
@@ -203,10 +314,16 @@ export class StudentsService {
           parentName: dto.parentName || dto.parent_name || null,
           parentPhone: dto.parentPhone || dto.parent_phone || null,
           parentEmail: dto.parentEmail || dto.parent_email || null,
+          motherName: dto.motherName || dto.mother_name || null,
           gender: dto.gender || null,
           dob: dto.dob ? new Date(dto.dob) : null,
           bloodGroup: dto.bloodGroup || dto.blood_group || null,
+          aadharNumber: dto.aadharNumber || dto.aadhar_number || null,
+          emergencyContact: dto.emergencyContact || dto.emergency_contact || null,
           address: dto.address || null,
+          city: dto.city || null,
+          state: dto.state || null,
+          pincode: dto.pincode || null,
           status: dto.status || 'Active',
         },
         include: {
@@ -307,10 +424,16 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
         parentName: dto.parentName ?? dto.parent_name ?? existing.parentName,
         parentPhone: dto.parentPhone ?? dto.parent_phone ?? existing.parentPhone,
         parentEmail: dto.parentEmail ?? dto.parent_email ?? existing.parentEmail,
+        motherName: dto.motherName ?? dto.mother_name ?? (existing as any).motherName,
         gender: dto.gender ?? existing.gender,
         dob: dto.dob !== undefined ? (dto.dob ? new Date(dto.dob) : null) : existing.dob,
         bloodGroup: dto.bloodGroup ?? dto.blood_group ?? existing.bloodGroup,
+        aadharNumber: dto.aadharNumber ?? dto.aadhar_number ?? (existing as any).aadharNumber,
+        emergencyContact: dto.emergencyContact ?? dto.emergency_contact ?? (existing as any).emergencyContact,
         address: dto.address !== undefined ? dto.address : existing.address,
+        city: dto.city !== undefined ? dto.city : (existing as any).city,
+        state: dto.state !== undefined ? dto.state : (existing as any).state,
+        pincode: dto.pincode !== undefined ? dto.pincode : (existing as any).pincode,
         status: dto.status ?? existing.status,
       },
       include: {
@@ -416,15 +539,21 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
   // --- PHASE 13: STUDENT SELF-SERVICE PORTAL & DIGITAL ID ---
 
   async findStudentOrNull(tenantId: string, studentId?: string) {
+    const include = {
+      user: true,
+      program: true,
+      cohort: { include: { academicYear: true } },
+      section: true,
+    };
     if (studentId) {
       return this.prisma.studentProfile.findFirst({
         where: { id: studentId, tenantId },
-        include: { user: true, program: true, cohort: true, section: true },
+        include,
       });
     }
     return this.prisma.studentProfile.findFirst({
       where: { tenantId },
-      include: { user: true, program: true, cohort: true, section: true },
+      include,
       orderBy: { rollNumber: 'asc' },
     });
   }
@@ -548,7 +677,7 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
     tenantId: string,
     user: any,
     id: string,
-    dto: { decision: string; rejectReason?: string },
+    dto: { decision: string; rejectReason?: string; fileId?: string },
   ) {
     const decision = String(dto?.decision || '').trim();
     if (decision !== 'Approved' && decision !== 'Rejected') {
@@ -610,33 +739,44 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
       const year = new Date().getUTCFullYear();
       certNumber = `CERT-${year}-${String(seqVal).padStart(6, '0')}`;
 
-      if (!this.filesService) {
-        throw new BadRequestException('File storage service is unavailable.');
+      if (dto?.fileId) {
+        const uploadedFile = await this.prisma.storedFile.findFirst({
+          where: { id: dto.fileId, tenantId },
+          select: { id: true },
+        });
+        if (!uploadedFile) {
+          throw new BadRequestException('Uploaded certificate file not found in this institution.');
+        }
+        savedFileId = uploadedFile.id;
+      } else {
+        if (!this.filesService) {
+          throw new BadRequestException('File storage service is unavailable.');
+        }
+
+        const studentName = `${req.student.firstName} ${req.student.lastName || ''}`.trim();
+        const pdfBuf = generateCertificatePdfBuffer({
+          institutionName: req.tenant?.name || 'University Campus',
+          certificateNumber: certNumber,
+          certificateType: req.certificateType,
+          studentName,
+          rollNumber: req.student.rollNumber,
+          programName: req.student.program?.name || 'Academic Program',
+          batchName: req.student.cohort?.name || null,
+          sectionName: req.student.section?.name || null,
+          purpose: req.reason,
+          issuedDate: new Date().toISOString().slice(0, 10),
+          issuedByName: staffName,
+        });
+
+        const savedFile = await this.filesService.saveGeneratedPdf(
+          tenantId,
+          userId,
+          `${certNumber}.pdf`,
+          pdfBuf,
+          'certificate',
+        );
+        savedFileId = savedFile.id;
       }
-
-      const studentName = `${req.student.firstName} ${req.student.lastName || ''}`.trim();
-      const pdfBuf = generateCertificatePdfBuffer({
-        institutionName: req.tenant?.name || 'University Campus',
-        certificateNumber: certNumber,
-        certificateType: req.certificateType,
-        studentName,
-        rollNumber: req.student.rollNumber,
-        programName: req.student.program?.name || 'Academic Program',
-        batchName: req.student.cohort?.name || null,
-        sectionName: req.student.section?.name || null,
-        purpose: req.reason,
-        issuedDate: new Date().toISOString().slice(0, 10),
-        issuedByName: staffName,
-      });
-
-      const savedFile = await this.filesService.saveGeneratedPdf(
-        tenantId,
-        userId,
-        `${certNumber}.pdf`,
-        pdfBuf,
-        'certificate',
-      );
-      savedFileId = savedFile.id;
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -699,13 +839,25 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
   }
 
   async getComplaints(tenantId: string, studentId?: string) {
-    return this.prisma.studentComplaint.findMany({
+    const rows = await this.prisma.studentComplaint.findMany({
       where: {
         tenantId,
         ...(studentId ? { studentId } : {}),
       },
       orderBy: { createdAt: 'desc' },
     });
+    const studentIds = Array.from(new Set(rows.map((r) => r.studentId).filter(Boolean) as string[]));
+    const students = studentIds.length
+      ? await this.prisma.studentProfile.findMany({
+          where: { tenantId, id: { in: studentIds } },
+          select: { id: true, firstName: true, lastName: true, rollNumber: true, email: true },
+        })
+      : [];
+    const stuMap = new Map(students.map((s) => [s.id, s]));
+    return rows.map((r) => ({
+      ...r,
+      student: r.studentId ? stuMap.get(r.studentId) || null : null,
+    }));
   }
 
   async createComplaint(tenantId: string, dto: any) {
@@ -743,11 +895,23 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
   async updateComplaint(tenantId: string, id: string, dto: any) {
     const complaint = await this.prisma.studentComplaint.findFirst({ where: { id, tenantId } });
     if (!complaint) throw new NotFoundException('Complaint not found.');
+    let remarks = dto.resolutionRemarks !== undefined ? String(dto.resolutionRemarks || '').trim() : undefined;
+    if (dto.attachmentFileId) {
+      const file = await this.prisma.storedFile.findFirst({
+        where: { id: dto.attachmentFileId, tenantId },
+        select: { id: true, originalName: true },
+      });
+      if (file) {
+        const tag = `[Attachment: ${file.originalName} | file:${file.id}]`;
+        remarks = remarks ? `${remarks}\n${tag}` : tag;
+      }
+    }
     const updated = await this.prisma.studentComplaint.update({
       where: { id },
       data: {
         ...(dto.status && { status: dto.status }),
-        ...(dto.resolutionRemarks !== undefined && { resolutionRemarks: dto.resolutionRemarks }),
+        ...(remarks !== undefined && { resolutionRemarks: remarks }),
+        ...(dto.status === 'Resolved' ? { resolvedAt: new Date() } : {}),
       },
     });
     await this.auditService?.logDiff({
@@ -1007,6 +1171,16 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       || `${(targetStudent as any).firstName || ''} ${(targetStudent as any).lastName || ''}`.trim() 
       || targetStudent.rollNumber;
 
+    const activeYearRecord = await getActiveAcademicYear(this.prisma, tenantId, true);
+    const cohortYear = (targetStudent as any).cohort?.academicYear;
+    const academicYear = cohortYear?.name || activeYearRecord?.name || `${new Date().getFullYear()}-${new Date().getFullYear() + 1}`;
+    const durationYears = Number((targetStudent as any).program?.durationYears) || 4;
+    const startDate = cohortYear?.startDate
+      ? new Date(cohortYear.startDate)
+      : ((targetStudent as any).enrollmentDate ? new Date((targetStudent as any).enrollmentDate) : new Date());
+    const endDate = new Date(startDate);
+    endDate.setFullYear(endDate.getFullYear() + durationYears);
+
     return {
       id: targetStudent.id,
       cardId: `ID-${targetStudent.rollNumber}`,
@@ -1016,13 +1190,14 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       phone: targetStudent.phone || 'N/A',
       bloodGroup: (targetStudent as any).bloodGroup || 'N/A',
       dob: (targetStudent as any).dob || 'N/A',
-      academicYear: '2026 - 2027',
+      academicYear,
       program: targetStudent.program ? targetStudent.program.name : 'Academic Program',
+      termType: (targetStudent.program as any)?.termType || 'SEMESTER',
       cohort: targetStudent.cohort ? targetStudent.cohort.name : 'Current Cohort',
       section: targetStudent.section ? targetStudent.section.name : 'Section',
       currentSemester: targetStudent.currentSemester || 1,
-      validFrom: '2026-08-01',
-      validUntil: '2030-07-31',
+      validFrom: startDate.toISOString().slice(0, 10),
+      validUntil: endDate.toISOString().slice(0, 10),
       libraryMemberId: `LIB-${targetStudent.rollNumber}`,
       busPassId: `PASS-${targetStudent.rollNumber}`,
       hostelRoom: (targetStudent as any).hostelRoom || 'Day Scholar',
@@ -1118,24 +1293,30 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
 
   async getMyMaterials(tenantId: string, studentId: string) {
     const { student, subjects, setupIssue } = await getStudentCurrentSubjects(this.prisma, tenantId, studentId);
-    if (!student || setupIssue || subjects.length === 0) {
-      return { materials: [], subjects, setupIssue };
+    if (!student) {
+      return { materials: [], subjects: [], setupIssue };
     }
 
     const subjectIds = subjects.map((s) => s.id);
-    const scopeFilter: any[] = [{ sectionId: null, cohortId: null }];
+    const scopeFilter: any[] = [];
+    if (student.sectionId) {
+      scopeFilter.push({ sectionId: student.sectionId });
+    }
     if (student.cohortId) {
       scopeFilter.push({ sectionId: null, cohortId: student.cohortId });
     }
-    if (student.sectionId) {
-      scopeFilter.push({ sectionId: student.sectionId });
+    if (subjectIds.length > 0) {
+      scopeFilter.push({ sectionId: null, cohortId: null, subjectId: { in: subjectIds } });
+    }
+
+    if (scopeFilter.length === 0) {
+      return { materials: [], subjects, setupIssue };
     }
 
     const materials = await this.prisma.studyMaterial.findMany({
       where: {
         tenantId,
         status: { equals: 'active', mode: 'insensitive' },
-        subjectId: { in: subjectIds },
         OR: scopeFilter,
       },
       include: {
@@ -1147,7 +1328,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       orderBy: { createdAt: 'desc' },
     });
 
-    return { materials, subjects, setupIssue: null };
+    return { materials, subjects, setupIssue: materials.length > 0 ? null : setupIssue };
   }
 
   // ========================================================
@@ -1169,6 +1350,11 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
   async getMyLeaves(tenantId: string, studentId: string) {
     return this.prisma.studentLeaveRequest.findMany({
       where: { tenantId, studentId },
+      include: {
+        attachmentFile: {
+          select: { id: true, originalName: true, mimeType: true, sizeBytes: true },
+        },
+      },
       orderBy: { createdAt: 'desc' },
     });
   }
@@ -1418,7 +1604,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
 
       let tempPwd: string | null = null;
       if (!user) {
-        const plainPassword = crypto.randomBytes(6).toString('base64url');
+        const plainPassword = 'password@123';
         const passwordHash = await bcrypt.hash(plainPassword, 10);
         user = await tx.user.create({
           data: {
@@ -1428,7 +1614,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
             email,
             phone,
             passwordHash,
-            mustChangePassword: true,
+            mustChangePassword: false,
             studentId: student.id,
           },
         });
@@ -1558,12 +1744,12 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       throw new NotFoundException('Parent login account not found in this institution.');
     }
 
-    const plainPassword = crypto.randomBytes(6).toString('base64url');
+    const plainPassword = 'password@123';
     const passwordHash = await bcrypt.hash(plainPassword, 10);
 
     await this.prisma.user.update({
       where: { id: parent.userId },
-      data: { passwordHash, mustChangePassword: true },
+      data: { passwordHash, mustChangePassword: false },
     });
 
     await this.auditService?.log({

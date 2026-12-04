@@ -64,6 +64,7 @@ export class StudentsController {
   // --- PHASE 13: STUDENT PORTAL SELF-SERVICE & DIGITAL ID ---
 
   @Get('portal/self-service-summary')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'Get student self-service telemetry summary KPIs' })
   async getSelfServiceSummary(
     @CurrentTenant() tenant: Tenant,
@@ -76,6 +77,7 @@ export class StudentsController {
   }
 
   @Get('portal/digital-id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'Get verified student digital ID card dossier' })
   async getDigitalId(
     @CurrentTenant() tenant: Tenant,
@@ -88,6 +90,7 @@ export class StudentsController {
   }
 
   @Get('portal/certificate-requests')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'List student official certificate requests' })
   async getCertificateRequests(
     @CurrentTenant() tenant: Tenant,
@@ -113,6 +116,7 @@ export class StudentsController {
   }
 
   @Post('portal/certificate-requests')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'Submit application for official certificate' })
   async createCertificateRequest(
     @CurrentTenant() tenant: Tenant,
@@ -151,6 +155,7 @@ export class StudentsController {
   }
 
   @Get('portal/complaints')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'List student grievances & helpdesk complaints' })
   async getComplaints(
     @CurrentTenant() tenant: Tenant,
@@ -163,6 +168,7 @@ export class StudentsController {
   }
 
   @Post('portal/complaints')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'Submit confidential grievance or service complaint' })
   async createComplaint(
     @CurrentTenant() tenant: Tenant,
@@ -188,6 +194,7 @@ export class StudentsController {
   }
 
   @Get('portal/feedbacks')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'List submitted student course and faculty feedback' })
   async getFeedbacks(
     @CurrentTenant() tenant: Tenant,
@@ -200,6 +207,7 @@ export class StudentsController {
   }
 
   @Post('portal/feedbacks')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'Submit course evaluation feedback' })
   async createFeedback(
     @CurrentTenant() tenant: Tenant,
@@ -250,6 +258,7 @@ export class StudentsController {
   }
 
   @Get('portal/exam-registrations')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'List student enrolled exam registrations' })
   async getExamRegistrations(
     @CurrentTenant() tenant: Tenant,
@@ -262,6 +271,7 @@ export class StudentsController {
   }
 
   @Post('portal/exam-registrations')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'Submit exam registration application (Pending exams desk approval)' })
   async createExamRegistration(
     @CurrentTenant() tenant: Tenant,

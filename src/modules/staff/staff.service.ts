@@ -26,12 +26,6 @@ export class StaffService {
   }
 
   async findAll(tenantId: string, query?: { search?: string; departmentId?: string; staffType?: string; status?: string }) {
-    // Auto-seed if empty
-    const count = await this.prisma.staffProfile.count({ where: { tenantId } });
-    if (count === 0) {
-      await this.seedInitialStaff(tenantId);
-    }
-
     const where: any = { tenantId };
 
     if (query?.departmentId && query.departmentId !== 'ALL') {
@@ -249,13 +243,15 @@ export class StaffService {
         staffType: dto.staffType || dto.staff_type || 'Teaching',
         joiningDate: dto.joiningDate || dto.joining_date ? new Date(dto.joiningDate || dto.joining_date) : null,
         qualification: dto.qualification || null,
+        specialization: dto.specialization || null,
+        photoUrl: dto.photoUrl || dto.photo_url || null,
         experienceYears: dto.experienceYears ? parseInt(dto.experienceYears, 10) : 0,
         panNumber: dto.panNumber || dto.pan_number || null,
         bankAccount: dto.bankAccount || dto.bank_account || null,
         bankIfsc: dto.bankIfsc || dto.bank_ifsc || null,
         basicSalary: dto.basicSalary || dto.basic_salary ? parseFloat(dto.basicSalary || dto.basic_salary) : 45000,
         status: dto.status || 'active',
-      },
+      } as any,
       include: {
         department: true,
       },
@@ -569,13 +565,15 @@ export class StaffService {
         staffType: dto.staffType ?? dto.staff_type ?? existing.staffType,
         joiningDate: dto.joiningDate !== undefined ? (dto.joiningDate ? new Date(dto.joiningDate) : null) : existing.joiningDate,
         qualification: dto.qualification ?? existing.qualification,
+        specialization: dto.specialization !== undefined ? (dto.specialization || null) : (existing as any).specialization,
+        photoUrl: dto.photoUrl !== undefined || dto.photo_url !== undefined ? (dto.photoUrl || dto.photo_url || null) : (existing as any).photoUrl,
         experienceYears: dto.experienceYears !== undefined ? parseInt(dto.experienceYears, 10) : existing.experienceYears,
         panNumber: dto.panNumber ?? existing.panNumber,
         bankAccount: dto.bankAccount ?? existing.bankAccount,
         bankIfsc: dto.bankIfsc ?? existing.bankIfsc,
         basicSalary: dto.basicSalary !== undefined ? parseFloat(dto.basicSalary) : existing.basicSalary,
         status: dto.status ?? existing.status,
-      },
+      } as any,
       include: {
         department: true,
       },
@@ -588,7 +586,7 @@ export class StaffService {
           email: updated.email,
           phone: updated.phone,
           designation: updated.designation,
-          department: updated.department?.name || null,
+          department: (updated as any).department?.name || null,
         },
       }).catch(() => {});
     }
@@ -634,11 +632,6 @@ export class StaffService {
   // STAFF DUTIES & WORKLOAD
   // ==========================================
   async findAllDuties(tenantId: string, query?: { staffId?: string; status?: string }) {
-    const count = await this.prisma.staffDuty.count({ where: { tenantId } });
-    if (count === 0) {
-      await this.seedInitialDuties(tenantId);
-    }
-
     const where: any = { tenantId };
     if (query?.staffId && query.staffId !== 'All') {
       where.staffId = query.staffId;
@@ -768,11 +761,6 @@ export class StaffService {
   // STAFF CERTIFICATES
   // ==========================================
   async findAllCertificates(tenantId: string, query?: { staffId?: string; certificateType?: string }) {
-    const count = await this.prisma.staffCertificate.count({ where: { tenantId } });
-    if (count === 0) {
-      await this.seedInitialCertificates(tenantId);
-    }
-
     const where: any = { tenantId };
     if (query?.staffId && query.staffId !== 'All') {
       where.staffId = query.staffId;
@@ -861,11 +849,6 @@ export class StaffService {
   // STAFF CHECKLISTS
   // ==========================================
   async findAllChecklists(tenantId: string, query?: { staffId?: string; checklistType?: string; status?: string }) {
-    const count = await this.prisma.staffChecklist.count({ where: { tenantId } });
-    if (count === 0) {
-      await this.seedInitialChecklists(tenantId);
-    }
-
     const where: any = { tenantId };
     if (query?.staffId && query.staffId !== 'All') {
       where.staffId = query.staffId;

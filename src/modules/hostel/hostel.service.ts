@@ -127,6 +127,7 @@ export class HostelService {
         floor: dto.floor || '1st Floor',
         roomType: dto.roomType || dto.room_type || 'Double Sharing (AC)',
         capacity: Number(dto.capacity || 2),
+        monthlyFee: Number(dto.monthlyFee ?? dto.monthly_fee ?? 0),
         occupied: 0,
         status: 'AVAILABLE',
       },
@@ -161,6 +162,7 @@ export class HostelService {
         ...(dto.floor ? { floor: dto.floor } : {}),
         ...(dto.roomType || dto.room_type ? { roomType: dto.roomType || dto.room_type } : {}),
         ...(dto.capacity ? { capacity: Number(dto.capacity) } : {}),
+        ...(dto.monthlyFee !== undefined || dto.monthly_fee !== undefined ? { monthlyFee: Number(dto.monthlyFee ?? dto.monthly_fee ?? 0) } : {}),
         ...(dto.status ? { status: dto.status } : {}),
       },
     });
@@ -236,6 +238,15 @@ export class HostelService {
       throw new NotFoundException('Hostel room not found in this institution.');
     }
 
+    const activeTransport = await this.prisma.transportSubscription.findFirst({
+      where: { tenantId, studentId, status: { equals: 'Active', mode: 'insensitive' } },
+    });
+    if (activeTransport) {
+      throw new BadRequestException(
+        'Cannot allocate hostel: this student already has an active Transport subscription. Cancel or deactivate their bus pass first.',
+      );
+    }
+
     const existing = await this.prisma.hostelAllocation.findFirst({
       where: { tenantId, studentId, status: 'ACTIVE' },
     });
@@ -272,6 +283,41 @@ export class HostelService {
       },
     });
 
+    const fee = Number(room.monthlyFee ?? 0);
+    let invoice: any = null;
+    if (fee > 0) {
+      const invSeqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`
+        SELECT nextval('invoice_number_seq')::bigint AS seq
+      `;
+      const invRawSeq = invSeqRows?.[0]?.seq;
+      if (!invRawSeq) {
+        throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
+      }
+      const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+      const [activeYear, studentRow] = await Promise.all([
+        getActiveAcademicYear(this.prisma, tenantId, true),
+        this.prisma.studentProfile.findFirst({
+          where: { id: studentId, tenantId },
+          select: { currentSemester: true },
+        }),
+      ]);
+      invoice = await this.prisma.studentInvoice.create({
+        data: {
+          tenantId,
+          studentId,
+          invoiceNumber: invNum,
+          title: `Hostel Fee: Room ${room.roomNumber}`,
+          academicYear: activeYear?.name || String(new Date().getUTCFullYear()),
+          semester: String(studentRow?.currentSemester || 1),
+          totalAmount: fee,
+          paidAmount: 0,
+          balanceAmount: fee,
+          dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+          status: 'PENDING',
+        },
+      });
+    }
+
     await this.auditService?.log({
       tenantId,
       module: 'Hostel',
@@ -281,7 +327,7 @@ export class HostelService {
       recordLabel: `Room ${room.roomNumber} allocated to ${allocation.student?.rollNumber || studentId} (${allocation.student?.firstName || ''})`.trim(),
     });
 
-    return allocation;
+    return { ...allocation, invoice };
   }
 
   async deleteAllocation(tenantId: string, id: string) {

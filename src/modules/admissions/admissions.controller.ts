@@ -20,9 +20,9 @@ export class AdmissionsController {
   }
 
   @Get('dashboard-stats')
-  @ApiOperation({ summary: 'Get dynamic admissions KPI metrics and program intake analytics' })
-  async getDashboardStats(@CurrentTenant() tenant: Tenant) {
-    return this.admissionsService.getDashboardStats(this.ensureTenant(tenant));
+  @ApiOperation({ summary: 'Get dynamic admissions KPI metrics and batch-wise intake analytics' })
+  async getDashboardStats(@CurrentTenant() tenant: Tenant, @Query('cohortId') cohortId?: string) {
+    return this.admissionsService.getDashboardStats(this.ensureTenant(tenant), cohortId);
   }
 
   // --- LEADS CRM ---

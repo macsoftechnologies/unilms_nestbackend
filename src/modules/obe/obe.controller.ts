@@ -31,6 +31,7 @@ export class ObeController {
   }
 
   @Get('cos')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STUDENT')
   @ApiOperation({ summary: 'List Course Outcomes (COs)' })
   async findCos(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query('subjectId') subjectId?: string) {
     return this.obeService.findCos(this.getTenantId(tenant, user), subjectId, user);
@@ -44,6 +45,7 @@ export class ObeController {
   }
 
   @Get('pos')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STUDENT')
   @ApiOperation({ summary: 'List Program Outcomes (POs/PSOs)' })
   async findPos(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query('programId') programId?: string) {
     return this.obeService.findPos(this.getTenantId(tenant, user), programId, user);
@@ -97,6 +99,7 @@ export class ObeController {
   }
 
   @Get('matrix/:subjectId')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STUDENT')
   @ApiOperation({ summary: 'Get CO-PO Articulation Matrix for a course' })
   async findMatrix(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('subjectId') subjectId: string) {
     return this.obeService.findCoPoMatrix(this.getTenantId(tenant, user), subjectId, user);
@@ -110,6 +113,7 @@ export class ObeController {
   }
 
   @Get('attainment-report')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Compute NBA CO-PO Attainment Analysis Report' })
   async getAttainmentReport(
     @CurrentTenant() tenant: Tenant,
@@ -126,6 +130,7 @@ export class ObeController {
   }
 
   @Get('po-attainment')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Compute Program-level PO Attainment aggregated across subjects' })
   async getPoAttainment(
     @CurrentTenant() tenant: Tenant,
