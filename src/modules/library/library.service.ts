@@ -671,12 +671,17 @@ await assertSameTenant(this.prisma, tenantId, [['staffProfile', dto.staffId || d
     });
   }
 
-  async createStockAudit(tenantId: string, dto: any) {
+  async createStockAudit(tenantId: string, dto: any, recordedBy: { userId: string; name: string }) {
+    const auditorName = String(dto.auditorName || dto.auditor_name || '').trim();
+    if (!auditorName) throw new BadRequestException('Auditor name is required');
+
     const created = await this.prisma.libraryStockAudit.create({
       data: {
         tenantId,
         auditDate: dto.auditDate || dto.audit_date ? new Date(dto.auditDate || dto.audit_date) : new Date(),
-        auditorName: dto.auditorName || dto.auditor_name || 'Chief Librarian',
+        auditorName,
+        recordedByUserId: recordedBy.userId,
+        recordedByName: recordedBy.name,
         totalPhysical: Number(dto.totalPhysical || dto.total_physical || 0),
         verifiedCount: Number(dto.verifiedCount || dto.verified_count || 0),
         missingCount: Number(dto.missingCount || dto.missing_count || 0),

@@ -1905,18 +1905,20 @@ model LibrarySupplier {
 }
 
 model LibraryStockAudit {
-  id            String   @id @default(uuid()) @db.Uuid
-  tenantId      String   @db.Uuid
-  auditDate     DateTime @default(now()) @db.Date
-  auditorName   String   @db.VarChar(255)
-  totalPhysical Int      @default(0)
-  verifiedCount Int      @default(0)
-  missingCount  Int      @default(0)
-  damagedCount  Int      @default(0)
-  status        String   @default("Completed") @db.VarChar(50)
-  remarks       String?  @db.Text
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  id               String   @id @default(uuid()) @db.Uuid
+  tenantId         String   @db.Uuid
+  auditDate        DateTime @default(now()) @db.Date
+  auditorName      String   @db.VarChar(255)
+  recordedByUserId String?  @db.VarChar(255)
+  recordedByName   String?  @db.VarChar(255)
+  totalPhysical    Int      @default(0)
+  verifiedCount    Int      @default(0)
+  missingCount     Int      @default(0)
+  damagedCount     Int      @default(0)
+  status           String   @default("Completed") @db.VarChar(50)
+  remarks          String?  @db.Text
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
 
   tenant        Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 

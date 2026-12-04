@@ -283,7 +283,15 @@ export class LibraryController {
   @ApiOperation({ summary: 'Record physical book stock audit' })
   async createStockAudit(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.libraryService.createStockAudit(tenantId, dto);
+    const recordedByUserId = user?.userId || user?.id;
+    if (!recordedByUserId) {
+      throw new UnauthorizedException('Authenticated user context required to record stock audits.');
+    }
+
+    return this.libraryService.createStockAudit(tenantId, dto, {
+      userId: String(recordedByUserId),
+      name: String(user?.name || '').trim() || String(user?.email || recordedByUserId),
+    });
   }
 
   @Put('audits/:id')

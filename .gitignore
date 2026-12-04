@@ -5,7 +5,7 @@ node_modules/
 dist/
 build/
 *.tsbuildinfo
-
+*.zip
 # Environment & Secrets (CRITICAL)
 .env
 .env.*
