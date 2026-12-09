@@ -19,7 +19,14 @@ export class PayrollService {
     });
   }
 
-  async generatePayrollRun(tenantId: string, dto: { month: number | string; year: number | string; title?: string }) {
+  async generatePayrollRun(tenantId: string, dto: {
+    month: number | string;
+    year: number | string;
+    title?: string;
+    staffId?: string;
+    allowances?: number;
+    deductions?: number;
+  }) {
     const monthMap: Record<string, number> = {
       january: 1, jan: 1,
       february: 2, feb: 2,
@@ -50,18 +57,28 @@ export class PayrollService {
       },
     });
 
-    if (existing) {
+    if (existing && !dto.staffId) {
       throw new ConflictException(`Payroll run for ${month}/${year} has already been processed.`);
     }
+    if (existing && dto.staffId) {
+      const dupSlip = await this.prisma.payslip.findFirst({
+        where: { tenantId, payrollRunId: existing.id, staffId: dto.staffId },
+      });
+      if (dupSlip) {
+        throw new ConflictException(`Payslip for this staff member in ${month}/${year} has already been generated.`);
+      }
+    }
 
-    // Get active staff members
-    let staffList = await this.prisma.staffProfile.findMany({
-      where: { tenantId, status: 'active' },
-    });
+    // Get target staff (single employee if staffId is specified, else all active staff)
+    let staffList = dto.staffId
+      ? await this.prisma.staffProfile.findMany({ where: { tenantId, id: dto.staffId } })
+      : await this.prisma.staffProfile.findMany({ where: { tenantId, status: 'active' } });
 
-    if (staffList.length === 0) {
-      // If no staff, fetch any staff
+    if (!dto.staffId && staffList.length === 0) {
       staffList = await this.prisma.staffProfile.findMany({ where: { tenantId } });
+    }
+    if (staffList.length === 0) {
+      throw new BadRequestException('No matching staff found for payroll generation.');
     }
 
     const monthNames = ['', 'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -71,16 +88,42 @@ export class PayrollService {
     let totalDeductions = 0;
     let totalNet = 0;
 
+    const customAllowances = dto.allowances !== undefined && dto.allowances !== null ? Math.max(0, Number(dto.allowances) || 0) : null;
+    const customDeductions = dto.deductions !== undefined && dto.deductions !== null ? Math.max(0, Number(dto.deductions) || 0) : null;
+
+    const salaryStructures = await this.prisma.salaryStructure.findMany({
+      where: { tenantId, status: { in: ['Active', 'active', 'ACTIVE'] } },
+    });
+
     const payslipsData = staffList.map((staff) => {
-      const basic = Number(staff.basicSalary) || 50000;
-      const da = Math.round(basic * 0.5);
-      const hra = Math.round(basic * 0.27);
-      const allowances = Math.round(basic * 0.1);
-      const pf = Math.round(basic * 0.12);
-      const tax = basic > 60000 ? Math.round(basic * 0.1) : 0;
-      const deductions = pf + tax + 200; // includes professional tax 200
-      const gross = basic + da + hra + allowances;
-      const net = gross - deductions;
+      const staffDesig = String(staff.designation || '').trim().toLowerCase();
+      const matchedStructure = salaryStructures.find(
+        (s) => staffDesig && String(s.designationName || '').trim().toLowerCase() === staffDesig,
+      ) || salaryStructures.find(
+        (s) => staffDesig && String(s.designationName || '').trim().toLowerCase().includes(staffDesig),
+      );
+
+      if (!matchedStructure) {
+        const fullName = `${staff.firstName || ''} ${staff.lastName || ''}`.trim() || staff.employeeCode || staff.id;
+        throw new BadRequestException(
+          `No active salary structure configured for ${fullName} (${staff.designation || 'Staff'}). Configure a Salary Structure first.`,
+        );
+      }
+      const basic = Number(matchedStructure.basicSalary) || 0;
+      const hra = 0;
+      const structureEarningsDelta = matchedStructure
+        ? Math.max(0, (Number(matchedStructure.totalEarnings) || 0) - basic)
+        : 0;
+      const structureDeductions = matchedStructure
+        ? (Number(matchedStructure.totalDeductions) || 0)
+        : 0;
+
+      const allowances = customAllowances !== null ? customAllowances : structureEarningsDelta;
+      const pf = 0;
+      const tax = 0;
+      const deductions = customDeductions !== null ? customDeductions : structureDeductions;
+      const gross = basic + hra + allowances;
+      const net = Math.max(0, gross - deductions);
 
       totalGross += gross;
       totalDeductions += deductions;
@@ -100,19 +143,29 @@ export class PayrollService {
     });
 
     const createdRun = await this.prisma.$transaction(async (tx) => {
-      const run = await tx.payrollRun.create({
-        data: {
-          tenantId,
-          month,
-          year,
-          title,
-          totalGross,
-          totalDeductions,
-          totalNet,
-          staffCount: staffList.length,
-          status: 'processed',
-        },
-      });
+      const run = existing
+        ? await tx.payrollRun.update({
+            where: { id: existing.id },
+            data: {
+              totalGross: { increment: totalGross },
+              totalDeductions: { increment: totalDeductions },
+              totalNet: { increment: totalNet },
+              staffCount: { increment: staffList.length },
+            },
+          })
+        : await tx.payrollRun.create({
+            data: {
+              tenantId,
+              month,
+              year,
+              title,
+              totalGross,
+              totalDeductions,
+              totalNet,
+              staffCount: staffList.length,
+              status: 'processed',
+            },
+          });
 
       if (payslipsData.length > 0) {
         await tx.payslip.createMany({
@@ -140,12 +193,6 @@ export class PayrollService {
   }
 
   async findAllPayslips(tenantId: string, query?: { payrollRunId?: string; staffId?: string }) {
-    // If no payslips exist at all, trigger findAllRuns to auto-seed run + payslips
-    const count = await this.prisma.payslip.count({ where: { tenantId } });
-    if (count === 0) {
-      await this.findAllRuns(tenantId);
-    }
-
     const where: any = { tenantId };
 
     if (query?.payrollRunId) {
@@ -334,16 +381,36 @@ export class PayrollService {
       throw new BadRequestException('Structure name is required.');
     }
 
+    const rawBasic = dto.basicSalary ?? dto.basic_salary;
+    const rawEarnings = dto.totalEarnings ?? dto.total_earnings;
+    const rawDeductions = dto.totalDeductions ?? dto.total_deductions;
+    const rawNet = dto.netSalary ?? dto.net_salary;
+
+    const basicSalary = Number(rawBasic);
+    const totalEarnings = Number(rawEarnings);
+    const totalDeductions = rawDeductions !== undefined && rawDeductions !== null && rawDeductions !== '' ? Number(rawDeductions) : 0;
+    const netSalary = Number(rawNet);
+
+    if (!Number.isFinite(basicSalary) || basicSalary <= 0) {
+      throw new BadRequestException('Basic salary is required and must be greater than 0.');
+    }
+    if (!Number.isFinite(totalEarnings) || totalEarnings <= 0) {
+      throw new BadRequestException('Total earnings is required and must be greater than 0.');
+    }
+    if (!Number.isFinite(netSalary) || netSalary <= 0) {
+      throw new BadRequestException('Net salary is required and must be greater than 0.');
+    }
+
     const created = await this.prisma.salaryStructure.create({
       data: {
         tenantId,
         name,
         designationId: dto.designationId || dto.designation_id || null,
         designationName: dto.designationName || dto.designation_name || 'All Designations',
-        basicSalary: parseFloat(dto.basicSalary || dto.basic_salary) || 50000,
-        totalEarnings: parseFloat(dto.totalEarnings || dto.total_earnings) || 65000,
-        totalDeductions: parseFloat(dto.totalDeductions || dto.total_deductions) || 6000,
-        netSalary: parseFloat(dto.netSalary || dto.net_salary) || 59000,
+        basicSalary,
+        totalEarnings,
+        totalDeductions: Number.isFinite(totalDeductions) && totalDeductions >= 0 ? totalDeductions : 0,
+        netSalary,
         status: dto.status || 'Active',
       },
     });
@@ -414,189 +481,5 @@ export class PayrollService {
       oldValue: existing.name,
     });
     return deleted;
-  }
-
-  // ==========================================
-  // SEED HELPERS
-  // ==========================================
-  private async seedInitialPayrollRun(tenantId: string) {
-    if (process.env.NODE_ENV === 'production') return;
-    const staff = await this.prisma.staffProfile.findMany({ where: { tenantId } });
-    if (staff.length === 0) return;
-
-    const month = 11;
-    const year = 2026;
-    const title = 'November 2026 Monthly Staff Payroll Run';
-
-    let totalGross = 0;
-    let totalDeductions = 0;
-    let totalNet = 0;
-
-    const payslipsData = staff.map((s) => {
-      const basic = Number(s.basicSalary) || 50000;
-      const da = Math.round(basic * 0.5);
-      const hra = Math.round(basic * 0.27);
-      const allowances = Math.round(basic * 0.1);
-      const pf = Math.round(basic * 0.12);
-      const tax = basic > 60000 ? Math.round(basic * 0.1) : 0;
-      const deductions = pf + tax + 200;
-      const gross = basic + da + hra + allowances;
-      const net = gross - deductions;
-
-      totalGross += gross;
-      totalDeductions += deductions;
-      totalNet += net;
-
-      return {
-        staffId: s.id,
-        basicSalary: basic,
-        hra,
-        allowances,
-        providentFund: pf,
-        taxDeducted: tax,
-        deductions,
-        netSalary: net,
-        status: 'PAID',
-        paidAt: new Date('2026-11-01T10:00:00Z'),
-      };
-    });
-
-    await this.prisma.$transaction(async (tx) => {
-      const run = await tx.payrollRun.create({
-        data: {
-          tenantId,
-          month,
-          year,
-          title,
-          totalGross,
-          totalDeductions,
-          totalNet,
-          staffCount: staff.length,
-          status: 'disbursed',
-          disbursedAt: new Date('2026-11-01T10:00:00Z'),
-        },
-      });
-
-      await tx.payslip.createMany({
-        data: payslipsData.map((p) => ({
-          tenantId,
-          payrollRunId: run.id,
-          ...p,
-        })),
-      });
-    });
-  }
-
-  private async seedInitialComponents(tenantId: string) {
-    if (process.env.NODE_ENV === 'production') return;
-    await this.prisma.payrollComponent.createMany({
-      data: [
-        {
-          tenantId,
-          name: 'Basic Pay',
-          code: 'BASIC',
-          type: 'Earning',
-          calculationType: 'Fixed',
-          defaultAmount: 50000,
-          isTaxable: true,
-        },
-        {
-          tenantId,
-          name: 'Dearness Allowance (DA)',
-          code: 'DA',
-          type: 'Earning',
-          calculationType: 'Percentage',
-          defaultAmount: 50,
-          percentageOf: 'BASIC',
-          isTaxable: true,
-        },
-        {
-          tenantId,
-          name: 'House Rent Allowance (HRA)',
-          code: 'HRA',
-          type: 'Earning',
-          calculationType: 'Percentage',
-          defaultAmount: 27,
-          percentageOf: 'BASIC',
-          isTaxable: true,
-        },
-        {
-          tenantId,
-          name: 'Special Academic Allowance',
-          code: 'SA',
-          type: 'Earning',
-          calculationType: 'Fixed',
-          defaultAmount: 8000,
-          isTaxable: true,
-        },
-        {
-          tenantId,
-          name: "Employees' Provident Fund (EPF)",
-          code: 'EPF',
-          type: 'Deduction',
-          calculationType: 'Percentage',
-          defaultAmount: 12,
-          percentageOf: 'BASIC',
-          isTaxable: false,
-        },
-        {
-          tenantId,
-          name: 'Professional Tax (PT)',
-          code: 'PT',
-          type: 'Deduction',
-          calculationType: 'Fixed',
-          defaultAmount: 200,
-          isTaxable: false,
-        },
-      ],
-    });
-  }
-
-  private async seedInitialStructures(tenantId: string) {
-    if (process.env.NODE_ENV === 'production') return;
-    await this.prisma.salaryStructure.createMany({
-      data: [
-        {
-          tenantId,
-          name: 'Professor Grade-I UGC Scale',
-          designationName: 'Professor',
-          basicSalary: 95000,
-          totalEarnings: 142500,
-          totalDeductions: 13400,
-          netSalary: 129100,
-          status: 'Active',
-        },
-        {
-          tenantId,
-          name: 'Associate Professor UGC Scale',
-          designationName: 'Associate Professor',
-          basicSalary: 82000,
-          totalEarnings: 123000,
-          totalDeductions: 11840,
-          netSalary: 111160,
-          status: 'Active',
-        },
-        {
-          tenantId,
-          name: 'Assistant Professor Entry Scale',
-          designationName: 'Assistant Professor',
-          basicSalary: 65000,
-          totalEarnings: 97500,
-          totalDeductions: 9800,
-          netSalary: 87700,
-          status: 'Active',
-        },
-        {
-          tenantId,
-          name: 'Administrative Staff Standard Structure',
-          designationName: 'Administrative Staff',
-          basicSalary: 50000,
-          totalEarnings: 65000,
-          totalDeductions: 6200,
-          netSalary: 58800,
-          status: 'Active',
-        },
-      ],
-    });
   }
 }

@@ -91,6 +91,7 @@ export async function computeStudentCgpaAndBacklogs(
   studentId: string,
 ): Promise<{
   cgpa: number;
+  sgpaPending: boolean;
   totalCredits: number;
   activeBacklogs: number;
   setupIssues: string[];
@@ -107,21 +108,21 @@ export async function computeStudentCgpaAndBacklogs(
     examName: string;
   }>;
 }> {
-  const [marks, activeBacklogs] = await Promise.all([
+  const [marks, activeBacklogs, studentProfile] = await Promise.all([
     prisma.examMark.findMany({
       where: {
         tenantId,
         studentId,
         schedule: {
           exam: {
-            status: { equals: 'PUBLISHED', mode: 'insensitive' },
+            resultsPublished: true,
           },
         },
       },
       include: {
         schedule: {
           include: {
-            exam: { select: { id: true, title: true, startDate: true, createdAt: true } },
+            exam: { select: { id: true, title: true, semester: true, startDate: true, createdAt: true } },
             subject: { select: { id: true, code: true, name: true, credits: true } },
           },
         },
@@ -133,6 +134,10 @@ export async function computeStudentCgpaAndBacklogs(
         studentId,
         status: { notIn: ['Cleared', 'CLEARED', 'cleared'] },
       },
+    }),
+    prisma.studentProfile.findFirst({
+      where: { id: studentId, tenantId },
+      select: { programId: true },
     }),
   ]);
 
@@ -237,8 +242,25 @@ export async function computeStudentCgpaAndBacklogs(
     });
   }
 
+  let sgpaPending = false;
+  const publishedExamIds = Array.from(new Set(latestMarks.map((m) => m.schedule?.exam?.id).filter(Boolean) as string[]));
+  if (publishedExamIds.length > 0 && studentProfile?.programId) {
+    const scheduledSubjects = await prisma.examSchedule.findMany({
+      where: {
+        tenantId,
+        examId: { in: publishedExamIds },
+        subject: { programId: studentProfile.programId },
+      },
+      select: { subjectId: true },
+    });
+    const gradedSubjectIds = new Set(latestMarks.map((m) => m.schedule?.subjectId).filter(Boolean));
+    if (scheduledSubjects.some((s) => !gradedSubjectIds.has(s.subjectId))) {
+      sgpaPending = true;
+    }
+  }
+
   const cgpa = totalCredits > 0 ? Math.round((weightedPoints / totalCredits) * 100) / 100 : 0;
-  return { cgpa, totalCredits, activeBacklogs, setupIssues, latestResults };
+  return { cgpa, sgpaPending, totalCredits, activeBacklogs, setupIssues, latestResults };
 }
 
 export function evaluateDriveEligibility(params: {

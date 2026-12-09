@@ -69,6 +69,7 @@ export class TransportController {
   // 2. BUS ROUTES
   // ==========================================
   @Get('routes')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'List transport bus routes & stops' })
   async findRoutes(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
     const tenantId = this.getTenantId(tenant, user);

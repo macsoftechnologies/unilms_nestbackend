@@ -44,6 +44,29 @@ export class ObeController {
     return this.obeService.createCo(this.getTenantId(tenant, user), dto, user);
   }
 
+  @Put('cos/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Update Course Outcome' })
+  async updateCo(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: any,
+  ) {
+    return this.obeService.updateCo(this.getTenantId(tenant, user), id, dto, user);
+  }
+
+  @Delete('cos/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Delete Course Outcome' })
+  async deleteCo(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    return this.obeService.deleteCo(this.getTenantId(tenant, user), id, user);
+  }
+
   @Get('pos')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STUDENT')
   @ApiOperation({ summary: 'List Program Outcomes (POs/PSOs)' })

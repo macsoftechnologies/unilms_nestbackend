@@ -293,11 +293,18 @@ export class PlacementsController {
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Param('id') id: string,
-    @Body() dto: { decision?: string },
+    @Body() dto: { decision?: string; reason?: string; declineReason?: string; joiningLetterFileId?: string },
   ) {
     const tenantId = this.getTenantId(tenant, user);
     if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
-    return this.placementsService.respondToInternship(tenantId, user.studentId, id, dto?.decision);
+    return this.placementsService.respondToInternship(
+      tenantId,
+      user.studentId,
+      id,
+      dto?.decision,
+      dto?.declineReason || dto?.reason,
+      dto?.joiningLetterFileId,
+    );
   }
 
   @Post('internships')
@@ -332,11 +339,15 @@ export class PlacementsController {
   // --- INTERNSHIP WORKSPACE, MILESTONES, MENTORS & SUPERVISOR LINKS ---
   @Get('internships/workspace')
   @Roles('STUDENT')
-  @ApiOperation({ summary: 'Get active (Selected/Accepted) internship workspace for signed-in student' })
-  async getMyInternshipWorkspace(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+  @ApiOperation({ summary: 'Get active (Selected/Accepted/Completed) internship workspace for signed-in student' })
+  async getMyInternshipWorkspace(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('applicationId') applicationId?: string,
+  ) {
     const tenantId = this.getTenantId(tenant, user);
     if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
-    return this.placementsService.getMyInternshipWorkspace(tenantId, user.studentId);
+    return this.placementsService.getMyInternshipWorkspace(tenantId, user.studentId, applicationId);
   }
 
   @Post('internships/:id/apply')
@@ -396,6 +407,31 @@ export class PlacementsController {
     return this.placementsService.createInternshipMilestone(tenantId, id, user, dto);
   }
 
+  @Patch('internships/milestones/:milestoneId')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Update an internship milestone (title, dueDate, weight, fileRequired)' })
+  async updateInternshipMilestone(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('milestoneId') milestoneId: string,
+    @Body() dto: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.placementsService.updateInternshipMilestone(tenantId, milestoneId, user, dto);
+  }
+
+  @Delete('internships/milestones/:milestoneId')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Delete an internship milestone (when no submissions exist)' })
+  async deleteInternshipMilestone(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('milestoneId') milestoneId: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.placementsService.deleteInternshipMilestone(tenantId, milestoneId, user);
+  }
+
   @Post('internships/milestones/:milestoneId/submit')
   @Roles('STUDENT')
   @ApiOperation({ summary: 'Submit milestone deliverable (StoredFile + note) for active internship' })
@@ -418,10 +454,64 @@ export class PlacementsController {
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Param('id') id: string,
-    @Body() dto: { score: number; feedback?: string },
+    @Body() dto: { score?: number; feedback?: string; decision?: string },
   ) {
     const tenantId = this.getTenantId(tenant, user);
     return this.placementsService.reviewMilestoneSubmission(tenantId, user, id, dto);
+  }
+
+  @Post('internships/applications/:id/weekly-log')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Student logs weekly internship hours and activity' })
+  async addWeeklyLog(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { week?: number | string; hours?: number; summary: string; attendancePct?: number },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return this.placementsService.addInternshipWeeklyLog(tenantId, user.studentId, id, dto);
+  }
+
+  @Post('internships/applications/:id/final-report')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Student submits final internship report' })
+  async submitFinalReport(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { finalReportFileId?: string; finalReportNote?: string },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return this.placementsService.submitInternshipFinalReport(tenantId, user.studentId, id, dto);
+  }
+
+  @Patch('internships/applications/:id/final-grade')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Mentor/TPO records report & viva scores and credits' })
+  async gradeFinalInternship(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { reportScore?: number; vivaScore?: number; creditsEarned?: number },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.placementsService.gradeFinalInternship(tenantId, user, id, dto);
+  }
+
+  @Post('internships/applications/:id/complete')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'TPO/HOD marks internship Completed and issues completion certificate' })
+  async completeInternship(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { creditsEarned?: number },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.placementsService.completeInternshipWithCertificate(tenantId, id, dto);
   }
 
   @Post('internships/applications/:id/supervisor-token')
@@ -458,12 +548,22 @@ export class PlacementsController {
 
   @Patch('supervisor/milestones/:submissionId')
   @Public()
-  @ApiOperation({ summary: 'Score/comment on a milestone submission via valid supervisor token' })
+  @ApiOperation({ summary: 'Score/comment or request revision on a milestone submission via valid supervisor token' })
   async scoreMilestoneAsSupervisor(
     @Query('token') token: string,
     @Param('submissionId') submissionId: string,
-    @Body() dto: { score: number; feedback?: string },
+    @Body() dto: { score?: number; feedback?: string; decision?: string },
   ) {
     return this.placementsService.scoreMilestoneAsSupervisor(token, submissionId, dto);
+  }
+
+  @Post('supervisor/final-eval')
+  @Public()
+  @ApiOperation({ summary: 'Submit industry supervisor final evaluation via valid token' })
+  async submitSupervisorFinalEval(
+    @Query('token') token: string,
+    @Body() dto: any,
+  ) {
+    return this.placementsService.submitSupervisorFinalEval(token, dto);
   }
 }

@@ -111,6 +111,10 @@ export class FinanceController {
       }
       effectiveStudentId = user.studentId;
     }
+    // Parents see fees through /parent/student/:id/fees (limited to their own children).
+    if (role === 'PARENT' || (role === 'FACULTY' && !user?.actingAsAdmin && !user?.isOrgAdmin)) {
+      throw new ForbiddenException('Fee invoices are only available to the accounts desk.');
+    }
     return this.financeService.findInvoices(this.ensureTenant(tenant), { studentId: effectiveStudentId, status, search });
   }
 

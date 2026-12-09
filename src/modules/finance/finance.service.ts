@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
+import { generateTenantInvoiceNumber } from '../../common/helpers/invoice-number.helper';
 
 @Injectable()
 export class FinanceService {
@@ -15,8 +16,8 @@ export class FinanceService {
   // --- FEE STRUCTURES ---
   async findFeeStructures(tenantId: string) {
     return this.prisma.feeStructure.findMany({
-      where: { tenantId },
-      orderBy: { createdAt: 'desc' },
+      where: { tenantId, status: { equals: 'ACTIVE', mode: 'insensitive' } },
+      orderBy: [{ semester: 'asc' }, { updatedAt: 'desc' }],
       include: {
         program: { select: { id: true, name: true, code: true, durationYears: true } },
         heads: true,
@@ -24,18 +25,102 @@ export class FinanceService {
     });
   }
 
+  private extractSemesterNumber(name?: string | null, explicit?: any): number | null {
+    if (explicit !== undefined && explicit !== null && explicit !== '') {
+      const n = Number(explicit);
+      if (Number.isInteger(n) && n >= 1) return n;
+    }
+    const m = String(name || '').match(/(?:Semester|Year)\s+(\d+)/i);
+    return m ? Number(m[1]) : null;
+  }
+
+  private extractBatchLabel(name?: string | null, explicit?: any): string | null {
+    if (explicit && String(explicit).trim()) {
+      return String(explicit).trim().replace(/[–—]/g, '-');
+    }
+    const m = String(name || '').match(/Batch\s+(\d{4}\s*[–—-]\s*\d{4})/i);
+    return m ? m[1].replace(/\s+/g, '').replace(/[–—]/g, '-') : null;
+  }
+
   async createFeeStructure(tenantId: string, dto: {
     programId: string;
     name: string;
     academicYear: string;
+    semester?: number;
+    batchLabel?: string;
     totalAmount: number;
     heads?: Array<{ name: string; amount: number }>;
   }) {
-    if (!dto.programId || !dto.name || !dto.academicYear || !dto.totalAmount) {
+    if (!dto.programId || !dto.name || !dto.academicYear || dto.totalAmount === undefined || dto.totalAmount === null) {
       throw new BadRequestException('Program, structure name, academic year, and total amount are required.');
     }
-// Linked records must belong to this institution.
-await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Program']]);
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Program']]);
+
+    const semester = this.extractSemesterNumber(dto.name, dto.semester);
+    const batchLabel = this.extractBatchLabel(dto.name, dto.batchLabel);
+
+    const candidates = await this.prisma.feeStructure.findMany({
+      where: {
+        tenantId,
+        programId: dto.programId,
+        status: { equals: 'ACTIVE', mode: 'insensitive' },
+      },
+      orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
+    });
+
+    const matching = semester !== null
+      ? candidates.filter((c: any) => {
+          const cSem = this.extractSemesterNumber(c.name, c.semester);
+          if (cSem !== semester) return false;
+          const cBatch = this.extractBatchLabel(c.name, c.batchLabel);
+          if (batchLabel && cBatch) return cBatch === batchLabel;
+          return c.academicYear === dto.academicYear;
+        })
+      : [];
+
+    if (matching.length > 0) {
+      const target = matching[0];
+      const duplicateIds = matching.slice(1).map((d: any) => d.id);
+      if (duplicateIds.length > 0) {
+        await this.prisma.feeStructure.updateMany({
+          where: { id: { in: duplicateIds }, tenantId },
+          data: { status: 'INACTIVE' },
+        });
+      }
+      if (dto.heads && Array.isArray(dto.heads)) {
+        await this.prisma.feeHead.deleteMany({ where: { structureId: target.id } });
+        await this.prisma.feeHead.createMany({
+          data: dto.heads.map((h) => ({
+            tenantId,
+            structureId: target.id,
+            name: h.name,
+            amount: Number(h.amount),
+          })),
+        });
+      }
+      const updated = await this.prisma.feeStructure.update({
+        where: { id: target.id },
+        data: {
+          name: dto.name,
+          academicYear: dto.academicYear,
+          semester,
+          batchLabel,
+          totalAmount: Number(dto.totalAmount),
+          status: 'ACTIVE',
+        } as any,
+        include: { heads: true, program: true },
+      });
+      await this.auditService?.log({
+        tenantId,
+        module: 'Fees & Finance',
+        subModule: 'Fee Structures',
+        action: 'UPDATE',
+        recordId: updated.id,
+        recordLabel: `Fee Structure (Upsert): ${updated.name} (₹${updated.totalAmount})`,
+      });
+      return updated;
+    }
 
     const created = await this.prisma.feeStructure.create({
       data: {
@@ -43,6 +128,8 @@ await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Progr
         programId: dto.programId,
         name: dto.name,
         academicYear: dto.academicYear,
+        semester,
+        batchLabel,
         totalAmount: Number(dto.totalAmount),
         heads: dto.heads && Array.isArray(dto.heads)
           ? {
@@ -53,7 +140,7 @@ await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Progr
               })),
             }
           : undefined,
-      },
+      } as any,
       include: { heads: true, program: true },
     });
     await this.auditService?.log({
@@ -282,8 +369,7 @@ await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Progr
 
     let invNum = dto.invoiceNumber;
     if (!invNum) {
-      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('invoice_number_seq')::bigint AS seq`;
-      invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
+      invNum = await generateTenantInvoiceNumber(this.prisma, tenantId);
     }
     const total = Number(dto.totalAmount);
 
@@ -366,8 +452,7 @@ await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Progr
     const academicYear = dto.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
     const created = [];
     for (const student of students) {
-      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('invoice_number_seq')::bigint AS seq`;
-      const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
+      const invNum = await generateTenantInvoiceNumber(this.prisma, tenantId);
       // Linked records must belong to this institution.
       await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Program']]);
       const inv = await this.prisma.studentInvoice.create({

@@ -3,7 +3,7 @@ import { BadRequestException } from '@nestjs/common';
 
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB
 
-const ALLOWED_EXTENSIONS: Record<string, { mime: string; kind: 'pdf' | 'png' | 'jpg' | 'zip' | 'ooxml' }> = {
+const ALLOWED_EXTENSIONS: Record<string, { mime: string; kind: 'pdf' | 'png' | 'jpg' | 'zip' | 'ooxml' | 'text' }> = {
   '.pdf': { mime: 'application/pdf', kind: 'pdf' },
   '.png': { mime: 'image/png', kind: 'png' },
   '.jpg': { mime: 'image/jpeg', kind: 'jpg' },
@@ -21,6 +21,15 @@ const ALLOWED_EXTENSIONS: Record<string, { mime: string; kind: 'pdf' | 'png' | '
     mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     kind: 'ooxml',
   },
+  '.c': { mime: 'text/x-csrc', kind: 'text' },
+  '.cpp': { mime: 'text/x-c++src', kind: 'text' },
+  '.h': { mime: 'text/x-chdr', kind: 'text' },
+  '.py': { mime: 'text/x-python', kind: 'text' },
+  '.java': { mime: 'text/x-java-source', kind: 'text' },
+  '.txt': { mime: 'text/plain', kind: 'text' },
+  '.md': { mime: 'text/markdown', kind: 'text' },
+  '.csv': { mime: 'text/csv', kind: 'text' },
+  '.ipynb': { mime: 'application/x-ipynb+json', kind: 'text' },
 };
 
 const BLOCKED_EXTENSIONS = new Set([
@@ -76,7 +85,7 @@ export function validateUploadedFile(file: { originalname?: string; buffer?: Buf
 
   if (BLOCKED_EXTENSIONS.has(ext) || !ALLOWED_EXTENSIONS[ext]) {
     throw new BadRequestException(
-      'Unsupported file type. Allowed formats: PDF, DOCX, PPTX, XLSX, JPG, PNG, ZIP.',
+      'Unsupported file type. Allowed formats: PDF, DOCX, PPTX, XLSX, JPG, PNG, ZIP, C, CPP, PY, JAVA, TXT, IPYNB.',
     );
   }
 

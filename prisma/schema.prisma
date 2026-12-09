@@ -94,6 +94,7 @@ model Tenant {
   leads               Lead[]
   applications        Application[]
   studentProfiles     StudentProfile[]
+  studentSemesterHistories StudentSemesterHistory[]
   staffProfiles       StaffProfile[]
   leaveApplications   LeaveApplication[]
   payrollRuns         PayrollRun[]
@@ -447,9 +448,12 @@ model Regulation {
   code           String   @db.VarChar(50)
   name           String   @db.VarChar(255)
   startYear      Int      @default(2026)
-  totalCredits   Int      @default(160)
-  passPercentage Decimal  @default(40.0) @db.Decimal(5, 2)
-  description    String?  @db.Text
+  totalCredits         Int      @default(160)
+  passPercentage       Decimal  @default(40.0) @db.Decimal(5, 2)
+  yearEndCreditRulePct Int?
+  maxBacklogsToPromote Int?
+  detainedPolicy       String?  @default("JUNIOR_BATCH") @db.VarChar(50)
+  description          String?  @db.Text
   status         String   @default("active") @db.VarChar(50)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
@@ -745,6 +749,8 @@ model Application {
   programName       String?   @db.VarChar(255)
   regulationId      String?   @db.Uuid
   admissionCategory String    @default("General") @db.VarChar(100)
+  admissionType     String    @default("REGULAR") @db.VarChar(50)
+  entrySemester     Int       @default(1)
   qualification     String?   @db.VarChar(100)
   board             String?   @db.VarChar(100)
   passingYear       Int?
@@ -783,6 +789,8 @@ model StudentProfile {
   cohortId        String?   @db.Uuid
   sectionId       String?   @db.Uuid
   currentSemester Int       @default(1)
+  admissionType   String    @default("REGULAR") @db.VarChar(50)
+  entrySemester   Int       @default(1)
   parentName       String?   @db.VarChar(255)
   parentPhone      String?   @db.VarChar(50)
   parentEmail      String?   @db.VarChar(255)
@@ -833,6 +841,7 @@ model StudentProfile {
   careerProfile       StudentCareerProfile?
   internshipApplications InternshipApplication[]
   internshipSubmissions  InternshipMilestoneSubmission[]
+  semesterHistory        StudentSemesterHistory[]
   lmsLessonProgress      LmsLessonProgress[]
 
   @@unique([tenantId, rollNumber])
@@ -979,6 +988,7 @@ model StaffProfile {
   createdStudyMaterials     StudyMaterial[]         @relation("CreatedStudyMaterials")
   createdAssessments        ContinuousAssessment[]  @relation("CreatedAssessments")
   gradedSubmissions         AssignmentSubmission[]  @relation("GradedSubmissions")
+  evaluatedExamSchedules    ExamSchedule[]          @relation("ExamScheduleEvaluator")
 
   @@unique([tenantId, employeeCode])
   @@index([tenantId])
@@ -1200,9 +1210,11 @@ model Exam {
   semester     Int            @default(1)
   startDate    DateTime?      @db.Date
   endDate      DateTime?      @db.Date
-  examFee      Decimal        @default(0) @db.Decimal(12, 2)
-  status       String         @default("PUBLISHED") @db.VarChar(50)
-  createdAt    DateTime       @default(now())
+  examFee            Decimal        @default(0) @db.Decimal(12, 2)
+  status             String         @default("PUBLISHED") @db.VarChar(50)
+  resultsPublished   Boolean        @default(false)
+  resultsPublishedAt DateTime?
+  createdAt          DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
 
   tenant       Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -1222,15 +1234,17 @@ model ExamSchedule {
   startTime    String      @db.VarChar(20)
   endTime      String      @db.VarChar(20)
   venue        String?     @db.VarChar(100)
-  maxMarks     Int         @default(100)
-  passMarks    Int         @default(40)
-  createdAt    DateTime    @default(now())
-  updatedAt    DateTime    @updatedAt
+  maxMarks         Int           @default(100)
+  passMarks        Int           @default(40)
+  evaluatorStaffId String?       @db.Uuid
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
 
-  tenant       Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  exam         Exam        @relation(fields: [examId], references: [id], onDelete: Cascade)
-  subject      Subject     @relation(fields: [subjectId], references: [id], onDelete: Cascade)
-  marks        ExamMark[]
+  tenant           Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  exam             Exam          @relation(fields: [examId], references: [id], onDelete: Cascade)
+  subject          Subject       @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  evaluator        StaffProfile? @relation("ExamScheduleEvaluator", fields: [evaluatorStaffId], references: [id], onDelete: SetNull)
+  marks            ExamMark[]
 
   @@index([tenantId])
   @@index([examId])
@@ -1262,14 +1276,15 @@ model ExamMark {
 }
 
 model CourseOutcome {
-  id          String         @id @default(uuid()) @db.Uuid
-  tenantId    String         @db.Uuid
-  subjectId   String         @db.Uuid
-  code        String         @db.VarChar(50)
-  description String         @db.Text
-  bloomLevel  String         @default("Understand") @db.VarChar(50)
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  id               String         @id @default(uuid()) @db.Uuid
+  tenantId         String         @db.Uuid
+  subjectId        String         @db.Uuid
+  code             String         @db.VarChar(50)
+  description      String         @db.Text
+  bloomLevel       String         @default("Understand") @db.VarChar(50)
+  targetPercentage Decimal        @default(60.0) @db.Decimal(5, 2)
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
 
   tenant      Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   subject     Subject        @relation(fields: [subjectId], references: [id], onDelete: Cascade)
@@ -1346,6 +1361,8 @@ model FeeStructure {
   programId    String         @db.Uuid
   name         String         @db.VarChar(255)
   academicYear String         @db.VarChar(100)
+  semester     Int?
+  batchLabel   String?        @db.VarChar(50)
   totalAmount  Decimal        @db.Decimal(12, 2)
   status       String         @default("ACTIVE") @db.VarChar(50)
   createdAt    DateTime       @default(now())
@@ -2127,6 +2144,8 @@ model ContinuousAssessment {
   videoUrl            String?                    @db.VarChar(500)
   durationMinutes     Int?
   quizConfigJson      Json?
+  coCodesJson         Json?
+  questionCoMapJson   Json?
   resultsPublished    Boolean                    @default(false)
   status              String                     @default("ACTIVE") @db.VarChar(50)
   createdAt           DateTime                   @default(now())
@@ -2185,8 +2204,9 @@ model ContinuousAssessmentMark {
   tenantId        String               @db.Uuid
   assessmentId    String               @db.Uuid
   studentId       String               @db.Uuid
-  score           Decimal              @db.Decimal(5, 2)
-  remarks         String?              @db.VarChar(255)
+  score              Decimal              @db.Decimal(5, 2)
+  questionScoresJson Json?
+  remarks            String?              @db.VarChar(255)
   createdAt       DateTime             @default(now())
   updatedAt       DateTime             @updatedAt
 
@@ -2683,10 +2703,15 @@ model InternshipPosting {
   stipendAmount   Decimal   @default(0.0) @db.Decimal(10, 2)
   totalSeats      Int       @default(5)
   availableSeats  Int       @default(5)
-  startDate       DateTime? @db.Date
-  endDate         DateTime? @db.Date
-  milestonesJson  String?   @db.Text // JSON array of milestone strings
-  status          String    @default("Published") @db.VarChar(50)
+  startDate             DateTime? @db.Date
+  endDate               DateTime? @db.Date
+  applicationDeadline   DateTime? @db.Date
+  eligibleProgramsJson  Json?
+  eligibleYear          Int?
+  minCgpa               Decimal?  @db.Decimal(4, 2)
+  maxBacklogs           Int       @default(0)
+  milestonesJson        String?   @db.Text // JSON array of milestone strings
+  status                String    @default("Published") @db.VarChar(50)
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
@@ -2705,10 +2730,11 @@ model InternshipMilestone {
   postingId   String            @db.Uuid
   title       String            @db.VarChar(255)
   description String?           @db.Text
-  dueDate     DateTime?         @db.Date
-  weight      Int               @default(10)
-  order       Int               @default(1)
-  createdAt   DateTime          @default(now())
+  dueDate      DateTime?         @db.Date
+  weight       Int               @default(10)
+  order        Int               @default(1)
+  fileRequired Boolean           @default(true)
+  createdAt    DateTime          @default(now())
   updatedAt   DateTime          @updatedAt
 
   tenant      Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
@@ -2726,9 +2752,22 @@ model InternshipApplication {
   postingId     String            @db.Uuid
   studentId     String            @db.Uuid
   mentorStaffId String?           @db.Uuid
-  status        String            @default("Applied") @db.VarChar(50) // Applied, Selected, Accepted, Rejected
-  resumeFileId  String?           @db.Uuid
-  remarks       String?           @db.Text
+  status                  String            @default("Applied") @db.VarChar(50) // Applied, Selected, Accepted, Rejected, Declined, Completed
+  resumeFileId            String?           @db.Uuid
+  offerLetterFileId       String?           @db.Uuid
+  joiningLetterFileId     String?           @db.Uuid
+  finalReportFileId       String?           @db.Uuid
+  finalReportNote         String?           @db.Text
+  rejectionReason         String?           @db.Text
+  declineReason           String?           @db.Text
+  weeklyLogsJson          Json?
+  supervisorFinalEvalJson Json?
+  vivaScore               Int?
+  reportScore             Int?
+  creditsEarned           Int?
+  certificateNumber       String?           @db.VarChar(80)
+  certificateIssuedAt     DateTime?
+  remarks                 String?           @db.Text
   createdAt     DateTime          @default(now())
   updatedAt     DateTime          @updatedAt
 
@@ -2755,9 +2794,15 @@ model InternshipMilestoneSubmission {
   studentId            String                @db.Uuid
   fileId               String?               @db.Uuid
   note                 String?               @db.Text
-  status               String                @default("Submitted") @db.VarChar(50) // Submitted, Reviewed
+  status               String                @default("Submitted") @db.VarChar(50) // Submitted, Revision Requested, Reviewed
   score                Int?
   feedback             String?               @db.Text
+  mentorStatus         String?               @db.VarChar(30)
+  mentorScore          Int?
+  mentorFeedback       String?               @db.Text
+  supervisorStatus     String?               @db.VarChar(30)
+  supervisorScore      Int?
+  supervisorFeedback   String?               @db.Text
   reviewedByStaffId    String?               @db.Uuid
   reviewedBySupervisor String?               @db.VarChar(255)
   reviewedAt           DateTime?
@@ -3170,6 +3215,28 @@ model AttendanceCondonation {
   @@unique([tenantId, studentId, subjectId, academicYear, semester])
   @@index([tenantId, studentId])
   @@map("attendance_condonations")
+}
+
+model StudentSemesterHistory {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @db.Uuid
+  studentId      String   @db.Uuid
+  cohortId       String?  @db.Uuid
+  cohortName     String?  @db.VarChar(255)
+  semester       Int
+  academicYear   String   @db.VarChar(100)
+  regulationId   String?  @db.Uuid
+  regulationCode String?  @db.VarChar(50)
+  result         String   @db.VarChar(60)
+  reason         String?  @db.Text
+  doneBy         String?  @db.VarChar(255)
+  recordedAt     DateTime @default(now())
+
+  tenant  Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  student StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, studentId])
+  @@map("student_semester_history")
 }
 
 model StaffAppraisal {

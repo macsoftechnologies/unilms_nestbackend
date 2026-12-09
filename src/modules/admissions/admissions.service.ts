@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
+import { generateTenantInvoiceNumber } from '../../common/helpers/invoice-number.helper';
 import * as bcrypt from 'bcryptjs';
 import * as crypto from 'crypto';
 import { Role } from '@prisma/client';
@@ -93,22 +94,26 @@ export class AdmissionsService {
     return currentYear.name;
   }
 
-  private pickAdmissionFeeStructure(matches: any[], academicYearName?: string | null) {
+  private parseSemesterNum(semesterName?: string | null): number {
+    const m = String(semesterName || '').match(/\d+/);
+    const n = m ? parseInt(m[0], 10) : 1;
+    return Number.isFinite(n) && n >= 1 ? n : 1;
+  }
+
+  private pickAdmissionFeeStructure(matches: any[], academicYearName?: string | null, entrySemester = 1) {
     if (!matches || matches.length === 0) return null;
     const sorted = [...matches].sort(
-      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime(),
+      (a, b) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime(),
     );
     const startYear = academicYearName ? String(academicYearName).match(/\d{4}/)?.[0] : null;
     const byBatch = startYear
-      ? sorted.filter((fs) => !fs.name?.includes('Batch ') || fs.name.includes(`Batch ${startYear}`))
+      ? sorted.filter((fs) => {
+          if (fs.batchLabel) return String(fs.batchLabel).startsWith(startYear);
+          return !fs.name?.includes('Batch ') || fs.name.includes(`Batch ${startYear}`);
+        })
       : sorted;
-    const pool = byBatch.length > 0 ? byBatch : sorted;
-
-    return (
-      pool.find((fs) => /(?:Semester|Year)\s+1\s+Package/i.test(fs.name || '')) ||
-      pool.find((fs) => /(?:Semester|Year)\s+1(?:\b|\s|\))/i.test(fs.name || '')) ||
-      pool[0]
-    );
+    const pool = byBatch;
+    return pool.find((fs) => Number(fs.semester) === entrySemester) || null;
   }
 
   private async getUniqueActiveFeeStructure(
@@ -116,6 +121,7 @@ export class AdmissionsService {
     programId: string,
     programLabel: string,
     academicYearName: string,
+    entrySemester = 1,
   ) {
     const activeStructures = await this.prisma.feeStructure.findMany({
       where: {
@@ -135,7 +141,7 @@ export class AdmissionsService {
         `No active fee structure found for "${programLabel}" in academic year "${academicYearName}". Configure one in Fees first.`,
       );
     }
-    return this.pickAdmissionFeeStructure(matches, academicYearName)!;
+    return this.pickAdmissionFeeStructure(matches, academicYearName, entrySemester)!;
   }
 
   // ================= LEADS CRM =================
@@ -387,7 +393,7 @@ export class AdmissionsService {
       ];
     }
 
-    const [apps, feeStructures, currentYear] = await Promise.all([
+    const [apps, feeStructures, currentYear, cohorts] = await Promise.all([
       this.prisma.application.findMany({
         where,
         orderBy: { createdAt: 'desc' },
@@ -409,21 +415,26 @@ export class AdmissionsService {
       }),
       this.prisma.feeStructure.findMany({
         where: { tenantId, status: { equals: 'ACTIVE', mode: 'insensitive' } },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
+        include: { heads: true },
       }),
       this.prisma.academicYear.findFirst({
         where: { tenantId, status: { equals: 'active', mode: 'insensitive' } },
         orderBy: { startDate: 'desc' },
       }),
+      this.prisma.cohort.findMany({
+        where: { tenantId },
+        include: { academicYear: true },
+        orderBy: { createdAt: 'desc' },
+      }),
     ]);
 
     const normCurrentYear = currentYear ? this.normalizeAcademicYear(currentYear.name) : null;
-    const feesByProgramYear = new Map<string, any[]>();
+    const feesByProgram = new Map<string, any[]>();
     for (const fs of feeStructures) {
-      if (normCurrentYear && this.normalizeAcademicYear(fs.academicYear) !== normCurrentYear) continue;
-      const list = feesByProgramYear.get(fs.programId) || [];
+      const list = feesByProgram.get(fs.programId) || [];
       list.push(fs);
-      feesByProgramYear.set(fs.programId, list);
+      feesByProgram.set(fs.programId, list);
     }
 
     return apps.map((app) => {
@@ -432,16 +443,44 @@ export class AdmissionsService {
       );
       const paidAmount = completedPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
       const feeAmount = app.offerFee !== null && app.offerFee !== undefined ? Number(app.offerFee) : null;
-      const matchingProgramFees = app.programId ? (feesByProgramYear.get(app.programId) || []) : [];
-      const chosenFeeStruct = this.pickAdmissionFeeStructure(matchingProgramFees, currentYear?.name);
+      const isLateral = String((app as any).admissionType || 'REGULAR').toUpperCase() === 'LATERAL_ENTRY';
+      const appEntrySem = isLateral
+        ? Math.max(2, Number((app as any).entrySemester || 3))
+        : 1;
+      const progCohorts = (cohorts || []).filter((c) => c.programId === app.programId && String(c.status || '').toLowerCase() !== 'completed');
+      const matchedCohort = (app.regulationId
+        ? progCohorts.find((c) => c.regulationId === app.regulationId && (!isLateral || this.parseSemesterNum(c.semesterName) === appEntrySem))
+          || progCohorts.find((c) => c.regulationId === app.regulationId)
+        : null)
+        || (isLateral ? progCohorts.find((c) => this.parseSemesterNum(c.semesterName) === appEntrySem) : null)
+        || progCohorts[0]
+        || null;
+      const batchYearName = matchedCohort?.academicYear?.name || currentYear?.name || null;
+      const targetSem = isLateral ? appEntrySem : (matchedCohort ? this.parseSemesterNum(matchedCohort.semesterName) : 1);
+
+      const allProgFees = app.programId ? (feesByProgram.get(app.programId) || []) : [];
+      const currentYearFees = normCurrentYear
+        ? allProgFees.filter((fs) => this.normalizeAcademicYear(fs.academicYear) === normCurrentYear)
+        : allProgFees;
+      const normBatchYear = batchYearName ? this.normalizeAcademicYear(batchYearName) : null;
+      const batchYearFees = normBatchYear
+        ? allProgFees.filter((fs) => this.normalizeAcademicYear(fs.academicYear) === normBatchYear)
+        : [];
+      const matchingProgramFees = currentYearFees.length > 0 ? currentYearFees : batchYearFees;
+      const chosenFeeStruct = this.pickAdmissionFeeStructure(matchingProgramFees, batchYearName, targetSem);
       const programFeeStructureAmount = chosenFeeStruct ? Number(chosenFeeStruct.totalAmount) : null;
+      const programFeeHeads = Array.isArray(chosenFeeStruct?.heads)
+        ? chosenFeeStruct.heads.map((h: any) => ({ name: h.name, amount: Number(h.amount || 0) }))
+        : [];
       const feeStructureIssue = !app.programId
         ? 'No program linked'
         : (!currentYear
           ? 'No active academic year configured'
           : (matchingProgramFees.length === 0
             ? `No active fee structure for ${currentYear.name}`
-            : null));
+            : (!chosenFeeStruct
+              ? `No fee set for ${matchedCohort?.name || batchYearName || currentYear.name} Semester ${targetSem} — add it in Fees → Fee Matrix.`
+              : null)));
       const isPaid = completedPayments.length > 0 && feeAmount !== null && feeAmount > 0 && paidAmount >= feeAmount;
 
       return {
@@ -451,6 +490,7 @@ export class AdmissionsService {
         dueDate: app.offerDueDate || null,
         offerDueDate: app.offerDueDate || null,
         programFeeStructureAmount,
+        programFeeHeads,
         currentAcademicYearName: currentYear?.name || null,
         feeStructureIssue,
         paidAmount,
@@ -485,6 +525,14 @@ export class AdmissionsService {
       if (reg) validRegulationId = reg.id;
     }
 
+    const admissionType = String(dto.admissionType || dto.admission_type || 'REGULAR').toUpperCase() === 'LATERAL_ENTRY'
+      ? 'LATERAL_ENTRY'
+      : 'REGULAR';
+    const rawEntrySem = dto.entrySemester ?? dto.entry_semester;
+    const entrySemester = admissionType === 'LATERAL_ENTRY'
+      ? Math.max(2, parseInt(String(rawEntrySem || '3'), 10) || 3)
+      : 1;
+
     const created = await this.prisma.application.create({
       data: {
         tenantId,
@@ -497,6 +545,8 @@ export class AdmissionsService {
         programName: matchedProg!.name,
         regulationId: validRegulationId,
         admissionCategory: dto.admissionCategory || dto.admission_category || 'General',
+        admissionType,
+        entrySemester,
         qualification: dto.qualification || null,
         board: dto.board || null,
         passingYear: dto.passingYear || dto.passing_year ? parseInt(dto.passingYear || dto.passing_year, 10) : null,
@@ -668,13 +718,62 @@ export class AdmissionsService {
       throw new BadRequestException('Cannot issue offer letter: applicant is not linked to a valid degree program.');
     }
 
-    const academicYearName = await this.resolveAdmissionAcademicYear(tenantId, dto?.cohortId || null);
-    const feeStructure = await this.getUniqueActiveFeeStructure(
-      tenantId,
-      existing.programId,
-      existing.program.name || existing.programName || existing.programId,
-      academicYearName,
-    );
+    const isLateral = String((existing as any).admissionType || 'REGULAR').toUpperCase() === 'LATERAL_ENTRY';
+    const appEntrySem = isLateral ? Math.max(2, Number((existing as any).entrySemester || 3)) : 1;
+
+    let cohort: any = null;
+    if (dto?.cohortId) {
+      cohort = await this.prisma.cohort.findFirst({
+        where: { id: dto.cohortId, tenantId },
+        include: { academicYear: true },
+      });
+      if (!cohort) {
+        throw new BadRequestException('Selected batch (cohort) does not belong to this institution.');
+      }
+    } else {
+      const progCohorts = await this.prisma.cohort.findMany({
+        where: { tenantId, programId: existing.programId, status: { not: 'Completed' } },
+        include: { academicYear: true },
+        orderBy: { createdAt: 'desc' },
+      });
+      cohort = ((existing as any).regulationId
+        ? progCohorts.find((c) => c.regulationId === (existing as any).regulationId && (!isLateral || this.parseSemesterNum(c.semesterName) === appEntrySem))
+          || progCohorts.find((c) => c.regulationId === (existing as any).regulationId)
+        : null)
+        || (isLateral ? progCohorts.find((c) => this.parseSemesterNum(c.semesterName) === appEntrySem) : null)
+        || progCohorts[0]
+        || null;
+    }
+
+    const currentYearName = await this.resolveAdmissionAcademicYear(tenantId, null);
+    const batchYearName = cohort?.academicYear?.name || currentYearName;
+    const targetSem = isLateral ? appEntrySem : (cohort ? this.parseSemesterNum(cohort.semesterName) : 1);
+
+    const activeStructures = await this.prisma.feeStructure.findMany({
+      where: {
+        tenantId,
+        programId: existing.programId,
+        status: { equals: 'ACTIVE', mode: 'insensitive' },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    const normCurrent = this.normalizeAcademicYear(currentYearName);
+    const normBatch = this.normalizeAcademicYear(batchYearName);
+    const currentMatches = activeStructures.filter((fs) => this.normalizeAcademicYear(fs.academicYear) === normCurrent);
+    const batchMatches = activeStructures.filter((fs) => this.normalizeAcademicYear(fs.academicYear) === normBatch);
+    const pool = currentMatches.length > 0 ? currentMatches : batchMatches;
+    if (pool.length === 0) {
+      throw new BadRequestException(
+        `No active fee structure found for "${existing.program.name || existing.programName || existing.programId}" in academic year "${currentYearName}". Configure one in Fees first.`,
+      );
+    }
+    const feeStructure = this.pickAdmissionFeeStructure(pool, batchYearName, targetSem);
+    if (!feeStructure) {
+      throw new BadRequestException(
+        `No fee set for ${cohort?.name || batchYearName} Semester ${targetSem} — add it in Fees → Fee Matrix.`,
+      );
+    }
+    const academicYearName = batchYearName;
 
     const fee = Number(feeStructure.totalAmount);
     const due = dto?.dueDate || new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0];
@@ -756,16 +855,19 @@ export class AdmissionsService {
         'Cannot enroll: this application has no valid offer fee recorded. Revert and re-issue the offer using an active Fee Structure.',
       );
     }
-    if (completedPayments.length === 0 || totalPaid < requiredFee) {
+    if (completedPayments.length === 0 || totalPaid <= 0) {
       throw new BadRequestException(
-        `Cannot enroll: admission fee payment (₹${requiredFee.toLocaleString('en-IN')}) has not been completed yet.`,
+        `Cannot enroll: at least a partial admission fee payment (out of ₹${requiredFee.toLocaleString('en-IN')}) must be recorded first.`,
       );
     }
 
     if (!dto?.cohortId || !dto?.sectionId) {
       throw new BadRequestException('Target Cohort (Batch) and Class Section are required for enrollment.');
     }
-    const cohort = await this.prisma.cohort.findFirst({ where: { id: dto.cohortId, tenantId } });
+    const cohort = await this.prisma.cohort.findFirst({
+      where: { id: dto.cohortId, tenantId },
+      include: { academicYear: { select: { name: true } } },
+    });
     if (!cohort) {
       throw new BadRequestException('Selected cohort does not belong to this institution.');
     }
@@ -782,10 +884,16 @@ export class AdmissionsService {
       throw new BadRequestException('A valid email address is required to create the student portal account.');
     }
 
-    const tempPassword = (dto?.password && String(dto.password).trim()) || 'password@123';
+    const tempPassword = (dto?.password && String(dto.password).trim()) || crypto.randomBytes(6).toString('base64url');
     const passwordHash = await bcrypt.hash(tempPassword, 10);
 
-    const { student, rollNumber } = await this.prisma.$transaction(async (tx) => {
+    const parentName = String(dto?.parentName || (app as any).parentName || '').trim();
+    const parentPhone = String(dto?.parentPhone || (app as any).parentPhone || '').trim();
+    const parentEmail = String(dto?.parentEmail || (app as any).parentEmail || '').trim();
+    const parentTempPwd = parentEmail ? crypto.randomBytes(6).toString('base64url') : null;
+    const parentPasswordHash = parentTempPwd ? await bcrypt.hash(parentTempPwd, 10) : null;
+
+    const { student, rollNumber, parentCredentials } = await this.prisma.$transaction(async (tx) => {
       // 1. First atomic step: claim the application transition so concurrent double-clicks cannot both enroll
       const claimedApp = await tx.application.updateMany({
         where: {
@@ -848,6 +956,15 @@ export class AdmissionsService {
       const firstName = parts[0] || 'Student';
       const lastName = parts.slice(1).join(' ') || null;
 
+      const admissionType = String((app as any).admissionType || 'REGULAR').toUpperCase();
+      const entrySem = admissionType === 'LATERAL_ENTRY' ? Math.max(2, Number((app as any).entrySemester || 3)) : 1;
+      const cohortSem = this.parseSemesterNum(cohort.semesterName);
+      if (admissionType === 'LATERAL_ENTRY' && cohortSem !== entrySem) {
+        throw new BadRequestException(
+          `${cohort.name} is in Semester ${cohortSem}; this lateral-entry student joins Semester ${entrySem}. Pick a batch in Semester ${entrySem}.`,
+        );
+      }
+
       const authUser = await tx.user.create({
         data: {
           tenantId,
@@ -855,12 +972,12 @@ export class AdmissionsService {
           name: app.fullName || `${firstName} ${lastName || ''}`.trim(),
           email: studentEmail,
           passwordHash,
-          mustChangePassword: false,
+          mustChangePassword: true,
           phone: app.phone,
           rollNumber,
           program: app.program?.name || app.programName || null,
           section: section.name,
-          semester: '1',
+          semester: String(cohortSem),
           status: 'active',
         },
       });
@@ -875,16 +992,44 @@ export class AdmissionsService {
           photoUrl: (app as any).photoUrl || null,
           email: studentEmail,
           phone: app.phone,
+          gender: dto?.gender ? String(dto.gender).trim() : null,
+          dob: dto?.dob ? new Date(dto.dob) : null,
+          parentName: parentName || null,
+          parentPhone: parentPhone || null,
+          parentEmail: parentEmail || null,
           programId: app.programId,
           cohortId: cohort.id,
           sectionId: section.id,
-          currentSemester: 1,
+          currentSemester: cohortSem,
+          admissionType,
+          entrySemester: entrySem,
           status: 'Active',
         } as any,
         include: {
           program: true,
-          cohort: true,
+          cohort: { include: { regulation: true } },
           section: true,
+        },
+      });
+
+      const currentActiveAy = await getActiveAcademicYear(tx as any, tenantId, true);
+      const activeAyForHist = (admissionType === 'LATERAL_ENTRY' || cohortSem > 1)
+        ? (currentActiveAy?.name || `${new Date().getUTCFullYear()}-${new Date().getUTCFullYear() + 1}`)
+        : (cohort.academicYear?.name || currentActiveAy?.name || `${new Date().getUTCFullYear()}-${new Date().getUTCFullYear() + 1}`);
+
+      await (tx as any).studentSemesterHistory.create({
+        data: {
+          tenantId,
+          studentId: student.id,
+          cohortId: cohort.id,
+          cohortName: cohort.name,
+          semester: cohortSem,
+          academicYear: activeAyForHist,
+          regulationId: cohort.regulationId || null,
+          regulationCode: (student as any).cohort?.regulation?.code || null,
+          result: admissionType === 'LATERAL_ENTRY' ? 'Lateral entry' : 'Enrolled',
+          reason: admissionType === 'LATERAL_ENTRY' ? `Lateral entry into Semester ${cohortSem}` : `Enrolled into ${cohort.name} (Semester ${cohortSem})`,
+          doneBy: 'Admissions Desk',
         },
       });
 
@@ -894,10 +1039,8 @@ export class AdmissionsService {
       const totalPaidAmt = completedPayments.reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
       const totalOfferAmt = Number(app.offerFee || totalPaidAmt || 0);
       if (totalOfferAmt > 0 || totalPaidAmt > 0) {
-        const invSeqRows = await tx.$queryRaw<Array<{ seq: bigint }>>`
-          SELECT nextval('invoice_number_seq')::bigint AS seq
-        `;
-        const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invSeqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
+        const invNum = await generateTenantInvoiceNumber(tx, tenantId);
+        const invoiceAy = activeAyForHist;
         const balance = Math.max(0, totalOfferAmt - totalPaidAmt);
         const invStatus = balance <= 0 ? 'PAID' : (totalPaidAmt > 0 ? 'PARTIAL' : 'PENDING');
         const createdInvoice = await tx.studentInvoice.create({
@@ -905,9 +1048,9 @@ export class AdmissionsService {
             tenantId,
             studentId: student.id,
             invoiceNumber: invNum,
-            title: `Admission & Semester 1 Fee Package (${app.program?.code || app.programName || 'Program'})`,
-            academicYear: String(new Date().getUTCFullYear()) + '-' + String(new Date().getUTCFullYear() + 1),
-            semester: '1',
+            title: `Admission & Semester ${cohortSem} Fee Package (${app.program?.code || app.programName || 'Program'})`,
+            academicYear: invoiceAy,
+            semester: String(cohortSem),
             totalAmount: Math.max(totalOfferAmt, totalPaidAmt),
             paidAmount: totalPaidAmt,
             balanceAmount: balance,
@@ -954,7 +1097,45 @@ export class AdmissionsService {
         }
       }
 
-      return { student, rollNumber };
+      let createdParentCredentials: { email: string; temporaryPassword: string } | null = null;
+      if (parentEmail && parentPasswordHash && parentTempPwd) {
+        let parentUser = await tx.user.findFirst({
+          where: { tenantId, email: { equals: parentEmail, mode: 'insensitive' } },
+        });
+        if (!parentUser) {
+          parentUser = await tx.user.create({
+            data: {
+              tenantId,
+              role: Role.PARENT,
+              name: parentName || `Parent of ${app.fullName}`,
+              email: parentEmail,
+              passwordHash: parentPasswordHash,
+              mustChangePassword: true,
+              phone: parentPhone || null,
+              status: 'active',
+            },
+          });
+          createdParentCredentials = { email: parentEmail, temporaryPassword: parentTempPwd };
+        }
+        const existingParentProfile = await tx.parentProfile.findFirst({
+          where: { tenantId, studentId: student.id, userId: parentUser.id },
+        });
+        if (!existingParentProfile) {
+          await tx.parentProfile.create({
+            data: {
+              tenantId,
+              userId: parentUser.id,
+              studentId: student.id,
+              fatherName: parentName || `Parent of ${app.fullName}`,
+              phone: parentPhone || app.phone || '',
+              email: parentEmail,
+              relationship: 'Parent',
+            },
+          });
+        }
+      }
+
+      return { student, rollNumber, parentCredentials: createdParentCredentials };
     });
 
     await this.auditService?.log({
@@ -975,7 +1156,8 @@ export class AdmissionsService {
       rollNumber,
       email: studentEmail,
       temporaryPassword: tempPassword,
-      mustChangePassword: false,
+      mustChangePassword: true,
+      ...(parentCredentials ? { parentCredentials } : {}),
       message: `Enrolled ${app.fullName} as Roll No. ${rollNumber}`,
     };
   }
@@ -1694,32 +1876,10 @@ export class AdmissionsService {
     }));
   }
 
-  async readmitStudent(tenantId: string, studentId: string) {
-    const student = await this.prisma.studentProfile.findFirst({
-      where: { id: studentId, tenantId },
-    });
-    if (!student) {
-      throw new NotFoundException(`Student #${studentId} not found.`);
-    }
-
-    const updated = await this.prisma.studentProfile.update({
-      where: { id: studentId },
-      data: {
-        status: 'Active',
-      },
-    });
-    await this.auditService?.log({
-      tenantId,
-      module: 'Admissions & CRM',
-      subModule: 'Readmission',
-      action: 'APPROVE',
-      recordId: studentId,
-      recordLabel: `Student readmitted: ${student.firstName} ${student.lastName || ''} (${student.rollNumber})`.trim(),
-      fieldChanged: 'status',
-      oldValue: student.status,
-      newValue: 'Active',
-    });
-    return updated;
+  async readmitStudent(_tenantId: string, _studentId: string) {
+    throw new BadRequestException(
+      'Use Student Profile → Re-admit so junior batch, regulation differences, re-joining fee, and academic history are recorded.',
+    );
   }
 
   // ================= ADMISSION CONVERSION FUNNEL =================

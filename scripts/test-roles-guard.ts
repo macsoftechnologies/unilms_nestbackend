@@ -106,7 +106,8 @@ async function expect(label: string, acct: Acct, key: string, want: 'allow' | 'd
 
   const faculty: Acct = { role: 'FACULTY', perms: [] };
   await expect('faculty (no groups)', faculty, 'POST attendance/mark-batch', 'allow', 'FACULTY');
-  await expect('faculty (no groups)', faculty, 'GET hostel', 'allow', 'FACULTY');
+  // Faculty only reach routes tagged @Roles('FACULTY'); admin registers need a permission.
+  await expect('faculty (no groups)', faculty, 'GET hostel', 'deny');
   await expect('faculty (no groups)', faculty, 'POST academics/departments', 'deny');
   await expect('faculty (no groups)', faculty, 'POST finance/payments', 'deny');
   await expect('faculty (no groups)', faculty, 'GET auth/users', 'deny');

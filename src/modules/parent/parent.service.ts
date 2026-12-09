@@ -147,7 +147,7 @@ export class ParentService {
 
     const totalMarksScored = (student.examMarks || []).reduce((sum: number, m: any) => sum + (Number(m.marksObtained) || 0), 0);
     const maxPossible = (student.examMarks || []).reduce((sum: number, m: any) => sum + (Number(m.maxMarks) || 100), 0);
-    const academicPct = maxPossible > 0 ? Math.round((totalMarksScored / maxPossible) * 100) : 85;
+    const academicPct = maxPossible > 0 ? Math.round((totalMarksScored / maxPossible) * 100) : null;
 
     const totalDue = (student.invoices || [])
       .filter((inv: any) => inv.status !== 'PAID')
@@ -529,7 +529,7 @@ export class ParentService {
     if (!student) throw new NotFoundException('Student not found');
 
     // Use shared CGPA & backlog computation (published exams only, latest attempt per subject, real credits & grading scale)
-    const { cgpa, totalCredits, activeBacklogs, setupIssues, latestResults } =
+    const { cgpa, sgpaPending, totalCredits, activeBacklogs, setupIssues, latestResults } =
       await computeStudentCgpaAndBacklogs(this.prisma, tenantId, studentId);
 
     const examResults = latestResults.map((r) => ({
@@ -555,8 +555,9 @@ export class ParentService {
         name: `${student.firstName} ${student.lastName || ''}`.trim(),
         rollNumber: student.rollNumber,
       },
-      cgpa,
-      sgpa: cgpa,
+      cgpa: sgpaPending ? null : cgpa,
+      sgpa: sgpaPending ? null : cgpa,
+      sgpaPending,
       totalCreditsEarned: totalCredits,
       backlogsCount: activeBacklogs,
       setupIssues,

@@ -5,7 +5,7 @@ import { TenantMiddleware } from './common/middleware/tenant.middleware';
 import { AuditContextMiddleware } from './common/audit/audit-context.middleware';
 import { AuditContextInterceptor } from './common/audit/audit-context.interceptor';
 import { AuditModule } from './common/audit/audit.module';
-import { PrismaService } from './prisma/prisma.service';
+import { PrismaModule } from './prisma/prisma.module';
 import { RedisModule } from './common/redis/redis.module';
 import { SubscriptionModule } from './common/subscription/subscription.module';
 import { AccessModule } from './common/access/access.module';
@@ -47,6 +47,7 @@ import { HealthController } from './modules/health/health.controller';
       envFilePath: '.env',
     }),
     RedisModule,
+    PrismaModule,
     AuditModule,
     SubscriptionModule,
     AccessModule,
@@ -78,7 +79,6 @@ import { HealthController } from './modules/health/health.controller';
   ],
   controllers: [HealthController],
   providers: [
-    PrismaService,
     // 1. First: JWT Authentication Guard (Default-Deny)
     {
       provide: APP_GUARD,
@@ -105,7 +105,6 @@ import { HealthController } from './modules/health/health.controller';
       useClass: AuditContextInterceptor,
     },
   ],
-  exports: [PrismaService],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer) {

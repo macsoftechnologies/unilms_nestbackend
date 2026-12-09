@@ -50,6 +50,22 @@ export class ExaminationsController {
     return this.examsService.updateExam(this.ensureTenant(tenant), id, dto);
   }
 
+  @Post(':id/publish-results')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Publish or unpublish results for an examination cycle' })
+  async publishResults(
+    @CurrentTenant() tenant: Tenant,
+    @Param('id') id: string,
+    @Body() dto: { published?: boolean; publishDate?: string },
+  ) {
+    return this.examsService.publishExamResults(
+      this.ensureTenant(tenant),
+      id,
+      dto?.published !== undefined ? Boolean(dto.published) : true,
+      dto?.publishDate,
+    );
+  }
+
   @Delete(':id')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
   @ApiOperation({ summary: 'Delete an examination cycle' })
@@ -134,6 +150,13 @@ export class ExaminationsController {
       effectiveStudentId = user.studentId;
     }
     return this.examsService.generateHallTicket(this.ensureTenant(tenant), effectiveStudentId, examId);
+  }
+
+  @Get('hall-tickets/attendance-summary')
+  @Roles('CAMPUS_ADMIN', 'FACULTY', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Bulk attendance eligibility summary for hall ticket desk' })
+  async getHallTicketAttendanceSummary(@CurrentTenant() tenant: Tenant) {
+    return this.examsService.getHallTicketAttendanceSummary(this.ensureTenant(tenant));
   }
 
   // --- REPORTS & GAZETTE ---

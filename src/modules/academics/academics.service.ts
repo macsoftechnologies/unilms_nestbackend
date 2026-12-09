@@ -494,6 +494,9 @@ await assertSameTenant(this.prisma, tenantId, [['department', dto.departmentId, 
         academicYear: true,
         regulation: true,
         sections: true,
+        _count: {
+          select: { studentProfiles: true },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -599,6 +602,12 @@ await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYear
         ? await this.resolveCohortRegulationId(tenantId, dto.regulationId)
         : null;
     }
+    if (dto.semesterName !== undefined && dto.semesterName !== cohort.semesterName) {
+      const stuCount = await this.prisma.studentProfile.count({ where: { tenantId, cohortId: id } });
+      if (stuCount > 0) {
+        throw new BadRequestException('Cannot change Current Semester manually while this batch has students. Use Academics → Semester Promotion.');
+      }
+    }
     // Linked records must belong to this institution.
     await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYearId !== undefined ? dto.academicYearId : cohort.academicYearId, 'Academic year'], ['program', dto.programId !== undefined ? dto.programId : cohort.programId, 'Program']]);
     const updated = await this.prisma.cohort.update({
@@ -645,19 +654,31 @@ await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYear
 
   // --- SECTIONS ---
   async getSections(tenantId: string) {
-    return this.prisma.section.findMany({
-      where: { tenantId },
-      include: {
-        cohort: {
-          include: {
-            program: {
-              include: { department: true },
+    const [sections, studentCounts] = await Promise.all([
+      this.prisma.section.findMany({
+        where: { tenantId },
+        include: {
+          cohort: {
+            include: {
+              program: {
+                include: { department: true },
+              },
             },
           },
         },
-      },
-      orderBy: { name: 'asc' },
-    });
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.studentProfile.groupBy({
+        by: ['sectionId'],
+        where: { tenantId, sectionId: { not: null } },
+        _count: { _all: true },
+      }),
+    ]);
+    const countMap = new Map(studentCounts.map((c) => [c.sectionId, c._count._all]));
+    return sections.map((s) => ({
+      ...s,
+      _count: { students: countMap.get(s.id) || 0 },
+    }));
   }
 
   async createSection(tenantId: string, dto: any) {
@@ -1273,9 +1294,12 @@ await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYear
         startYear: dto.startYear ? Number(dto.startYear) : 2026,
         totalCredits: dto.totalCredits ? Number(dto.totalCredits) : 160,
         passPercentage: dto.passPercentage ? Number(dto.passPercentage) : 40.0,
+        yearEndCreditRulePct: dto.yearEndCreditRulePct !== undefined && dto.yearEndCreditRulePct !== '' && dto.yearEndCreditRulePct !== null ? Number(dto.yearEndCreditRulePct) : null,
+        maxBacklogsToPromote: dto.maxBacklogsToPromote !== undefined && dto.maxBacklogsToPromote !== '' && dto.maxBacklogsToPromote !== null ? Number(dto.maxBacklogsToPromote) : null,
+        detainedPolicy: dto.detainedPolicy || 'JUNIOR_BATCH',
         description: dto.description || '',
         status: dto.status || 'active',
-      },
+      } as any,
     });
     await this.auditService?.log({
       tenantId,
@@ -1308,9 +1332,12 @@ await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYear
         startYear: dto.startYear ? Number(dto.startYear) : reg.startYear,
         totalCredits: dto.totalCredits ? Number(dto.totalCredits) : reg.totalCredits,
         passPercentage: dto.passPercentage ? Number(dto.passPercentage) : reg.passPercentage,
+        yearEndCreditRulePct: dto.yearEndCreditRulePct !== undefined ? (dto.yearEndCreditRulePct === '' || dto.yearEndCreditRulePct === null ? null : Number(dto.yearEndCreditRulePct)) : (reg as any).yearEndCreditRulePct,
+        maxBacklogsToPromote: dto.maxBacklogsToPromote !== undefined ? (dto.maxBacklogsToPromote === '' || dto.maxBacklogsToPromote === null ? null : Number(dto.maxBacklogsToPromote)) : (reg as any).maxBacklogsToPromote,
+        detainedPolicy: dto.detainedPolicy !== undefined ? dto.detainedPolicy : (reg as any).detainedPolicy,
         description: dto.description !== undefined ? dto.description : reg.description,
         status: dto.status || reg.status,
-      },
+      } as any,
     });
     await this.auditService?.logDiff({
       tenantId,
@@ -1435,52 +1462,8 @@ await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYear
   }
 
   async getTimetableSlots(tenantId: string, query?: { sectionId?: string; cohortId?: string }) {
-    const count = await this.prisma.timetableSlot.count({ where: { tenantId } });
-    if (count === 0) {
-      // Ensure periods exist first
-      await this.getTimetablePeriods(tenantId);
-      const [periods, cohort, section, subject, staff] = await Promise.all([
-        this.prisma.timetablePeriod.findMany({ where: { tenantId }, orderBy: { periodNumber: 'asc' } }),
-        this.prisma.cohort.findFirst({ where: { tenantId } }),
-        this.prisma.section.findFirst({ where: { tenantId } }),
-        this.prisma.subject.findFirst({ where: { tenantId } }),
-        this.prisma.staffProfile.findFirst({ where: { tenantId } }),
-      ]);
-
-      const teachingPeriods = periods.filter((p) => !p.isBreak);
-      if (teachingPeriods.length > 0 && subject) {
-        const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-        const slotsToCreate = [];
-        for (let i = 0; i < days.length; i++) {
-          const day = days[i];
-          const p1 = teachingPeriods[i % teachingPeriods.length];
-          const p2 = teachingPeriods[(i + 2) % teachingPeriods.length];
-          slotsToCreate.push({
-            tenantId,
-            day,
-            periodId: p1.id,
-            cohortId: cohort?.id || null,
-            sectionId: section?.id || null,
-            subjectId: subject.id,
-            staffId: staff?.id || null,
-            room: `Lecture Hall ${101 + i}`,
-          });
-          if (p2 && p2.id !== p1.id) {
-            slotsToCreate.push({
-              tenantId,
-              day,
-              periodId: p2.id,
-              cohortId: cohort?.id || null,
-              sectionId: section?.id || null,
-              subjectId: subject.id,
-              staffId: staff?.id || null,
-              room: `Lab Room ${201 + i}`,
-            });
-          }
-        }
-        await this.prisma.timetableSlot.createMany({ data: slotsToCreate });
-      }
-    }
+    // Ensure periods exist first, without fabricating fake timetable slots or rooms
+    await this.getTimetablePeriods(tenantId);
 
     const where: any = { tenantId };
     if (query?.sectionId) where.sectionId = query.sectionId;
@@ -1491,7 +1474,11 @@ await assertSameTenant(this.prisma, tenantId, [['academicYear', dto.academicYear
       include: {
         period: true,
         subject: true,
-        staff: true,
+        staff: {
+          include: {
+            user: { select: { id: true, name: true, email: true } },
+          },
+        },
         section: true,
         cohort: true,
       },
@@ -2002,6 +1989,27 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         ? Math.max(1, parseInt(String(dto.durationMinutes), 10) || 1)
         : null;
 
+    const normalizeCoCodes = (raw: any): string[] => {
+      if (Array.isArray(raw)) {
+        return Array.from(new Set(raw.map((c) => String(c || '').trim().toUpperCase()).filter(Boolean)));
+      }
+      if (typeof raw === 'string' && raw.trim()) {
+        return Array.from(new Set(raw.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean)));
+      }
+      return [];
+    };
+    const coCodes = normalizeCoCodes(dto.coCodes ?? dto.co_link ?? dto.coLink ?? dto.co_ids);
+    const questionCoMap = Array.isArray(dto.questionCoMap ?? dto.questionCoMapJson)
+      ? (dto.questionCoMap ?? dto.questionCoMapJson)
+          .filter((q: any) => q && q.coCode)
+          .map((q: any, idx: number) => ({
+            label: String(q.label || `Q${idx + 1}`).trim(),
+            coCode: String(q.coCode).trim().toUpperCase(),
+            maxMarks: Number(q.maxMarks || 0) || 0,
+          }))
+      : [];
+    const mergedCoCodes = Array.from(new Set([...coCodes, ...questionCoMap.map((q: any) => q.coCode)]));
+
     const created = await this.prisma.continuousAssessment.create({
       data: {
         tenantId,
@@ -2023,6 +2031,8 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         videoUrl,
         durationMinutes,
         quizConfigJson: quizConfigJson.length > 0 ? (quizConfigJson as any) : undefined,
+        coCodesJson: mergedCoCodes.length > 0 ? (mergedCoCodes as any) : undefined,
+        questionCoMapJson: questionCoMap.length > 0 ? (questionCoMap as any) : undefined,
         resultsPublished: Boolean(dto.resultsPublished),
         status: dto.status || 'ACTIVE',
       },
@@ -2089,6 +2099,35 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
           : existing.durationMinutes
         : null;
 
+    const hasCoPayload =
+      dto.coCodes !== undefined ||
+      dto.coCodesJson !== undefined ||
+      dto.co_link !== undefined ||
+      dto.coLink !== undefined ||
+      dto.co_ids !== undefined;
+    const rawCoInput = dto.coCodes ?? dto.coCodesJson ?? dto.co_link ?? dto.coLink ?? dto.co_ids;
+    const nextCoCodes = hasCoPayload
+      ? Array.isArray(rawCoInput)
+        ? Array.from(new Set(rawCoInput.map((c: any) => String(c || '').trim().toUpperCase()).filter(Boolean)))
+        : typeof rawCoInput === 'string'
+        ? Array.from(new Set(rawCoInput.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean)))
+        : []
+      : undefined;
+
+    const hasQMapPayload = dto.questionCoMap !== undefined || dto.questionCoMapJson !== undefined;
+    const rawQMapInput = dto.questionCoMap ?? dto.questionCoMapJson;
+    const nextQMap = hasQMapPayload
+      ? Array.isArray(rawQMapInput)
+        ? rawQMapInput
+            .filter((q: any) => q && q.coCode)
+            .map((q: any, idx: number) => ({
+              label: String(q.label || `Q${idx + 1}`).trim(),
+              coCode: String(q.coCode).trim().toUpperCase(),
+              maxMarks: Number(q.maxMarks || 0) || 0,
+            }))
+        : []
+      : undefined;
+
     const updated = await this.prisma.continuousAssessment.update({
       where: { id },
       data: {
@@ -2105,6 +2144,8 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         videoUrl: nextVideoUrl,
         durationMinutes: nextDuration,
         quizConfigJson: nextQuizConfig.length > 0 ? (nextQuizConfig as any) : null,
+        coCodesJson: nextCoCodes !== undefined ? (nextCoCodes.length > 0 ? (nextCoCodes as any) : null) : undefined,
+        questionCoMapJson: nextQMap !== undefined ? (nextQMap.length > 0 ? (nextQMap as any) : null) : undefined,
         resultsPublished:
           dto.resultsPublished !== undefined ? Boolean(dto.resultsPublished) : existing.resultsPublished,
         status: dto.status || existing.status,
@@ -2198,6 +2239,8 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
       studentId: string;
       score: number;
       remarks?: string;
+      questionScores?: Record<string, number>;
+      questionScoresJson?: Record<string, number>;
     }>,
     user?: any,
   ) {
@@ -2239,6 +2282,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
       if (!Number.isFinite(scoreVal) || scoreVal < 0 || scoreVal > maxMarks) {
         throw new BadRequestException(`Score must be between 0 and ${maxMarks}.`);
       }
+      const qScores = m.questionScores ?? m.questionScoresJson;
       return this.prisma.continuousAssessmentMark.upsert({
         where: {
           tenantId_assessmentId_studentId: {
@@ -2249,6 +2293,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         },
         update: {
           score: scoreVal,
+          questionScoresJson: qScores && typeof qScores === 'object' ? (qScores as any) : undefined,
           remarks: m.remarks || null,
         },
         create: {
@@ -2256,6 +2301,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
           assessmentId,
           studentId: m.studentId,
           score: scoreVal,
+          questionScoresJson: qScores && typeof qScores === 'object' ? (qScores as any) : undefined,
           remarks: m.remarks || null,
         },
       });

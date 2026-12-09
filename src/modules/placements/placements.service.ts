@@ -1110,23 +1110,48 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
         availableSeats: data.totalSeats,
         startDate: data.startDate ?? null,
         endDate: data.endDate ?? null,
+        applicationDeadline: dto?.applicationDeadline ? new Date(dto.applicationDeadline) : null,
+        eligibleProgramsJson: Array.isArray(dto?.eligiblePrograms) ? dto.eligiblePrograms : undefined,
+        eligibleYear: dto?.eligibleYear ? Number(dto.eligibleYear) : null,
+        minCgpa: dto?.minCgpa !== undefined && dto?.minCgpa !== '' ? Number(dto.minCgpa) : null,
+        maxBacklogs: dto?.maxBacklogs !== undefined && dto?.maxBacklogs !== '' ? Number(dto.maxBacklogs) : 0,
         milestonesJson: null,
         status: data.status || 'Published',
       },
     });
 
-    // Milestones are real records (students submit against them); accept an optional list of titles.
-    const titles: string[] = Array.isArray(dto?.milestones)
-      ? dto.milestones.map((t: any) => String(typeof t === 'string' ? t : t?.title || '').trim()).filter(Boolean)
-      : [];
-    if (titles.length) {
+    // Milestones are real records (students submit against them); weights sum to 100%.
+    const rawMilestones: any[] = Array.isArray(dto?.milestones) ? dto.milestones.slice(0, 20) : [];
+    const cleaned = rawMilestones
+      .map((t: any) => ({
+        title: String(typeof t === 'string' ? t : t?.title || '').trim(),
+        description: typeof t === 'object' ? (t.description || null) : null,
+        dueDate: typeof t === 'object' && t.dueDate ? new Date(t.dueDate) : null,
+        weight: typeof t === 'object' && t.weight !== undefined ? Number(t.weight) : undefined,
+        fileRequired: typeof t === 'object' && t.fileRequired !== undefined ? Boolean(t.fileRequired) : true,
+      }))
+      .filter((m) => m.title.length > 0);
+    if (cleaned.length) {
+      const hasExplicitWeights = cleaned.every((m) => m.weight !== undefined && Number.isFinite(m.weight));
+      if (hasExplicitWeights) {
+        const totalW = cleaned.reduce((s, m) => s + Number(m.weight || 0), 0);
+        if (Math.round(totalW) !== 100) {
+          throw new BadRequestException(`Milestone weights must total 100% (currently ${totalW}%).`);
+        }
+      }
+      const n = cleaned.length;
+      const baseW = Math.floor(100 / n);
+      const remW = 100 - baseW * n;
       await this.prisma.internshipMilestone.createMany({
-        data: titles.slice(0, 20).map((title, idx) => ({
+        data: cleaned.map((m, idx) => ({
           tenantId,
           postingId: created.id,
-          title: title.slice(0, 255),
+          title: m.title.slice(0, 255),
+          description: m.description,
+          dueDate: m.dueDate,
+          fileRequired: m.fileRequired,
           order: idx + 1,
-          weight: Math.round(100 / titles.length),
+          weight: m.weight !== undefined ? m.weight : baseW + (idx === n - 1 ? remW : 0),
         })),
       });
     }
@@ -1201,8 +1226,50 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
     if (!posting) throw new NotFoundException('Internship posting not found.');
     if (posting.status !== 'Published') throw new BadRequestException('This internship is not open for applications.');
     if (posting.availableSeats <= 0) throw new BadRequestException('All seats for this internship are filled.');
-    if (posting.startDate && posting.startDate.getTime() < Date.now() - 24 * 60 * 60 * 1000) {
-      throw new BadRequestException('This internship has already started.');
+    const deadlineDate = posting.applicationDeadline || posting.startDate;
+    if (deadlineDate && new Date(deadlineDate).getTime() < Date.now() - 24 * 60 * 60 * 1000) {
+      throw new BadRequestException('The application deadline for this internship has passed.');
+    }
+
+    // Eligibility enforcement (branch, year, min CGPA, max backlogs)
+    const studentProfile = await this.prisma.studentProfile.findFirst({
+      where: { id: studentId, tenantId },
+      include: { program: { select: { id: true, code: true, name: true } } },
+    });
+    if (studentProfile) {
+      const allowedProgs = Array.isArray(posting.eligibleProgramsJson) ? (posting.eligibleProgramsJson as any[]) : [];
+      if (allowedProgs.length > 0) {
+        const stuProgCode = String(studentProfile.program?.code || '').toUpperCase();
+        const stuProgName = String(studentProfile.program?.name || '').toLowerCase();
+        const stuProgId = String(studentProfile.programId || '');
+        const match = allowedProgs.some((p) => {
+          const val = String(p).trim();
+          return (
+            val === stuProgId ||
+            val.toUpperCase() === stuProgCode ||
+            stuProgName.includes(val.toLowerCase()) ||
+            val.toLowerCase().includes(stuProgName)
+          );
+        });
+        if (!match) {
+          throw new BadRequestException(`This internship is restricted to: ${allowedProgs.join(', ')}.`);
+        }
+      }
+      if (posting.eligibleYear) {
+        const studentYear = Math.ceil(Number(studentProfile.currentSemester || 1) / 2);
+        if (studentYear < posting.eligibleYear) {
+          throw new BadRequestException(`Requires Year ${posting.eligibleYear} or above (currently Year ${studentYear}).`);
+        }
+      }
+      if (posting.minCgpa !== null || posting.maxBacklogs !== null) {
+        const { cgpa, activeBacklogs } = await computeStudentCgpaAndBacklogs(this.prisma, tenantId, studentId);
+        if (posting.minCgpa !== null && cgpa > 0 && cgpa < Number(posting.minCgpa)) {
+          throw new BadRequestException(`CGPA ${cgpa.toFixed(2)} is below required minimum ${Number(posting.minCgpa).toFixed(2)}.`);
+        }
+        if (posting.maxBacklogs !== null && activeBacklogs > Number(posting.maxBacklogs)) {
+          throw new BadRequestException(`Active backlogs (${activeBacklogs}) exceed allowed maximum (${posting.maxBacklogs}).`);
+        }
+      }
     }
 
     if (dto?.resumeFileId) {
@@ -1320,7 +1387,7 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
   async updateInternshipApplication(
     tenantId: string,
     id: string,
-    dto: { status?: string; mentorStaffId?: string | null; remarks?: string },
+    dto: { status?: string; mentorStaffId?: string | null; remarks?: string; rejectionReason?: string; offerLetterFileId?: string },
   ) {
     const app = await this.prisma.internshipApplication.findFirst({
       where: { id, tenantId },
@@ -1345,6 +1412,9 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
       };
       if (!(allowed[app.status] || []).includes(target)) {
         throw new BadRequestException(`An application in "${app.status}" cannot move to "${target}".`);
+      }
+      if (target === 'Rejected' && !String(dto.rejectionReason || dto.remarks || '').trim()) {
+        throw new BadRequestException('A rejection reason is required.');
       }
       if (target === 'Completed') {
         // Completion needs every milestone of the posting reviewed.
@@ -1381,6 +1451,8 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
           ...(target ? { status: target } : {}),
           ...(dto.mentorStaffId !== undefined ? { mentorStaffId: dto.mentorStaffId || null } : {}),
           ...(dto.remarks !== undefined ? { remarks: dto.remarks } : {}),
+          ...(dto.rejectionReason !== undefined ? { rejectionReason: dto.rejectionReason } : target === 'Rejected' && dto.remarks ? { rejectionReason: dto.remarks } : {}),
+          ...(dto.offerLetterFileId !== undefined ? { offerLetterFileId: dto.offerLetterFileId || null } : {}),
         },
       });
       if (claim.count !== 1) throw new BadRequestException('This application was changed by someone else; please refresh.');
@@ -1418,10 +1490,20 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
   }
 
   /** Student accepts or declines an internship they were selected for. */
-  async respondToInternship(tenantId: string, studentId: string, id: string, decision?: string) {
+  async respondToInternship(
+    tenantId: string,
+    studentId: string,
+    id: string,
+    decision?: string,
+    reason?: string,
+    joiningLetterFileId?: string,
+  ) {
     const clean = String(decision || '').trim();
     if (clean !== 'Accepted' && clean !== 'Declined') {
       throw new BadRequestException('Response must be Accepted or Declined.');
+    }
+    if (clean === 'Declined' && !String(reason || '').trim()) {
+      throw new BadRequestException('Please provide a reason for declining the internship offer.');
     }
     const app = await this.prisma.internshipApplication.findFirst({ where: { id, tenantId, studentId } });
     if (!app) throw new NotFoundException('Internship application not found for your account.');
@@ -1429,10 +1511,28 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
     return this.prisma.$transaction(async (tx) => {
       if (clean === 'Declined') {
         await tx.internshipPosting.update({ where: { id: app.postingId }, data: { availableSeats: { increment: 1 } } });
+      } else if (clean === 'Accepted') {
+        // Accepting closes student's other pending/selected applications
+        const others = await tx.internshipApplication.findMany({
+          where: { tenantId, studentId, id: { not: id }, status: { in: ['Applied', 'Selected'] } },
+        });
+        for (const o of others) {
+          if (o.status === 'Selected') {
+            await tx.internshipPosting.update({ where: { id: o.postingId }, data: { availableSeats: { increment: 1 } } });
+          }
+          await tx.internshipApplication.update({
+            where: { id: o.id },
+            data: { status: 'Declined', declineReason: 'Auto-closed upon accepting another internship offer.' },
+          });
+        }
       }
       return tx.internshipApplication.update({
         where: { id },
-        data: { status: clean },
+        data: {
+          status: clean,
+          ...(clean === 'Declined' ? { declineReason: String(reason).trim() } : {}),
+          ...(joiningLetterFileId ? { joiningLetterFileId } : {}),
+        },
         include: { posting: true },
       });
     });
@@ -1442,7 +1542,7 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
     tenantId: string,
     postingId: string,
     user: any,
-    dto: { title: string; description?: string; dueDate?: string; weight?: number; order?: number },
+    dto: { title: string; description?: string; dueDate?: string; weight?: number; order?: number; fileRequired?: boolean },
   ) {
     const posting = await this.prisma.internshipPosting.findFirst({ where: { id: postingId, tenantId } });
     if (!posting) throw new NotFoundException('Internship posting not found.');
@@ -1473,12 +1573,40 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
         dueDate: dto?.dueDate ? new Date(dto.dueDate) : null,
         weight: dto?.weight !== undefined ? Number(dto.weight) : 10,
         order: dto?.order !== undefined ? Number(dto.order) : 1,
+        fileRequired: dto?.fileRequired !== undefined ? Boolean(dto.fileRequired) : true,
       },
     });
   }
 
-  async getMyInternshipWorkspace(tenantId: string, studentId: string) {
-    const activeApp = await this.prisma.internshipApplication.findFirst({
+  async updateInternshipMilestone(tenantId: string, milestoneId: string, user: any, dto: any) {
+    const ms = await this.prisma.internshipMilestone.findFirst({ where: { id: milestoneId, tenantId } });
+    if (!ms) throw new NotFoundException('Internship milestone not found.');
+    return this.prisma.internshipMilestone.update({
+      where: { id: milestoneId },
+      data: {
+        ...(dto?.title ? { title: String(dto.title).trim() } : {}),
+        ...(dto?.description !== undefined ? { description: dto.description || null } : {}),
+        ...(dto?.dueDate !== undefined ? { dueDate: dto.dueDate ? new Date(dto.dueDate) : null } : {}),
+        ...(dto?.weight !== undefined ? { weight: Number(dto.weight) } : {}),
+        ...(dto?.order !== undefined ? { order: Number(dto.order) } : {}),
+        ...(dto?.fileRequired !== undefined ? { fileRequired: Boolean(dto.fileRequired) } : {}),
+      },
+    });
+  }
+
+  async deleteInternshipMilestone(tenantId: string, milestoneId: string, user: any) {
+    const ms = await this.prisma.internshipMilestone.findFirst({ where: { id: milestoneId, tenantId } });
+    if (!ms) throw new NotFoundException('Internship milestone not found.');
+    const subs = await this.prisma.internshipMilestoneSubmission.count({ where: { milestoneId, tenantId } });
+    if (subs > 0) {
+      throw new BadRequestException('Cannot delete a milestone that already has student submissions.');
+    }
+    await this.prisma.internshipMilestone.delete({ where: { id: milestoneId } });
+    return { deleted: true, id: milestoneId };
+  }
+
+  async getMyInternshipWorkspace(tenantId: string, studentId: string, applicationId?: string) {
+    const allApps = await this.prisma.internshipApplication.findMany({
       where: {
         tenantId,
         studentId,
@@ -1503,8 +1631,9 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
       orderBy: { updatedAt: 'desc' },
     });
 
+    const activeApp = (applicationId ? allApps.find((a) => a.id === applicationId) : null) || allApps[0] || null;
     if (!activeApp) {
-      return { active: false, message: 'No active internship', application: null, milestones: [] };
+      return { active: false, message: 'No active internship', application: null, applications: [], milestones: [] };
     }
 
     const subByMilestone = new Map(activeApp.submissions.map((s) => [s.milestoneId, s]));
@@ -1515,9 +1644,25 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
 
     return {
       active: true,
+      applications: allApps.map((a) => ({
+        id: a.id,
+        status: a.status,
+        companyName: a.posting?.companyName || '',
+        roleTitle: a.posting?.roleTitle || '',
+      })),
       application: {
         id: activeApp.id,
         status: activeApp.status,
+        certificateNumber: activeApp.certificateNumber || null,
+        certificateIssuedAt: activeApp.certificateIssuedAt || null,
+        finalReportFileId: activeApp.finalReportFileId || null,
+        finalReportNote: activeApp.finalReportNote || null,
+        weeklyLogsJson: Array.isArray(activeApp.weeklyLogsJson) ? activeApp.weeklyLogsJson : [],
+        reportScore: activeApp.reportScore ?? null,
+        vivaScore: activeApp.vivaScore ?? null,
+        creditsEarned: activeApp.creditsEarned ?? null,
+        offerLetterFileId: activeApp.offerLetterFileId || null,
+        joiningLetterFileId: activeApp.joiningLetterFileId || null,
         posting: activeApp.posting,
         mentor: activeApp.mentor
           ? {
@@ -1554,6 +1699,14 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
     });
     if (!activeApp) {
       throw new ForbiddenException('Accept the internship first; milestones open after you accept.');
+    }
+
+    const cleanNote = String(dto?.note || '').trim();
+    if (!dto?.fileId && !cleanNote) {
+      throw new BadRequestException('Please attach a deliverable file or enter a progress note before submitting.');
+    }
+    if (milestone.fileRequired && !dto?.fileId && !cleanNote) {
+      throw new BadRequestException('Deliverable file is required for this milestone.');
     }
 
     if (dto?.fileId) {
@@ -1594,7 +1747,7 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
     tenantId: string,
     user: any,
     submissionId: string,
-    dto: { score: number; feedback?: string },
+    dto: { score?: number; feedback?: string; decision?: string },
   ) {
     const sub = await this.prisma.internshipMilestoneSubmission.findFirst({
       where: { id: submissionId, tenantId },
@@ -1618,17 +1771,42 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
       }
     }
 
-    const score = Number(dto?.score);
-    if (!Number.isFinite(score) || score < 0 || score > 100) {
+    const decision = String(dto?.decision || 'Approved').trim();
+    const isRevision = decision.toLowerCase().includes('revision');
+    const score = dto?.score !== undefined && dto?.score !== null ? Number(dto.score) : undefined;
+    if (!isRevision && (score === undefined || !Number.isFinite(score) || score < 0 || score > 100)) {
       throw new BadRequestException('Score must be between 0 and 100.');
     }
+    if (isRevision && !String(dto?.feedback || '').trim()) {
+      throw new BadRequestException('Feedback reason is required when requesting a revision.');
+    }
+
+    const activeSupCount = await this.prisma.internshipSupervisorToken.count({
+      where: { tenantId, applicationId: sub.application.id, revokedAt: null, expiresAt: { gt: new Date() } },
+    });
+    const mentorScoreVal = score !== undefined ? Math.round(score) : sub.mentorScore;
+    const mentorStatusVal = isRevision ? 'Revision Requested' : 'Approved';
+    const nextOverallStatus = isRevision
+      ? 'Revision Requested'
+      : activeSupCount === 0 || sub.supervisorStatus === 'Approved'
+      ? 'Reviewed'
+      : 'Submitted';
+    const combinedScore =
+      nextOverallStatus === 'Reviewed'
+        ? sub.supervisorScore !== null && sub.supervisorScore !== undefined && mentorScoreVal !== null && mentorScoreVal !== undefined
+          ? Math.round((Number(mentorScoreVal) + Number(sub.supervisorScore)) / 2)
+          : (mentorScoreVal ?? sub.supervisorScore ?? 0)
+        : mentorScoreVal;
 
     const reviewed = await this.prisma.internshipMilestoneSubmission.update({
       where: { id: submissionId },
       data: {
-        score: Math.round(score),
-        feedback: dto?.feedback || null,
-        status: 'Reviewed',
+        score: combinedScore ?? null,
+        feedback: dto?.feedback || sub.feedback || null,
+        mentorStatus: mentorStatusVal,
+        mentorScore: mentorScoreVal ?? null,
+        mentorFeedback: dto?.feedback || null,
+        status: nextOverallStatus,
         reviewedByStaffId: staff?.id || null,
         reviewedAt: new Date(),
       },
@@ -1720,20 +1898,35 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
 
   async getSupervisorPortal(rawToken: string) {
     const rec = await this.verifySupervisorToken(rawToken);
+    // Strip faculty mentor's scores/feedback so the industry supervisor scores independently
+    const sanitizedSubs = (rec.application.submissions || []).map((s: any) => ({
+      id: s.id,
+      milestoneId: s.milestoneId,
+      milestone: s.milestone,
+      file: s.file,
+      note: s.note,
+      status: s.status,
+      supervisorStatus: s.supervisorStatus,
+      supervisorScore: s.supervisorScore,
+      supervisorFeedback: s.supervisorFeedback,
+      reviewedBySupervisor: s.reviewedBySupervisor,
+      updatedAt: s.updatedAt,
+    }));
     return {
       supervisorName: rec.supervisorName,
       expiresAt: rec.expiresAt,
       student: rec.application.student,
       posting: rec.application.posting,
       milestones: rec.application.posting.milestones,
-      submissions: rec.application.submissions,
+      submissions: sanitizedSubs,
+      finalEval: rec.application.supervisorFinalEvalJson || null,
     };
   }
 
   async scoreMilestoneAsSupervisor(
     rawToken: string,
     submissionId: string,
-    dto: { score: number; feedback?: string },
+    dto: { score?: number; feedback?: string; decision?: string },
   ) {
     const rec = await this.verifySupervisorToken(rawToken);
     const sub = await this.prisma.internshipMilestoneSubmission.findFirst({
@@ -1742,19 +1935,170 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
     if (!sub) {
       throw new ForbiddenException('Submission does not belong to this supervisor token.');
     }
-    const score = Number(dto?.score);
-    if (!Number.isFinite(score) || score < 0 || score > 100) {
+    const decision = String(dto?.decision || 'Approved').trim();
+    const isRevision = decision.toLowerCase().includes('revision');
+    const score = dto?.score !== undefined && dto?.score !== null ? Number(dto.score) : undefined;
+    if (!isRevision && (score === undefined || !Number.isFinite(score) || score < 0 || score > 100)) {
       throw new BadRequestException('Score must be between 0 and 100.');
     }
+    if (isRevision && !String(dto?.feedback || '').trim()) {
+      throw new BadRequestException('Feedback reason is required when requesting a revision.');
+    }
+    const supScoreVal = score !== undefined ? Math.round(score) : sub.supervisorScore;
+    const supStatusVal = isRevision ? 'Revision Requested' : 'Approved';
+    const nextOverallStatus = isRevision
+      ? 'Revision Requested'
+      : sub.mentorStatus === 'Approved'
+      ? 'Reviewed'
+      : 'Submitted';
+    const combinedScore =
+      nextOverallStatus === 'Reviewed'
+        ? sub.mentorScore !== null && sub.mentorScore !== undefined && supScoreVal !== null && supScoreVal !== undefined
+          ? Math.round((Number(sub.mentorScore) + Number(supScoreVal)) / 2)
+          : (supScoreVal ?? sub.mentorScore ?? 0)
+        : supScoreVal;
+
     return this.prisma.internshipMilestoneSubmission.update({
       where: { id: submissionId },
       data: {
-        score,
-        feedback: dto?.feedback || null,
-        status: 'Reviewed',
+        score: combinedScore ?? null,
+        supervisorStatus: supStatusVal,
+        supervisorScore: supScoreVal ?? null,
+        supervisorFeedback: dto?.feedback || null,
+        status: nextOverallStatus,
         reviewedBySupervisor: rec.supervisorName || rec.supervisorEmail || 'Industry Supervisor',
         reviewedAt: new Date(),
       },
     });
+  }
+
+  async submitSupervisorFinalEval(rawToken: string, dto: any) {
+    const rec = await this.verifySupervisorToken(rawToken);
+    const evalPayload = {
+      attendanceRating: Number(dto?.attendanceRating || 0),
+      technicalRating: Number(dto?.technicalRating || 0),
+      teamworkRating: Number(dto?.teamworkRating || 0),
+      communicationRating: Number(dto?.communicationRating || 0),
+      comments: String(dto?.comments || '').trim(),
+      submittedAt: new Date().toISOString(),
+      supervisorName: rec.supervisorName || rec.supervisorEmail || 'Industry Supervisor',
+    };
+    return this.prisma.internshipApplication.update({
+      where: { id: rec.applicationId },
+      data: { supervisorFinalEvalJson: evalPayload as any },
+      select: { id: true, supervisorFinalEvalJson: true },
+    });
+  }
+
+  async addInternshipWeeklyLog(
+    tenantId: string,
+    studentId: string,
+    applicationId: string,
+    dto: { week?: number | string; hours?: number; summary: string; attendancePct?: number },
+  ) {
+    const app = await this.prisma.internshipApplication.findFirst({ where: { id: applicationId, tenantId, studentId } });
+    if (!app) throw new NotFoundException('Internship application not found.');
+    const summary = String(dto?.summary || '').trim();
+    if (!summary) throw new BadRequestException('Weekly log summary is required.');
+    const existingLogs = Array.isArray(app.weeklyLogsJson) ? (app.weeklyLogsJson as any[]) : [];
+    const nextLogs = [
+      ...existingLogs,
+      {
+        week: dto?.week || existingLogs.length + 1,
+        hours: Number(dto?.hours || 40),
+        attendancePct: Number(dto?.attendancePct ?? 100),
+        summary,
+        loggedAt: new Date().toISOString(),
+      },
+    ];
+    return this.prisma.internshipApplication.update({
+      where: { id: applicationId },
+      data: { weeklyLogsJson: nextLogs as any },
+      select: { id: true, weeklyLogsJson: true },
+    });
+  }
+
+  async submitInternshipFinalReport(
+    tenantId: string,
+    studentId: string,
+    applicationId: string,
+    dto: { finalReportFileId?: string; finalReportNote?: string },
+  ) {
+    const app = await this.prisma.internshipApplication.findFirst({ where: { id: applicationId, tenantId, studentId } });
+    if (!app) throw new NotFoundException('Internship application not found.');
+    if (!dto?.finalReportFileId && !String(dto?.finalReportNote || '').trim()) {
+      throw new BadRequestException('Upload your final report file or enter a summary note.');
+    }
+    return this.prisma.internshipApplication.update({
+      where: { id: applicationId },
+      data: {
+        ...(dto?.finalReportFileId ? { finalReportFileId: dto.finalReportFileId } : {}),
+        ...(dto?.finalReportNote ? { finalReportNote: String(dto.finalReportNote).trim() } : {}),
+      },
+    });
+  }
+
+  async gradeFinalInternship(
+    tenantId: string,
+    user: any,
+    applicationId: string,
+    dto: { reportScore?: number; vivaScore?: number; creditsEarned?: number },
+  ) {
+    const app = await this.prisma.internshipApplication.findFirst({ where: { id: applicationId, tenantId } });
+    if (!app) throw new NotFoundException('Internship application not found.');
+    return this.prisma.internshipApplication.update({
+      where: { id: applicationId },
+      data: {
+        ...(dto?.reportScore !== undefined ? { reportScore: Number(dto.reportScore) } : {}),
+        ...(dto?.vivaScore !== undefined ? { vivaScore: Number(dto.vivaScore) } : {}),
+        ...(dto?.creditsEarned !== undefined ? { creditsEarned: Number(dto.creditsEarned) } : {}),
+      },
+    });
+  }
+
+  async completeInternshipWithCertificate(tenantId: string, applicationId: string, dto: { creditsEarned?: number }) {
+    const app = await this.prisma.internshipApplication.findFirst({
+      where: { id: applicationId, tenantId },
+      include: { posting: true, student: true },
+    });
+    if (!app) throw new NotFoundException('Internship application not found.');
+
+    const [milestones, reviewed] = await Promise.all([
+      this.prisma.internshipMilestone.count({ where: { tenantId, postingId: app.postingId } }),
+      this.prisma.internshipMilestoneSubmission.count({
+        where: { tenantId, applicationId: app.id, status: 'Reviewed' },
+      }),
+    ]);
+    if (milestones === 0) throw new BadRequestException('Add milestones to this internship before issuing completion certificate.');
+    if (reviewed < milestones) {
+      throw new BadRequestException(`${milestones - reviewed} milestone(s) are not reviewed yet.`);
+    }
+
+    const certNum = app.certificateNumber || `INT-CERT-${new Date().getUTCFullYear()}-${app.id.slice(0, 6).toUpperCase()}`;
+    const resolvedCredits =
+      dto?.creditsEarned !== undefined && dto?.creditsEarned !== null && String(dto.creditsEarned) !== ''
+        ? Number(dto.creditsEarned)
+        : (app.creditsEarned ?? (app.posting as any)?.credits ?? 4);
+    const updated = await this.prisma.internshipApplication.update({
+      where: { id: applicationId },
+      data: {
+        status: 'Completed',
+        certificateNumber: certNum,
+        certificateIssuedAt: new Date(),
+        creditsEarned: Number.isFinite(resolvedCredits) ? resolvedCredits : 4,
+      },
+      include: { posting: true, student: true, mentor: true },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Placements & Internships',
+      subModule: 'Internship Completion',
+      action: 'UPDATE',
+      recordId: applicationId,
+      recordLabel: `Internship Certified: ${certNum} for ${app.student?.rollNumber || app.studentId}`,
+    });
+
+    return updated;
   }
 }

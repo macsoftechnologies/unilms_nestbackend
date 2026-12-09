@@ -33,6 +33,34 @@ export interface StudentSubjectsResult {
  * If the cohort has no regulationId yet, falls back only when the institution has
  * exactly one active regulation; never guesses among multiple regulations.
  */
+export function parseExemptionIds(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    if (Array.isArray(parsed)) return parsed.map(String);
+    if (Array.isArray((parsed as any)?.subjectIds)) return (parsed as any).subjectIds.map(String);
+  } catch {
+    // Ignore malformed exemption JSON
+  }
+  return [];
+}
+
+export async function getTenantExemptionsMap(prisma: any, tenantId: string): Promise<Map<string, Set<string>>> {
+  const prefix = `student_exemptions_${tenantId}_`;
+  const rows = (await prisma?.platformSetting?.findMany?.({
+    where: { key: { startsWith: prefix } },
+  })) || [];
+  const map = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const studentId = String(row.key || '').slice(prefix.length);
+    const ids = parseExemptionIds(row.value);
+    if (studentId && ids.length > 0) {
+      map.set(studentId, new Set(ids));
+    }
+  }
+  return map;
+}
+
 export async function getStudentCurrentSubjects(
   prisma: Pick<PrismaClient, 'studentProfile' | 'regulation' | 'subject'>,
   tenantId: string,
@@ -104,5 +132,17 @@ export async function getStudentCurrentSubjects(
     orderBy: { code: 'asc' },
   });
 
-  return { student, subjects, regulationId, setupIssue: null };
+  let filteredSubjects = subjects;
+  const exemptionSetting = await (prisma as any).platformSetting?.findUnique({
+    where: { key: `student_exemptions_${tenantId}_${studentId}` },
+  });
+  if (exemptionSetting?.value !== undefined && exemptionSetting?.value !== null) {
+    const exemptIds = parseExemptionIds(exemptionSetting.value);
+    if (exemptIds.length > 0) {
+      const exemptSet = new Set(exemptIds);
+      filteredSubjects = subjects.filter((s) => !exemptSet.has(s.id));
+    }
+  }
+
+  return { student, subjects: filteredSubjects, regulationId, setupIssue: null };
 }

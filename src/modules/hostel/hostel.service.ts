@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
+import { generateTenantInvoiceNumber } from '../../common/helpers/invoice-number.helper';
 
 @Injectable()
 export class HostelService {
@@ -227,16 +228,41 @@ export class HostelService {
     });
   }
 
+  private assertHostelGenderMatch(studentGender?: string | null, hostelType?: string | null, hostelName?: string | null) {
+    const g = String(studentGender || '').trim().toUpperCase();
+    const h = `${String(hostelType || '')} ${String(hostelName || '')}`.trim().toUpperCase();
+    if (!g || !h) return;
+    const isFemale = g === 'FEMALE' || g === 'F' || g.includes('GIRL') || g.includes('WOMAN');
+    const isMale = !isFemale && (g === 'MALE' || g === 'M' || g.includes('BOY') || g.includes('MAN'));
+    const isBoysHostel = /\b(BOYS|MEN|MENS|MALE)\b/.test(h) && !/\b(GIRLS|WOMEN|FEMALE|CO-ED|COED)\b/.test(h);
+    const isGirlsHostel = /\b(GIRLS|WOMEN|WOMENS|FEMALE|LADIES)\b/.test(h) && !/\b(CO-ED|COED)\b/.test(h);
+
+    if (isFemale && isBoysHostel) {
+      throw new BadRequestException(`Gender mismatch: Female students cannot be allotted to "${hostelName || 'Boys Hostel'}".`);
+    }
+    if (isMale && isGirlsHostel) {
+      throw new BadRequestException(`Gender mismatch: Male students cannot be allotted to "${hostelName || 'Girls Hostel'}".`);
+    }
+  }
+
   async createAllocation(tenantId: string, dto: any) {
     const studentId = dto.studentId || dto.student_id;
     const roomId = dto.roomId || dto.room_id;
 
-    const room = await this.prisma.hostelRoom.findFirst({
-      where: { id: roomId, tenantId },
-    });
+    const [room, targetStudent] = await Promise.all([
+      this.prisma.hostelRoom.findFirst({
+        where: { id: roomId, tenantId },
+        include: { hostel: { select: { id: true, name: true, type: true } } },
+      }),
+      this.prisma.studentProfile.findFirst({
+        where: { id: studentId, tenantId },
+        select: { id: true, gender: true, currentSemester: true },
+      }),
+    ]);
     if (!room) {
       throw new NotFoundException('Hostel room not found in this institution.');
     }
+    this.assertHostelGenderMatch(targetStudent?.gender, room.hostel?.type, room.hostel?.name);
 
     const activeTransport = await this.prisma.transportSubscription.findFirst({
       where: { tenantId, studentId, status: { equals: 'Active', mode: 'insensitive' } },
@@ -286,14 +312,7 @@ export class HostelService {
     const fee = Number(room.monthlyFee ?? 0);
     let invoice: any = null;
     if (fee > 0) {
-      const invSeqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`
-        SELECT nextval('invoice_number_seq')::bigint AS seq
-      `;
-      const invRawSeq = invSeqRows?.[0]?.seq;
-      if (!invRawSeq) {
-        throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
-      }
-      const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+      const invNum = await generateTenantInvoiceNumber(this.prisma, tenantId);
       const [activeYear, studentRow] = await Promise.all([
         getActiveAcademicYear(this.prisma, tenantId, true),
         this.prisma.studentProfile.findFirst({
@@ -630,13 +649,20 @@ export class HostelService {
           throw new BadRequestException('Please select a hostel room to allot.');
         }
 
-        const room = await tx.hostelRoom.findFirst({
-          where: { id: targetRoomId, tenantId },
-          include: { hostel: { select: { id: true, name: true } } },
-        });
+        const [room, reqStudent] = await Promise.all([
+          tx.hostelRoom.findFirst({
+            where: { id: targetRoomId, tenantId },
+            include: { hostel: { select: { id: true, name: true, type: true } } },
+          }),
+          tx.studentProfile.findFirst({
+            where: { id: req.studentId, tenantId },
+            select: { id: true, gender: true },
+          }),
+        ]);
         if (!room) {
           throw new NotFoundException('Selected hostel room not found.');
         }
+        this.assertHostelGenderMatch(reqStudent?.gender, room.hostel?.type, room.hostel?.name);
 
         const seatRes = await tx.$executeRaw`
           UPDATE "hostel_rooms"
@@ -691,14 +717,7 @@ export class HostelService {
 
         const fee = Number(room.monthlyFee ?? 0);
         if (fee > 0) {
-          const invSeqRows = await tx.$queryRaw<Array<{ seq: bigint }>>`
-            SELECT nextval('invoice_number_seq')::bigint AS seq
-          `;
-          const invRawSeq = invSeqRows?.[0]?.seq;
-          if (!invRawSeq) {
-            throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
-          }
-          const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+          const invNum = await generateTenantInvoiceNumber(tx, tenantId);
           const [activeYear, studentRow] = await Promise.all([
             getActiveAcademicYear(tx, tenantId, true),
             tx.studentProfile.findFirst({

@@ -109,8 +109,13 @@ export class FacultyService {
       allocations.filter((a) => a.isClassTeacher && a.sectionId).map((a) => a.sectionId as string),
     );
     if (userId) {
+      const candidateKeys = [
+        `user_class_teacher:${userId}`,
+        `${tenantId}:user_class_teacher:${userId}`,
+        ...(staff?.id ? [`user_class_teacher:${staff.id}`] : []),
+      ];
       const setting = await this.prisma.platformSetting.findFirst({
-        where: { key: `user_class_teacher:${userId}` },
+        where: { key: { in: candidateKeys } },
         select: { value: true },
       });
       if (setting?.value) {
@@ -127,9 +132,15 @@ export class FacultyService {
             include: { cohort: { select: { name: true } } },
           });
           for (const sec of sections) {
-            const fullLabel = `${sec.cohort?.name || ''} • ${sec.name}`.trim().toLowerCase();
+            const cohortName = String(sec.cohort?.name || '').trim().toLowerCase();
+            const fullLabel = `${cohortName} • ${sec.name}`.trim().toLowerCase();
             const secName = String(sec.name || '').trim().toLowerCase();
-            if (labels.includes(fullLabel) || labels.includes(secName)) {
+            const matches = labels.some((l) =>
+              l === fullLabel ||
+              l === secName ||
+              (cohortName && l.includes(cohortName) && l.includes(secName)),
+            );
+            if (matches) {
               classTeacherSectionSet.add(sec.id);
             }
           }
@@ -459,12 +470,28 @@ export class FacultyService {
       : [];
     const sessionsByAlloc = new Map(sessionCounts.map((s: any) => [s.allocationId, s._count._all]));
 
+    const sectionIds = Array.from(new Set(allocations.map((a) => a.sectionId).filter(Boolean) as string[]));
+    const stuCounts = sectionIds.length
+      ? await this.prisma.studentProfile.groupBy({
+          by: ['sectionId'],
+          where: { tenantId, sectionId: { in: sectionIds } },
+          _count: { _all: true },
+        })
+      : [];
+    const stuCountBySection = new Map(stuCounts.map((s: any) => [s.sectionId, s._count._all]));
+
     return allocations.map((a) => {
       const mine = plans.filter((p) => p.staffId === a.staffId && p.subjectId === a.subjectId);
       const planned = mine.reduce((sum, p) => sum + (p.plannedSessions || 0), 0);
       const completed = mine.reduce((sum, p) => sum + (p.completedSessions || 0), 0);
       return {
         ...a,
+        section: a.section
+          ? {
+              ...a.section,
+              _count: { students: stuCountBySection.get(a.sectionId) ?? a.section.currentEnrolled ?? 0 },
+            }
+          : a.section,
         sessionsTaken: sessionsByAlloc.get(a.id) || 0,
         plannedSessions: planned,
         completedSessions: completed,
@@ -1081,6 +1108,23 @@ export class FacultyService {
       throw new BadRequestException('Weightage must be between 0 and 100.');
     }
 
+    const rawCos = data.coCodes ?? data.co_link ?? data.coLink ?? data.co_ids;
+    const coCodes: string[] = Array.isArray(rawCos)
+      ? Array.from(new Set(rawCos.map((c: any) => String(c || '').trim().toUpperCase()).filter(Boolean)))
+      : typeof rawCos === 'string' && rawCos.trim()
+      ? Array.from(new Set(rawCos.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean)))
+      : [];
+    const questionCoMap = Array.isArray(data.questionCoMap ?? data.questionCoMapJson)
+      ? (data.questionCoMap ?? data.questionCoMapJson)
+          .filter((q: any) => q && q.coCode)
+          .map((q: any, idx: number) => ({
+            label: String(q.label || `Q${idx + 1}`).trim(),
+            coCode: String(q.coCode).trim().toUpperCase(),
+            maxMarks: Number(q.maxMarks || 0) || 0,
+          }))
+      : [];
+    const mergedCoCodes = Array.from(new Set([...coCodes, ...questionCoMap.map((q: any) => q.coCode)]));
+
     const created = await this.prisma.continuousAssessment.create({
       data: {
         tenantId,
@@ -1094,6 +1138,8 @@ export class FacultyService {
         examType: data.examType || (kind === 'ASSIGNMENT' ? 'Assignment' : 'Internal Assessment'),
         maxMarks,
         weightage,
+        coCodesJson: mergedCoCodes.length > 0 ? (mergedCoCodes as any) : undefined,
+        questionCoMapJson: questionCoMap.length > 0 ? (questionCoMap as any) : undefined,
         assessmentDate: data.assessmentDate ? new Date(data.assessmentDate) : new Date(),
         status: data.status || 'ACTIVE',
       },
@@ -1182,6 +1228,7 @@ export class FacultyService {
       if (!Number.isFinite(scoreVal) || scoreVal < 0 || scoreVal > maxMarks) {
         throw new BadRequestException(`Score must be between 0 and ${maxMarks}.`);
       }
+      const qScores = m.questionScores ?? m.questionScoresJson;
       return this.prisma.continuousAssessmentMark.upsert({
         where: {
           tenantId_assessmentId_studentId: {
@@ -1195,10 +1242,12 @@ export class FacultyService {
           assessmentId,
           studentId: m.studentId,
           score: scoreVal,
+          questionScoresJson: qScores && typeof qScores === 'object' ? (qScores as any) : undefined,
           remarks: m.remarks || null,
         },
         update: {
           score: scoreVal,
+          questionScoresJson: qScores && typeof qScores === 'object' ? (qScores as any) : undefined,
           remarks: m.remarks || null,
         },
       });
@@ -1469,7 +1518,10 @@ export class FacultyService {
     allowedSectionIds?: string[],
     sectionId?: string,
   ) {
-    const whereStudent: any = { tenantId };
+    const whereStudent: any = {
+      tenantId,
+      status: { notIn: ['Detained', 'Discontinued', 'Graduated', 'detained', 'discontinued', 'graduated'] },
+    };
     const andClauses: any[] = [];
 
     if (restrictToAllowed) {
@@ -1516,12 +1568,21 @@ export class FacultyService {
       this.getAcademicRules(tenantId),
     ]);
     const threshold = rules.attendanceThresholdPct;
-    const attMap = await getAttendanceForStudents(
-      this.prisma,
-      tenantId,
-      students.map((s) => s.id),
-      { allowNoActiveYear: true },
-    );
+    const [attMap, parentLinks] = await Promise.all([
+      getAttendanceForStudents(
+        this.prisma,
+        tenantId,
+        students.map((s) => s.id),
+        { allowNoActiveYear: true },
+      ),
+      students.length > 0
+        ? this.prisma.parentProfile.findMany({
+            where: { tenantId, studentId: { in: students.map((s) => s.id) } },
+            select: { studentId: true },
+          })
+        : Promise.resolve([]),
+    ]);
+    const parentStudentSet = new Set(parentLinks.map((p) => p.studentId));
 
     return students.map((s) => {
       const att = attMap.get(s.id);
@@ -1543,11 +1604,13 @@ export class FacultyService {
         email: s.email,
         cohort_name: s.cohort?.name || '',
         section_name: s.section?.name || '',
+        section_id: s.sectionId || null,
         attendance_pct: attendancePct,
         present: presentAtt,
         total: totalAtt,
         threshold_pct: threshold,
         isDefaulter: Boolean(att?.overall.shortage),
+        hasParent: parentStudentSet.has(s.id),
         setupIssue: att?.setupIssue || null,
         scores,
       };
@@ -2008,10 +2071,10 @@ export class FacultyService {
       designation: p.designation,
       department: p.department?.name || 'Computer Science & Engineering',
       departmentId: p.departmentId,
-      qualification: p.qualification || 'M.Tech / Ph.D.',
+      qualification: p.qualification || '—',
       experienceYears: p.experienceYears,
       status: p.status === 'active' ? 'Active' : 'On Leave',
-      allocatedCourses: p.facultySubjectAllocations.map((a) => a.subject.code),
+      allocatedCourses: Array.from(new Set(p.facultySubjectAllocations.map((a) => a.subject.code))),
       joiningDate: p.joiningDate ? p.joiningDate.toISOString().split('T')[0] : '2023-08-01',
     }));
   }
@@ -2148,8 +2211,13 @@ export class FacultyService {
 
     // Also resolve PlatformSetting `user_class_teacher:<userId>` (e.g. ["A • A"] or section name)
     if (userId) {
+      const candidateKeys = [
+        `user_class_teacher:${userId}`,
+        `${tenantId}:user_class_teacher:${userId}`,
+        ...(staff?.id ? [`user_class_teacher:${staff.id}`] : []),
+      ];
       const setting = await this.prisma.platformSetting.findFirst({
-        where: { key: `user_class_teacher:${userId}` },
+        where: { key: { in: candidateKeys } },
         select: { value: true },
       });
       if (setting?.value) {

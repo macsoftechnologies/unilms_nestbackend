@@ -76,6 +76,22 @@ export class StudentsController {
     return this.studentsService.getSelfServiceSummary(tenantId, effectiveStudentId);
   }
 
+  @Get('promotion-preview')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Preview semester promotion eligibility, attendance, condonations and backlogs' })
+  async getPromotionPreview(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('cohortIds') cohortIds?: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const ids = String(cohortIds || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return this.studentsService.getPromotionPreview(tenantId, ids);
+  }
+
   @Get('portal/digital-id')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'Get verified student digital ID card dossier' })
@@ -106,6 +122,9 @@ export class StudentsController {
     if (role === 'STUDENT' || role === 'PARENT') {
       const effectiveStudentId = await this.resolveStudentId(tenantId, user, studentId);
       return this.studentsService.getCertificateRequests(tenantId, effectiveStudentId);
+    }
+    if (role === 'FACULTY' && !user?.actingAsAdmin && !user?.isOrgAdmin) {
+      throw new ForbiddenException('This register belongs to the student services desk.');
     }
     return this.studentsService.getCertificateRequests(tenantId, studentId, {
       programId,
@@ -386,6 +405,7 @@ export class StudentsController {
   }
 
   @Get(':id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'Get full 360-degree student profile' })
   async getStudentById(
     @CurrentTenant() tenant: Tenant,
@@ -438,7 +458,33 @@ export class StudentsController {
     @Body() dto: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.studentsService.bulkPromote(tenantId, dto);
+    return this.studentsService.bulkPromote(tenantId, dto, user);
+  }
+
+  @Get(':id/readmit-preview')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Preview junior batches and regulation subject differences for re-admitting a detained student' })
+  async getReadmitPreview(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Query('targetCohortId') targetCohortId?: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.studentsService.getReadmitPreview(tenantId, id, targetCohortId);
+  }
+
+  @Post(':id/readmit')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Re-admit a detained student into a junior batch while preserving roll number and recording history' })
+  async readmitStudent(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.studentsService.readmitStudent(tenantId, id, dto, user);
   }
 
   @Get('me/assignments')

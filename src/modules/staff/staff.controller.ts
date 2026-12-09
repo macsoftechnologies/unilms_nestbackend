@@ -37,7 +37,18 @@ export class StaffController {
   @ApiOperation({ summary: 'List staff members with search, department & status filters' })
   async getStaff(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.staffService.findAll(tenantId, query);
+    const result: any = await this.staffService.findAll(tenantId, query);
+    const role = String(user?.baseRole || user?.role || '').toUpperCase();
+    if (role !== 'FACULTY' || user?.actingAsAdmin || user?.isOrgAdmin) return result;
+    // Teachers (e.g. an HOD picking staff) see the directory, not salary, PAN or bank details.
+    const strip = (row: any) => {
+      if (!row || typeof row !== 'object') return row;
+      const { panNumber, bankAccount, bankIfsc, basicSalary, ...rest } = row;
+      return rest;
+    };
+    if (Array.isArray(result)) return result.map(strip);
+    if (result && Array.isArray(result.data)) return { ...result, data: result.data.map(strip) };
+    return result;
   }
 
   @Post()

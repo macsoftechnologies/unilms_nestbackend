@@ -103,7 +103,11 @@ export class CbtService {
   private async studentCohortId(tenantId: string, studentId?: string | null) {
     if (!studentId) return null;
     const st = await this.prisma.studentProfile.findFirst({
-      where: { id: studentId, tenantId },
+      where: {
+        id: studentId,
+        tenantId,
+        status: { notIn: ['Detained', 'Discontinued', 'Graduated', 'detained', 'discontinued', 'graduated'] },
+      },
       select: { cohortId: true },
     });
     return st?.cohortId ?? null;

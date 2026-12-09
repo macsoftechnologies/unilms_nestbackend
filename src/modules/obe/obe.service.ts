@@ -193,6 +193,8 @@ export class ObeService {
     code: string;
     description: string;
     bloomLevel?: string;
+    targetPercent?: number;
+    targetPercentage?: number;
   }, user?: any) {
     if (!dto.subjectId || !dto.code || !dto.description) {
       throw new BadRequestException('Subject, CO code, and description are required.');
@@ -201,8 +203,14 @@ export class ObeService {
     if (scope && !scope.subjectIds.includes(dto.subjectId)) {
       throw new ForbiddenException('You can only define Course Outcomes for your assigned subjects.');
     }
-// Linked records must belong to this institution.
-await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subject']]);
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subject']]);
+
+    const rawTarget = dto.targetPercentage ?? dto.targetPercent;
+    const targetPercentage =
+      rawTarget !== undefined && rawTarget !== null && String(rawTarget) !== ''
+        ? Math.max(1, Math.min(100, Number(rawTarget) || 60))
+        : 60.0;
 
     const created = await this.prisma.courseOutcome.create({
       data: {
@@ -211,6 +219,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
         code: dto.code.toUpperCase().trim(),
         description: dto.description.trim(),
         bloomLevel: dto.bloomLevel || 'Understand',
+        targetPercentage,
       },
       include: { subject: true },
     });
@@ -223,6 +232,69 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
       recordLabel: `${created.code} (${created.subject?.code || dto.subjectId})`,
     });
     return created;
+  }
+
+  async updateCo(tenantId: string, id: string, dto: {
+    code?: string;
+    description?: string;
+    bloomLevel?: string;
+    targetPercent?: number;
+    targetPercentage?: number;
+  }, user?: any) {
+    const existing = await this.prisma.courseOutcome.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('Course outcome not found in this institution.');
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && !scope.subjectIds.includes(existing.subjectId)) {
+      throw new ForbiddenException('You can only update Course Outcomes for your assigned subjects.');
+    }
+    const rawTarget = dto.targetPercentage ?? dto.targetPercent;
+    const targetPercentage =
+      rawTarget !== undefined && rawTarget !== null && String(rawTarget) !== ''
+        ? Math.max(1, Math.min(100, Number(rawTarget) || 60))
+        : undefined;
+
+    const updated = await this.prisma.courseOutcome.update({
+      where: { id },
+      data: {
+        code: dto.code ? dto.code.toUpperCase().trim() : undefined,
+        description: dto.description ? dto.description.trim() : undefined,
+        bloomLevel: dto.bloomLevel ? dto.bloomLevel.trim() : undefined,
+        targetPercentage,
+      },
+      include: { subject: true },
+    });
+    await this.auditService?.logDiff({
+      tenantId,
+      module: 'OBE',
+      subModule: 'Course Outcomes',
+      action: 'UPDATE',
+      recordId: id,
+      recordLabel: `${updated.code} (${updated.subject?.code || ''})`,
+      before: existing,
+      after: updated,
+      fields: ['code', 'description', 'bloomLevel', 'targetPercentage'],
+    });
+    return updated;
+  }
+
+  async deleteCo(tenantId: string, id: string, user?: any) {
+    const existing = await this.prisma.courseOutcome.findFirst({ where: { id, tenantId } });
+    if (!existing) throw new NotFoundException('Course outcome not found in this institution.');
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && !scope.subjectIds.includes(existing.subjectId)) {
+      throw new ForbiddenException('You can only delete Course Outcomes for your assigned subjects.');
+    }
+    await this.prisma.courseOutcome.delete({ where: { id } });
+    await this.auditService?.log({
+      tenantId,
+      module: 'OBE',
+      subModule: 'Course Outcomes',
+      action: 'DELETE',
+      recordId: id,
+      recordLabel: `Course Outcome deleted: ${existing.code}`,
+      oldValue: existing.description,
+    });
+    return { success: true, message: `Course outcome ${existing.code} deleted successfully.` };
   }
 
   async seedStandardPosForProgram(tenantId: string, programId: string, force: boolean = false, user?: any) {
@@ -447,6 +519,10 @@ await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Progr
       include: { department: true },
     });
 
+    const pos = subject?.programId
+      ? await this.findPos(tenantId, subject.programId, user)
+      : await this.findPos(tenantId, undefined, user);
+
     const mappings: Record<string, Record<string, string>> = {};
     let hasMappings = false;
     for (const co of cos) {
@@ -460,7 +536,7 @@ await assertSameTenant(this.prisma, tenantId, [['program', dto.programId, 'Progr
       }
     }
 
-    return { subject, cos, mappings, approvalStatus: hasMappings ? 'Saved' : 'Draft' };
+    return { subject, cos, pos, mappings, approvalStatus: hasMappings ? 'Saved' : 'Draft' };
   }
 
   async saveCoPoMapping(tenantId: string, dto: {
@@ -586,94 +662,275 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
     return saved;
   }
 
+  private async getObeTargets(tenantId: string) {
+    const defaults = {
+      cie: { target_percentage: 60, level_1: 50, level_2: 65, level_3: 80 },
+      see: { target_percentage: 50, level_1: 50, level_2: 60, level_3: 75 },
+      weights: { direct_weight: 80, indirect_weight: 20, cie_weight: 40, see_weight: 60 },
+    };
+    const row = await this.prisma.platformSetting.findUnique({
+      where: { key: `${tenantId}:obe_attainment_targets` },
+    });
+    const rawVal = row?.value as any;
+    const val = rawVal?.value && typeof rawVal.value === 'object' ? rawVal.value : rawVal;
+    if (!val || typeof val !== 'object') return defaults;
+    return {
+      cie: { ...defaults.cie, ...(val.cie || {}) },
+      see: { ...defaults.see, ...(val.see || {}) },
+      weights: { ...defaults.weights, ...(val.weights || {}) },
+    };
+  }
+
+  private pctMeetingTarget(
+    scores: Array<{ obtained: number; max: number }>,
+    targetPct: number,
+  ): { count: number; pctStudents: number } | null {
+    const valid = scores.filter((s) => Number(s.max) > 0);
+    if (valid.length === 0) return null;
+    const met = valid.filter((s) => (Number(s.obtained) / Number(s.max)) * 100 >= targetPct).length;
+    return { count: valid.length, pctStudents: (met / valid.length) * 100 };
+  }
+
+  private toNbaLevel(pctStudents: number, thresh: { level_1: number; level_2: number; level_3: number }): number {
+    const l1 = Number(thresh.level_1 ?? 50);
+    const l2 = Number(thresh.level_2 ?? 65);
+    const l3 = Number(thresh.level_3 ?? 80);
+    if (pctStudents >= l3) return 3;
+    if (pctStudents >= l2) return 2;
+    if (pctStudents >= l1) return 1;
+    return 0;
+  }
+
+  private async computeSubjectAttainment(
+    tenantId: string,
+    subjectId: string,
+    targets: Awaited<ReturnType<ObeService['getObeTargets']>>,
+    academicYear?: string,
+  ) {
+    const [cos, assessments, examMarks] = await Promise.all([
+      this.prisma.courseOutcome.findMany({
+        where: { tenantId, subjectId },
+        orderBy: { code: 'asc' },
+        include: { mappings: { include: { programOutcome: true } } },
+      }),
+      this.prisma.continuousAssessment.findMany({
+        where: { tenantId, subjectId },
+        include: {
+          marks: { select: { studentId: true, score: true, questionScoresJson: true } },
+          submissions: {
+            where: { score: { not: null } },
+            select: { studentId: true, score: true },
+          },
+        },
+      }),
+      this.prisma.examMark.findMany({
+        where: {
+          tenantId,
+          schedule: {
+            subjectId,
+            ...(academicYear ? { exam: { academicYear } } : {}),
+          },
+        },
+        select: { marksObtained: true, maxMarks: true, isAbsent: true },
+      }),
+    ]);
+
+    const seeScores = examMarks
+      .filter((m) => !m.isAbsent && Number(m.maxMarks || 0) > 0)
+      .map((m) => ({ obtained: Number(m.marksObtained || 0), max: Number(m.maxMarks || 0) }));
+    const seeMeeting = this.pctMeetingTarget(seeScores, Number(targets.see.target_percentage ?? 50));
+    const seeInfo = seeMeeting
+      ? {
+          pctStudents: Number(seeMeeting.pctStudents.toFixed(1)),
+          level: this.toNbaLevel(seeMeeting.pctStudents, targets.see),
+        }
+      : null;
+
+    const cieWeight = Number(targets.weights.cie_weight ?? 40);
+    const seeWeight = Number(targets.weights.see_weight ?? 60);
+    const splitTotal = cieWeight + seeWeight > 0 ? cieWeight + seeWeight : 100;
+
+    const coAttainments = cos.map((co) => {
+      const coCode = co.code.toUpperCase().trim();
+      const coTarget = Number(co.targetPercentage || targets.cie.target_percentage || 60);
+
+      const cieResults: Array<{ pctStudents: number; level: number }> = [];
+      let mappedAssessmentsCount = 0;
+
+      for (const assess of assessments) {
+        const coList = Array.isArray(assess.coCodesJson)
+          ? (assess.coCodesJson as any[]).map((c) => String(c).toUpperCase().trim())
+          : [];
+        const qMap = Array.isArray(assess.questionCoMapJson) ? (assess.questionCoMapJson as any[]) : [];
+        const matchingParts = qMap.filter((q) => String(q?.coCode || '').toUpperCase().trim() === coCode);
+
+        const isMapped = coList.includes(coCode) || matchingParts.length > 0;
+        if (!isMapped) continue;
+        mappedAssessmentsCount += 1;
+
+        const studentScores = new Map<string, { obtained: number; max: number }>();
+        const assessMax = Number(assess.maxMarks || 0);
+
+        for (const m of assess.marks || []) {
+          if (matchingParts.length > 0 && m.questionScoresJson && typeof m.questionScoresJson === 'object') {
+            const qScores = m.questionScoresJson as Record<string, any>;
+            let partObtained = 0;
+            let partMax = 0;
+            let foundPart = false;
+            for (const part of matchingParts) {
+              const label = String(part.label || '');
+              const pMax = Number(part.maxMarks || 0);
+              if (label && qScores[label] !== undefined && qScores[label] !== null && pMax > 0) {
+                partObtained += Number(qScores[label] || 0);
+                partMax += pMax;
+                foundPart = true;
+              }
+            }
+            if (foundPart && partMax > 0) {
+              studentScores.set(m.studentId, { obtained: partObtained, max: partMax });
+              continue;
+            }
+          }
+          if (assessMax > 0) {
+            studentScores.set(m.studentId, { obtained: Number(m.score || 0), max: assessMax });
+          }
+        }
+
+        for (const sub of assess.submissions || []) {
+          if (!studentScores.has(sub.studentId) && sub.score !== null && assessMax > 0) {
+            studentScores.set(sub.studentId, { obtained: Number(sub.score || 0), max: assessMax });
+          }
+        }
+
+        const res = this.pctMeetingTarget(Array.from(studentScores.values()), coTarget);
+        if (res) {
+          cieResults.push({
+            pctStudents: res.pctStudents,
+            level: this.toNbaLevel(res.pctStudents, targets.cie),
+          });
+        }
+      }
+
+      if (cieResults.length === 0) {
+        return {
+          coId: co.id,
+          code: co.code,
+          description: co.description,
+          bloomLevel: co.bloomLevel,
+          target: coTarget,
+          ciePct: null,
+          cieLevel: null,
+          seePct: seeInfo?.pctStudents ?? null,
+          seeLevel: seeInfo?.level ?? null,
+          directAttainment: null,
+          level: null,
+          mappedAssessmentsCount,
+          status: 'NOT_ASSESSED',
+          mappedPos: co.mappings.map((m) => ({
+            poId: m.poId,
+            poCode: m.programOutcome.code,
+            correlation: m.correlationLevel,
+          })),
+        };
+      }
+
+      const ciePct = cieResults.reduce((a, b) => a + b.pctStudents, 0) / cieResults.length;
+      const cieLevel = cieResults.reduce((a, b) => a + b.level, 0) / cieResults.length;
+
+      const directPct = seeInfo
+        ? (cieWeight * ciePct + seeWeight * seeInfo.pctStudents) / splitTotal
+        : ciePct;
+      const directLevel = seeInfo
+        ? (cieWeight * cieLevel + seeWeight * seeInfo.level) / splitTotal
+        : cieLevel;
+
+      const roundedPct = Number(directPct.toFixed(1));
+      const roundedLevel = Number(directLevel.toFixed(2));
+
+      return {
+        coId: co.id,
+        code: co.code,
+        description: co.description,
+        bloomLevel: co.bloomLevel,
+        target: coTarget,
+        ciePct: Number(ciePct.toFixed(1)),
+        cieLevel: Number(cieLevel.toFixed(2)),
+        seePct: seeInfo?.pctStudents ?? null,
+        seeLevel: seeInfo?.level ?? null,
+        directAttainment: roundedPct,
+        level: roundedLevel,
+        mappedAssessmentsCount,
+        status: roundedLevel >= 1.5 || roundedPct >= coTarget ? 'ATTAINED' : 'NOT_ATTAINED',
+        mappedPos: co.mappings.map((m) => ({
+          poId: m.poId,
+          poCode: m.programOutcome.code,
+          correlation: m.correlationLevel,
+        })),
+      };
+    });
+
+    const assessedCos = coAttainments.filter((c) => c.level !== null && c.directAttainment !== null);
+    const overallAttainment =
+      assessedCos.length > 0
+        ? Number((assessedCos.reduce((sum, c) => sum + Number(c.directAttainment || 0), 0) / assessedCos.length).toFixed(1))
+        : 0;
+
+    return { coAttainments, assessedCos, overallAttainment, seeInfo };
+  }
+
   async calculateAttainmentReport(tenantId: string, subjectId: string, academicYear?: string, user?: any) {
     const resolvedYear = academicYear || (await getActiveAcademicYear(this.prisma, tenantId, false))!.name;
     const scope = await this.getFacultyObeScope(tenantId, user);
     if (scope && !scope.subjectIds.includes(subjectId)) {
       throw new ForbiddenException('You can only view attainment reports for your assigned subjects.');
     }
-    const cos = await this.prisma.courseOutcome.findMany({
-      where: { tenantId, subjectId },
-      orderBy: { code: 'asc' },
-      include: {
-        mappings: { include: { programOutcome: true } },
-      },
-    });
 
-    // Compute real attainment % from both Exam Marks and CIE Assessment Marks
-    const [examMarks, cieMarks] = await Promise.all([
-      this.prisma.examMark.findMany({
-        where: { tenantId, schedule: { subjectId } },
-        select: { marksObtained: true, maxMarks: true },
-      }),
-      this.prisma.continuousAssessmentMark.findMany({
-        where: { tenantId, assessment: { subjectId } },
-        select: { score: true, assessment: { select: { maxMarks: true } } },
-      }),
-    ]);
+    const targets = await this.getObeTargets(tenantId);
+    const { coAttainments, assessedCos, overallAttainment } = await this.computeSubjectAttainment(
+      tenantId,
+      subjectId,
+      targets,
+      resolvedYear,
+    );
 
-    let totalObtained = 0;
-    let totalMax = 0;
-    for (const m of examMarks) {
-      totalObtained += Number(m.marksObtained || 0);
-      totalMax += Number(m.maxMarks || 0);
-    }
-    for (const m of cieMarks) {
-      totalObtained += Number(m.score || 0);
-      totalMax += Number(m.assessment?.maxMarks || 0);
-    }
-
-    const hasMarks = totalMax > 0;
-    const overallAttainment = hasMarks ? Math.round((totalObtained / totalMax) * 1000) / 10 : 0;
-    const toNbaLevel = (pct: number) => (pct >= 70 ? 3 : pct >= 60 ? 2 : pct >= 50 ? 1 : 0);
-
-    const coAttainments = cos.map((co) => ({
-      coId: co.id,
-      code: co.code,
-      description: co.description,
-      bloomLevel: co.bloomLevel,
-      target: 60.0,
-      directAttainment: overallAttainment,
-      level: hasMarks ? toNbaLevel(overallAttainment) : 0,
-      status: hasMarks && overallAttainment >= 60.0 ? 'ATTAINED' : 'NOT_ATTAINED',
-      mappedPos: co.mappings.map((m) => ({
-        poCode: m.programOutcome.code,
-        correlation: m.correlationLevel,
-      })),
+    const attainments = coAttainments.map((c) => ({
+      coCode: c.code,
+      description: c.description,
+      targetPercent: c.target,
+      ciePct: c.ciePct,
+      cieLevel: c.cieLevel,
+      seePct: c.seePct,
+      seeLevel: c.seeLevel,
+      attainedPercent: c.directAttainment,
+      level: c.level,
+      status: c.status,
     }));
 
-    const attainments = hasMarks
-      ? coAttainments.map((c) => ({
-          coCode: c.code,
-          description: c.description,
-          targetPercent: c.target,
-          attainedPercent: c.directAttainment,
-          level: c.level,
-        }))
-      : [];
-
     const poAcc = new Map<string, { weighted: number; weight: number }>();
-    if (hasMarks) {
-      for (const co of coAttainments) {
-        for (const mp of co.mappedPos) {
-          const cur = poAcc.get(mp.poCode) || { weighted: 0, weight: 0 };
-          cur.weighted += co.level * Number(mp.correlation || 0);
-          cur.weight += Number(mp.correlation || 0);
-          poAcc.set(mp.poCode, cur);
-        }
+    for (const co of assessedCos) {
+      for (const mp of co.mappedPos) {
+        const w = Number(mp.correlation || 0);
+        if (w <= 0) continue;
+        const cur = poAcc.get(mp.poCode) || { weighted: 0, weight: 0 };
+        cur.weighted += Number(co.level || 0) * w;
+        cur.weight += w;
+        poAcc.set(mp.poCode, cur);
       }
     }
+
     const poAttainments: Record<string, number> = {};
     for (const [poCode, val] of poAcc.entries()) {
       if (val.weight > 0) {
-        poAttainments[poCode] = Math.round((val.weighted / val.weight) * 100) / 100;
+        poAttainments[poCode] = Number((val.weighted / val.weight).toFixed(2));
       }
     }
 
     return {
       academicYear: resolvedYear,
       overallAttainment,
-      totalCos: cos.length,
+      totalCos: coAttainments.length,
+      assessedCos: assessedCos.length,
+      targets,
       cos: coAttainments,
       attainments,
       poAttainments,
@@ -688,7 +945,7 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
     if (programId) subjectWhere.programId = programId;
     if (scope) subjectWhere.id = { in: scope.subjectIds };
 
-    const [pos, subjects] = await Promise.all([
+    const [pos, subjects, targets] = await Promise.all([
       this.prisma.programOutcome.findMany({
         where: { tenantId, ...(programId ? { programId } : {}) },
         orderBy: { code: 'asc' },
@@ -697,78 +954,32 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
         where: subjectWhere,
         select: { id: true, code: true, name: true },
       }),
+      this.getObeTargets(tenantId),
     ]);
 
     if (pos.length === 0 || subjects.length === 0) {
       return { academicYear: resolvedYear, programId: programId || null, hasData: false, pos: [] };
     }
 
-    const subjectIds = subjects.map((s) => s.id);
-    const [cos, marks] = await Promise.all([
-      this.prisma.courseOutcome.findMany({
-        where: { tenantId, subjectId: { in: subjectIds } },
-        include: { mappings: { include: { programOutcome: true } } },
-      }),
-      this.prisma.examMark.findMany({
-        where: {
-          tenantId,
-          schedule: {
-            subjectId: { in: subjectIds },
-            exam: { academicYear: resolvedYear },
-          },
-        },
-        select: {
-          marksObtained: true,
-          maxMarks: true,
-          schedule: { select: { subjectId: true } },
-        },
-      }),
-    ]);
-
-    // Compute real per-subject direct attainment % from ExamMarks (no fake default)
-    const marksBySubject = new Map<string, { obtained: number; max: number }>();
-    for (const m of marks) {
-      const subId = m.schedule?.subjectId;
-      if (!subId) continue;
-      const cur = marksBySubject.get(subId) || { obtained: 0, max: 0 };
-      cur.obtained += Number(m.marksObtained || 0);
-      cur.max += Number(m.maxMarks || 0);
-      marksBySubject.set(subId, cur);
-    }
-
-    // Aggregate CO-PO mapping strength per (subjectId, poId)
-    const poStrengthBySubject = new Map<string, Map<string, number>>();
-    for (const co of cos) {
-      let subMap = poStrengthBySubject.get(co.subjectId);
-      if (!subMap) {
-        subMap = new Map<string, number>();
-        poStrengthBySubject.set(co.subjectId, subMap);
-      }
-      for (const mp of co.mappings) {
-        const cur = subMap.get(mp.poId) || 0;
-        subMap.set(mp.poId, cur + Number(mp.correlationLevel || 0));
+    const poAccById = new Map<string, { weighted: number; weight: number; subjectIds: Set<string> }>();
+    for (const sub of subjects) {
+      const { assessedCos } = await this.computeSubjectAttainment(tenantId, sub.id, targets, resolvedYear);
+      for (const co of assessedCos) {
+        for (const mp of co.mappedPos) {
+          const w = Number(mp.correlation || 0);
+          if (w <= 0) continue;
+          const cur = poAccById.get(mp.poId) || { weighted: 0, weight: 0, subjectIds: new Set<string>() };
+          cur.weighted += Number(co.level || 0) * w;
+          cur.weight += w;
+          cur.subjectIds.add(sub.id);
+          poAccById.set(mp.poId, cur);
+        }
       }
     }
 
     const poResults = pos.map((po) => {
-      let weightedSum = 0;
-      let totalWeight = 0;
-      let subjectCount = 0;
-
-      for (const subId of subjectIds) {
-        const mAgg = marksBySubject.get(subId);
-        if (!mAgg || mAgg.max <= 0) continue;
-        const strength = poStrengthBySubject.get(subId)?.get(po.id) || 0;
-        if (strength <= 0) continue;
-
-        const subPct = (mAgg.obtained / mAgg.max) * 100;
-        const subLevel = (subPct / 100) * 3; // 3-point NBA scale
-        weightedSum += subLevel * strength;
-        totalWeight += strength;
-        subjectCount += 1;
-      }
-
-      const direct = totalWeight > 0 ? Number((weightedSum / totalWeight).toFixed(2)) : null;
+      const acc = poAccById.get(po.id);
+      const direct = acc && acc.weight > 0 ? Number((acc.weighted / acc.weight).toFixed(2)) : null;
       const directPct = direct !== null ? Number(((direct / 3) * 100).toFixed(1)) : null;
       const indirect = null;
       const total = direct;
@@ -783,7 +994,7 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
         indirect,
         total,
         target: 2.0,
-        subjectCount,
+        subjectCount: acc ? acc.subjectIds.size : 0,
       };
     });
 

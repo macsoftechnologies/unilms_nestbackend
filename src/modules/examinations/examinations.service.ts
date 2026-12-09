@@ -3,6 +3,8 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getStudentAttendance, getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
+import { getTenantExemptionsMap, parseExemptionIds } from '../../common/helpers/student-subjects.helper';
+import { generateTenantInvoiceNumber } from '../../common/helpers/invoice-number.helper';
 
 @Injectable()
 export class ExaminationsService {
@@ -60,16 +62,29 @@ export class ExaminationsService {
     }
     await this.ensureAcademicYearBelongsToTenant(tenantId, academicYear);
 
+    const parseSemester = (semVal: any, termVal?: any): number => {
+      if (semVal !== undefined && semVal !== null && String(semVal).trim() !== '') {
+        const parsed = parseInt(String(semVal).replace(/\D/g, ''), 10);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      if (typeof termVal === 'string' && termVal.trim()) {
+        const parsed = parseInt(termVal.replace(/\D/g, ''), 10);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      return 1;
+    };
+
     const created = await this.prisma.exam.create({
       data: {
         tenantId,
         title,
         examType: dto.examType || dto.type || 'REGULAR',
         academicYear,
-        semester: dto.semester ? parseInt(String(dto.semester), 10) : 1,
+        semester: parseSemester(dto.semester, (dto as any).term),
         startDate: dto.startDate ? new Date(dto.startDate) : null,
         endDate: dto.endDate ? new Date(dto.endDate) : null,
         status: 'PUBLISHED',
+        resultsPublished: false,
       },
       include: {
         _count: { select: { schedules: true } },
@@ -98,13 +113,20 @@ export class ExaminationsService {
       await this.ensureAcademicYearBelongsToTenant(tenantId, academicYear);
     }
 
+    const parsedTermSem =
+      dto.semester !== undefined && dto.semester !== null && String(dto.semester).trim() !== ''
+        ? parseInt(String(dto.semester).replace(/\D/g, ''), 10) || existing.semester
+        : typeof dto.term === 'string' && dto.term.trim()
+        ? parseInt(dto.term.replace(/\D/g, ''), 10) || existing.semester
+        : existing.semester;
+
     const updated = await this.prisma.exam.update({
       where: { id },
       data: {
         title: dto.title || dto.name || existing.title,
         examType: dto.examType || dto.type || existing.examType,
         academicYear: academicYear || existing.academicYear,
-        semester: dto.semester ? parseInt(String(dto.semester), 10) : existing.semester,
+        semester: parsedTermSem,
         startDate: dto.startDate ? new Date(dto.startDate) : existing.startDate,
         endDate: dto.endDate ? new Date(dto.endDate) : existing.endDate,
         status: dto.status || existing.status,
@@ -141,6 +163,35 @@ export class ExaminationsService {
     return { success: true, message: `Exam cycle "${existing.title}" deleted.` };
   }
 
+  async publishExamResults(tenantId: string, examId: string, published: boolean, publishDate?: string) {
+    const existing = await this.prisma.exam.findFirst({ where: { id: examId, tenantId } });
+    if (!existing) throw new NotFoundException('Exam cycle not found.');
+
+    const pubDate = published ? (publishDate ? new Date(publishDate) : new Date()) : null;
+    const updated = await this.prisma.exam.update({
+      where: { id: examId },
+      data: {
+        resultsPublished: published,
+        resultsPublishedAt: pubDate,
+      },
+      include: { _count: { select: { schedules: true } } },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Examinations & Marks',
+      subModule: 'Exam Cycles',
+      action: 'UPDATE',
+      recordId: examId,
+      recordLabel: `${published ? 'Published' : 'Unpublished'} results for ${existing.title}`,
+      fieldChanged: 'resultsPublished',
+      oldValue: String(existing.resultsPublished),
+      newValue: String(published),
+    });
+
+    return updated;
+  }
+
   // --- EXAM SCHEDULES & TIMETABLE ---
   async findSchedules(tenantId: string, examId?: string) {
     const where: any = { tenantId };
@@ -150,8 +201,9 @@ export class ExaminationsService {
       where,
       orderBy: [{ date: 'asc' }, { startTime: 'asc' }],
       include: {
-        exam: { select: { id: true, title: true, examType: true, academicYear: true } },
+        exam: { select: { id: true, title: true, examType: true, academicYear: true, startDate: true, endDate: true, resultsPublished: true } },
         subject: { select: { id: true, name: true, code: true, credits: true, departmentId: true } },
+        evaluator: { select: { id: true, firstName: true, lastName: true, email: true } },
         _count: { select: { marks: true } },
       },
     });
@@ -160,9 +212,31 @@ export class ExaminationsService {
       ...s,
       hallRoomNo: s.venue,
       passingMarks: s.passMarks,
+      evaluatorName: s.evaluator ? `${s.evaluator.firstName} ${s.evaluator.lastName || ''}`.trim() : null,
       subject_name: s.subject ? `${s.subject.name} (${s.subject.code})` : 'Subject',
       exam_name: s.exam?.title || 'Exam',
     }));
+  }
+
+  private assertDateInExamWindow(dateStr: string | Date, exam: { title?: string; startDate?: Date | null; endDate?: Date | null }) {
+    const toIsoDay = (d: string | Date) => new Date(d).toISOString().slice(0, 10);
+    const slotDay = toIsoDay(dateStr);
+    if (exam.startDate) {
+      const startDay = toIsoDay(exam.startDate);
+      if (slotDay < startDay) {
+        throw new BadRequestException(
+          `Exam slot date (${slotDay}) cannot be before the exam cycle start date (${startDay}) for "${exam.title || 'this cycle'}".`,
+        );
+      }
+    }
+    if (exam.endDate) {
+      const endDay = toIsoDay(exam.endDate);
+      if (slotDay > endDay) {
+        throw new BadRequestException(
+          `Exam slot date (${slotDay}) cannot be after the exam cycle end date (${endDay}) for "${exam.title || 'this cycle'}".`,
+        );
+      }
+    }
   }
 
   async createSchedule(tenantId: string, dto: {
@@ -176,12 +250,22 @@ export class ExaminationsService {
     maxMarks?: number;
     passMarks?: number;
     passingMarks?: number;
+    evaluatorStaffId?: string;
   }) {
     if (!dto.examId || !dto.subjectId || !dto.date || !dto.startTime || !dto.endTime) {
       throw new BadRequestException('Exam, subject, date, startTime, and endTime are required.');
     }
-// Linked records must belong to this institution.
-await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['subject', dto.subjectId, 'Subject']]);
+    // Linked records must belong to this institution.
+    await assertSameTenant(this.prisma, tenantId, [
+      ['exam', dto.examId, 'Exam'],
+      ['subject', dto.subjectId, 'Subject'],
+      ...(dto.evaluatorStaffId ? ([['staffProfile', dto.evaluatorStaffId, 'Evaluator']] as any) : []),
+    ]);
+
+    const parentExam = await this.prisma.exam.findFirst({ where: { id: dto.examId, tenantId } });
+    if (parentExam) {
+      this.assertDateInExamWindow(dto.date, parentExam);
+    }
 
     const created = await this.prisma.examSchedule.create({
       data: {
@@ -194,10 +278,12 @@ await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['s
         venue: dto.venue || dto.hallRoomNo || 'Main Examination Hall A-101',
         maxMarks: dto.maxMarks ? parseInt(String(dto.maxMarks), 10) : 100,
         passMarks: dto.passMarks || dto.passingMarks ? parseInt(String(dto.passMarks || dto.passingMarks), 10) : 40,
+        evaluatorStaffId: dto.evaluatorStaffId || null,
       },
       include: {
         exam: true,
         subject: true,
+        evaluator: { select: { id: true, firstName: true, lastName: true, email: true } },
       },
     });
 
@@ -214,12 +300,22 @@ await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['s
       ...created,
       hallRoomNo: created.venue,
       passingMarks: created.passMarks,
+      evaluatorName: created.evaluator ? `${created.evaluator.firstName} ${created.evaluator.lastName || ''}`.trim() : null,
     };
   }
 
   async updateSchedule(tenantId: string, id: string, dto: any) {
-    const existing = await this.prisma.examSchedule.findFirst({ where: { id, tenantId } });
+    const existing = await this.prisma.examSchedule.findFirst({
+      where: { id, tenantId },
+      include: { exam: true },
+    });
     if (!existing) throw new NotFoundException('Exam schedule slot not found.');
+    if (dto.date && existing.exam) {
+      this.assertDateInExamWindow(dto.date, existing.exam);
+    }
+    if (dto.evaluatorStaffId) {
+      await assertSameTenant(this.prisma, tenantId, [['staffProfile', dto.evaluatorStaffId, 'Evaluator']]);
+    }
 
     const updated = await this.prisma.examSchedule.update({
       where: { id },
@@ -230,8 +326,13 @@ await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['s
         venue: dto.venue || dto.hallRoomNo || existing.venue,
         maxMarks: dto.maxMarks ? parseInt(String(dto.maxMarks), 10) : existing.maxMarks,
         passMarks: dto.passMarks || dto.passingMarks ? parseInt(String(dto.passMarks || dto.passingMarks), 10) : existing.passMarks,
+        evaluatorStaffId: dto.evaluatorStaffId !== undefined ? (dto.evaluatorStaffId || null) : existing.evaluatorStaffId,
       },
-      include: { exam: true, subject: true },
+      include: {
+        exam: true,
+        subject: true,
+        evaluator: { select: { id: true, firstName: true, lastName: true, email: true } },
+      },
     });
 
     await this.auditService?.logDiff({
@@ -271,21 +372,27 @@ await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['s
 
   // --- MARKS ENTRY (CIE / SEE) ---
   async findMarks(tenantId: string, scheduleId: string) {
-    return this.prisma.examMark.findMany({
-      where: { tenantId, scheduleId },
-      include: {
-        student: {
-          select: {
-            id: true,
-            rollNumber: true,
-            firstName: true,
-            lastName: true,
-            program: { select: { code: true, name: true } },
+    const [schedule, marks, exemptMap] = await Promise.all([
+      this.prisma.examSchedule.findFirst({ where: { tenantId, id: scheduleId }, select: { subjectId: true } }),
+      this.prisma.examMark.findMany({
+        where: { tenantId, scheduleId },
+        include: {
+          student: {
+            select: {
+              id: true,
+              rollNumber: true,
+              firstName: true,
+              lastName: true,
+              program: { select: { code: true, name: true } },
+            },
           },
         },
-      },
-      orderBy: { student: { rollNumber: 'asc' } },
-    });
+        orderBy: { student: { rollNumber: 'asc' } },
+      }),
+      getTenantExemptionsMap(this.prisma, tenantId),
+    ]);
+    if (!schedule?.subjectId) return marks;
+    return marks.filter((m) => !exemptMap.get(m.studentId)?.has(schedule.subjectId));
   }
 
   async recordMarksBatch(tenantId: string, scheduleId: string, marks: Array<{
@@ -300,19 +407,41 @@ await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['s
       throw new BadRequestException('Marks array is required.');
     }
 
+    const schedule = await this.prisma.examSchedule.findFirst({
+      where: { id: scheduleId, tenantId },
+      include: { exam: true, subject: true },
+    });
+    if (!schedule) {
+      throw new NotFoundException('Exam schedule slot not found.');
+    }
+
+    const exemptMap = await getTenantExemptionsMap(this.prisma, tenantId);
+    const exemptedSubmitted = schedule.subjectId
+      ? marks.filter((m) => exemptMap.get(m.studentId)?.has(schedule.subjectId))
+      : [];
+    if (exemptedSubmitted.length > 0) {
+      throw new BadRequestException(
+        `${exemptedSubmitted.length} student(s) are exempted from "${schedule.subject?.name || schedule.subject?.code || 'this subject'}" (already passed) and cannot be graded here.`,
+      );
+    }
+
     const existingMarks = await this.prisma.examMark.findMany({
       where: { tenantId, scheduleId },
       include: { student: { select: { rollNumber: true, firstName: true, lastName: true } } },
     });
     const prevMap = new Map(existingMarks.map((em) => [em.studentId, em]));
 
+    const scheduleMax = Number(schedule.maxMarks || 100);
+    const schedulePass = Number(schedule.passMarks || 40);
+
     const operations = marks.map((m) => {
       const marksVal = Number(m.marksObtained) || 0;
-      const maxVal = Number(m.maxMarks) || 100;
+      const maxVal = Number(m.maxMarks || scheduleMax) || 100;
       let grade = m.grade;
       if (!grade && !m.isAbsent) {
         const pct = (marksVal / maxVal) * 100;
-        if (pct >= 90) grade = 'O';
+        if (marksVal < schedulePass) grade = 'F';
+        else if (pct >= 90) grade = 'O';
         else if (pct >= 80) grade = 'A+';
         else if (pct >= 70) grade = 'A';
         else if (pct >= 60) grade = 'B+';
@@ -346,6 +475,51 @@ await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['s
     });
 
     await this.prisma.$transaction(operations);
+
+    // P4-02: Auto-create Pending backlog on fail/absent, or clear existing Pending backlog on pass
+    for (const m of marks) {
+      const marksVal = Number(m.marksObtained) || 0;
+      const isFail = Boolean(m.isAbsent) || marksVal < schedulePass;
+      if (isFail) {
+        const existingBacklog = await this.prisma.examBacklog.findFirst({
+          where: {
+            tenantId,
+            studentId: m.studentId,
+            subjectId: schedule.subjectId,
+            status: { notIn: ['Cleared', 'CLEARED', 'cleared'] },
+          },
+        });
+        if (!existingBacklog) {
+          await this.prisma.examBacklog.create({
+            data: {
+              tenantId,
+              studentId: m.studentId,
+              subjectId: schedule.subjectId,
+              examId: schedule.examId,
+              semester: schedule.exam?.semester || 1,
+              attempt: 1,
+              status: 'Pending',
+              remarks: m.isAbsent
+                ? `Absent in ${schedule.exam?.title || 'Exam'}`
+                : `Scored ${marksVal}/${scheduleMax} (Pass marks: ${schedulePass})`,
+            },
+          });
+        }
+      } else {
+        await this.prisma.examBacklog.updateMany({
+          where: {
+            tenantId,
+            studentId: m.studentId,
+            subjectId: schedule.subjectId,
+            status: { notIn: ['Cleared', 'CLEARED', 'cleared'] },
+          },
+          data: {
+            status: 'Cleared',
+            remarks: `Cleared in ${schedule.exam?.title || 'Exam'} (${marksVal}/${scheduleMax})`,
+          },
+        });
+      }
+    }
 
     let modifiedCount = 0;
     for (const m of marks) {
@@ -404,23 +578,50 @@ await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['s
 
     if (!exam) throw new NotFoundException('Exam cycle not found.');
 
-    const schedules = await this.prisma.examSchedule.findMany({
-      where: { tenantId, examId },
-      include: { subject: true },
-      orderBy: [{ date: 'asc' }, { startTime: 'asc' }],
-    });
+    const [rawSchedules, exemptionSetting] = await Promise.all([
+      this.prisma.examSchedule.findMany({
+        where: { tenantId, examId },
+        include: { subject: true },
+        orderBy: [{ date: 'asc' }, { startTime: 'asc' }],
+      }),
+      this.prisma.platformSetting.findUnique({
+        where: { key: `student_exemptions_${tenantId}_${studentId}` },
+      }),
+    ]);
+    const exemptSet = new Set(parseExemptionIds(exemptionSetting?.value));
+    const schedules = exemptSet.size > 0
+      ? rawSchedules.filter((s) => !exemptSet.has(s.subjectId))
+      : rawSchedules;
 
-    // Check Module 03 Fee Clearance Gate
-    const invoices = await this.prisma.studentInvoice.findMany({
-      where: { tenantId, studentId },
-    });
+    // Check Module 03 Fee Clearance Gate & Attendance Eligibility Gate (same source as faculty/monitor/defaulters)
+    const [invoices, att] = await Promise.all([
+      this.prisma.studentInvoice.findMany({ where: { tenantId, studentId } }),
+      getStudentAttendance(this.prisma, tenantId, studentId, { allowNoActiveYear: true }),
+    ]);
 
     const totalBilled = invoices.reduce((sum, inv) => sum + Number(inv.totalAmount || 0), 0);
     const totalPaid = invoices.reduce((sum, inv) => sum + Number(inv.paidAmount || 0), 0);
     const balanceDue = invoices.reduce((sum, inv) => sum + Number(inv.balanceAmount || 0), 0);
 
-    const isCleared = balanceDue <= 0;
-    const feeStatus = isCleared ? 'CLEARED' : (totalPaid > 0 ? 'PARTIAL' : 'PENDING');
+    const isFeeCleared = balanceDue <= 0;
+    const feeStatus = isFeeCleared ? 'CLEARED' : (totalPaid > 0 ? 'PARTIAL' : 'PENDING');
+
+    const totalSessions = att.overall.classesHeld;
+    const presentSessions = att.overall.present;
+    const requiredAttendancePct = att.rules.attendanceThresholdPct || 75;
+    const hasAttendanceData = totalSessions > 0;
+    const attendancePct = hasAttendanceData ? att.overall.percentage : null;
+    const isAttendanceEligible = hasAttendanceData ? (!att.overall.shortage && att.overall.percentage >= requiredAttendancePct) : true;
+
+    const isEligible = isFeeCleared && isAttendanceEligible;
+    const withheldReasons: string[] = [];
+    if (!isFeeCleared) {
+      withheldReasons.push(`Outstanding Fee Dues: ₹${balanceDue.toLocaleString()}`);
+    }
+    if (hasAttendanceData && !isAttendanceEligible) {
+      withheldReasons.push(`DETAINED: Attendance ${attendancePct}% is below required ${requiredAttendancePct}%`);
+    }
+
     const studentFullName = student.user?.name || `${student.firstName} ${student.lastName || ''}`.trim();
     const rollNo = student.rollNumber || student.id.slice(0, 8).toUpperCase();
 
@@ -428,17 +629,25 @@ await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['s
       ticketNumber: `HT-${exam.academicYear?.slice(0, 4) || '2026'}-${rollNo.replace(/[^a-zA-Z0-9]/g, '')}`,
       qrToken: `QR-AUTH-${exam.id.slice(0, 6)}-${student.id.slice(0, 6)}`.toUpperCase(),
       issuedAt: new Date(),
-      status: isCleared ? 'VERIFIED_ELIGIBLE' : 'CONDITIONAL_WITHHELD',
-      isEligible: isCleared,
+      status: !isAttendanceEligible ? 'DETAINED_WITHHELD' : (isEligible ? 'VERIFIED_ELIGIBLE' : 'CONDITIONAL_WITHHELD'),
+      isEligible,
+      attendance: {
+        percentage: attendancePct,
+        hasData: hasAttendanceData,
+        totalSessions,
+        presentSessions,
+        requiredPct: requiredAttendancePct,
+        isEligible: isAttendanceEligible,
+      },
       feeClearance: {
         status: feeStatus,
-        isCleared,
+        isCleared: isFeeCleared,
         totalBilled,
         totalPaid,
         balanceDue,
-        withholdingNotice: !isCleared
-          ? `Outstanding Fee Dues: ₹${balanceDue.toLocaleString()}. Please clear dues to release Admit Card.`
-          : 'Fee Clearance Verified: Zero Outstanding Dues.',
+        withholdingNotice: withheldReasons.length > 0
+          ? withheldReasons.join(' | ')
+          : 'Fee & Attendance Clearance Verified.',
       },
       student: {
         id: student.id,
@@ -466,6 +675,33 @@ await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['s
     };
   }
 
+  async getHallTicketAttendanceSummary(tenantId: string) {
+    const students = await this.prisma.studentProfile.findMany({
+      where: { tenantId, status: { in: ['ACTIVE', 'active', 'Active'] } },
+      select: { id: true },
+    });
+    const entries = await Promise.all(
+      students.map(async (st) => {
+        const att = await getStudentAttendance(this.prisma, tenantId, st.id, { allowNoActiveYear: true });
+        const totalSessions = att.overall.classesHeld;
+        const hasData = totalSessions > 0;
+        const requiredPct = att.rules.attendanceThresholdPct || 75;
+        const isEligible = hasData ? (!att.overall.shortage && att.overall.percentage >= requiredPct) : true;
+        return [
+          st.id,
+          {
+            percentage: hasData ? att.overall.percentage : null,
+            hasData,
+            totalSessions,
+            requiredPct,
+            isEligible,
+          },
+        ] as const;
+      }),
+    );
+    return Object.fromEntries(entries);
+  }
+
   // --- EXAMINATION REPORTS & GAZETTE ---
   async getReports(tenantId: string, examId?: string) {
     const where: any = { tenantId };
@@ -487,15 +723,27 @@ await assertSameTenant(this.prisma, tenantId, [['exam', dto.examId, 'Exam'], ['s
     });
 
     const defaulterInvoices = await this.prisma.studentInvoice.findMany({
-      where: { tenantId, balanceAmount: { gt: 0 } },
+      where: {
+        tenantId,
+        balanceAmount: { gt: 0 },
+        OR: [
+          { title: { contains: 'Exam', mode: 'insensitive' } },
+          { title: { contains: 'Arrear', mode: 'insensitive' } },
+          { title: { contains: 'Backlog', mode: 'insensitive' } },
+          { title: { contains: 'Hall Ticket', mode: 'insensitive' } },
+        ],
+      },
       include: {
         student: { include: { user: true, program: true } },
       },
     });
 
+    const selectedExamTitle = exams.length === 1 ? exams[0].title : (exams[0]?.title || 'Institutional Examination');
+
     const defaulters = defaulterInvoices.map((inv) => ({
       id: inv.id,
-      exam_name: 'End Semester Terminal Examination 2026',
+      exam_name: selectedExamTitle,
+      invoice_title: inv.title || 'Exam Fee',
       first_name: inv.student?.firstName || 'Student',
       last_name: inv.student?.lastName || '',
       roll_number: inv.student?.rollNumber || '—',
@@ -805,14 +1053,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId, 'Subje
       const examFee = Number(exam?.examFee || 0);
       if (decision === 'Approved' && examFee > 0) {
         const resolvedExamYear = exam?.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
-        const invSeqRows = await tx.$queryRaw<Array<{ seq: bigint }>>`
-          SELECT nextval('invoice_number_seq')::bigint AS seq
-        `;
-        const invRawSeq = invSeqRows?.[0]?.seq;
-        if (!invRawSeq) {
-          throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
-        }
-        const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+        const invNum = await generateTenantInvoiceNumber(tx, tenantId);
         const inv = await tx.studentInvoice.create({
           data: {
             tenantId,

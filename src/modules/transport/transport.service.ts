@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
+import { generateTenantInvoiceNumber } from '../../common/helpers/invoice-number.helper';
 
 @Injectable()
 export class TransportService {
@@ -389,14 +390,7 @@ await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId ||
 
     let invoice: any = null;
     if (fee > 0) {
-      const invSeqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`
-        SELECT nextval('invoice_number_seq')::bigint AS seq
-      `;
-      const invRawSeq = invSeqRows?.[0]?.seq;
-      if (!invRawSeq) {
-        throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
-      }
-      const invNum = `INV-${new Date().getUTCFullYear()}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+      const invNum = await generateTenantInvoiceNumber(this.prisma, tenantId);
       invoice = await this.prisma.studentInvoice.create({
         data: {
           tenantId,
@@ -796,14 +790,7 @@ await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleI
 
         let invoiceId: string | null = null;
         if (fee > 0) {
-          const invSeqRows = await tx.$queryRaw<Array<{ seq: bigint }>>`
-            SELECT nextval('invoice_number_seq')::bigint AS seq
-          `;
-          const invRawSeq = invSeqRows?.[0]?.seq;
-          if (!invRawSeq) {
-            throw new InternalServerErrorException('Failed to generate invoice number from sequence.');
-          }
-          const invNum = `INV-${year}-${String(Number(invRawSeq)).padStart(6, '0')}`;
+          const invNum = await generateTenantInvoiceNumber(tx, tenantId);
           const inv = await tx.studentInvoice.create({
             data: {
               tenantId,

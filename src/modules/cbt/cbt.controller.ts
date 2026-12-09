@@ -14,11 +14,9 @@ import { CurrentTenant } from '../../common/decorators/current-tenant.decorator'
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Tenant } from '@prisma/client';
-import { RequiresModule } from '../../common/decorators/requires-module.decorator';
 
 @ApiTags('Phase 8 & 11: CBT Exam Player Engine & Quiz Management')
 @ApiHeader({ name: 'X-Tenant-Code', description: 'Institution Identifier' })
-@RequiresModule('lms')
 @Controller('cbt')
 export class CbtController {
   constructor(private readonly cbtService: CbtService) {}

@@ -281,6 +281,7 @@ export class FacultyController {
 
   // --- 5. Lesson Plans / Syllabus Delivery ---
   @Get('lesson-plans')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
   @ApiOperation({ summary: 'List syllabus lesson plans for courses' })
   async findLessonPlans(
     @CurrentTenant() tenant: Tenant,
@@ -342,7 +343,9 @@ export class FacultyController {
       if (!actor.hodDepartmentId) throw new ForbiddenException('HOD privilege and assigned department are required.');
       allowedSectionIds = await this.facultyService.getDepartmentSectionIds(tenantId, actor.hodDepartmentId);
     } else if (scope === 'class_teacher') {
-      allowedSectionIds = actor.classTeacherSectionIds;
+      allowedSectionIds = actor.classTeacherSectionIds.length > 0
+        ? actor.classTeacherSectionIds
+        : Array.from(new Set(actor.allocations.map((a) => a.sectionId).filter(Boolean) as string[]));
     } else {
       // Faculty: sections they teach.
       allowedSectionIds = Array.from(
