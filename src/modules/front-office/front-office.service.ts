@@ -239,7 +239,9 @@ export class FrontOfficeService {
         department: dto.department || null,
         notes: dto.notes || null,
         date: dto.date ? new Date(dto.date) : new Date(),
-        status: dto.status || 'RECEIVED'
+        status: dto.status && !(String(dto.type).toUpperCase() === 'OUTWARD' && dto.status === 'RECEIVED')
+          ? dto.status
+          : String(dto.type || '').toUpperCase() === 'OUTWARD' ? 'DISPATCHED' : 'RECEIVED'
       }
     });
     await this.auditService?.log({
@@ -409,6 +411,14 @@ export class FrontOfficeService {
     });
   }
 
+  /** F06-01: next follow-up date (blank clears it). */
+  private parseFollowUpDate(v: any): Date | null {
+    if (v === undefined || v === null || v === '') return null;
+    const d = new Date(v);
+    if (Number.isNaN(d.getTime())) throw new BadRequestException('Enter a valid follow-up date.');
+    return d;
+  }
+
   async createEnquiry(tenantId: string, dto: any) {
     const year = new Date().getFullYear();
     const prefix = `ENQ-${year}-`;
@@ -436,7 +446,8 @@ export class FrontOfficeService {
         assignedCounsellor: dto.assignedCounsellor || dto.assigned_counsellor || null,
         status: dto.status || 'New',
         remarks: dto.remarks || null,
-        followups: dto.followups || []
+        followups: dto.followups || [],
+        nextFollowUpDate: this.parseFollowUpDate(dto.nextFollowUpDate ?? dto.next_follow_up_date),
       },
       include: { programRef: { select: { id: true, name: true, code: true } } }
     });
@@ -481,7 +492,10 @@ export class FrontOfficeService {
         ...(dto.assignedCounsellor || dto.assigned_counsellor !== undefined ? { assignedCounsellor: dto.assignedCounsellor || dto.assigned_counsellor } : {}),
         ...(dto.status ? { status: dto.status } : {}),
         ...(dto.remarks !== undefined ? { remarks: dto.remarks } : {}),
-        ...(dto.followups !== undefined ? { followups: dto.followups } : {})
+        ...(dto.followups !== undefined ? { followups: dto.followups } : {}),
+        ...((dto.nextFollowUpDate ?? dto.next_follow_up_date) !== undefined
+          ? { nextFollowUpDate: this.parseFollowUpDate(dto.nextFollowUpDate ?? dto.next_follow_up_date) }
+          : {})
       },
       include: { programRef: { select: { id: true, name: true, code: true } } }
     });
@@ -499,7 +513,7 @@ export class FrontOfficeService {
     return updated;
   }
 
-  async addFollowup(tenantId: string, id: string, dto: { notes: string; counsellor?: string }) {
+  async addFollowup(tenantId: string, id: string, dto: { notes: string; counsellor?: string; nextFollowUpDate?: string }) {
     const enquiry = await this.prisma.frontOfficeEnquiry.findFirst({
       where: { id, tenantId }
     });
@@ -509,13 +523,16 @@ export class FrontOfficeService {
     const newFollowup = {
       date: new Date().toISOString().split('T')[0],
       notes: dto.notes,
-      counsellor: dto.counsellor || enquiry.assignedCounsellor || 'Staff'
+      counsellor: dto.counsellor || enquiry.assignedCounsellor || 'Staff',
+      ...(dto.nextFollowUpDate ? { nextFollowUpDate: String(dto.nextFollowUpDate).slice(0, 10) } : {}),
     };
 
     const updated = await this.prisma.frontOfficeEnquiry.update({
       where: { id: enquiry.id },
       data: {
         followups: [newFollowup, ...existingFollowups],
+        // F06-01: each follow-up can set the next follow-up date (blank clears it).
+        nextFollowUpDate: this.parseFollowUpDate(dto.nextFollowUpDate),
         status: enquiry.status === 'New' ? 'Contacted' : enquiry.status
       }
     });

@@ -1,0 +1,26 @@
+{
+  "code": "NAAC",
+  "version": "2024",
+  "name": "NAAC Institutional Accreditation (Manual 2024)",
+  "metrics": [
+    { "criterion": "Criterion 1 - Curricular Aspects", "code": "1.1.1", "title": "Curricula developed and implemented have relevance to the local, national, regional and global developmental needs", "type": "QUALITATIVE", "source": "MANUAL", "unit": "Narrative", "order": 1 },
+    { "criterion": "Criterion 1 - Curricular Aspects", "code": "1.3.2", "title": "Number of students undertaking project work / field work / internships", "type": "QUANTITATIVE", "source": "AUTO:internships_with_credits", "unit": "Students", "order": 2 },
+    { "criterion": "Criterion 1 - Curricular Aspects", "code": "1.4.1", "title": "Structured feedback for design and review of syllabus received from stakeholders and action taken", "type": "QUANTITATIVE", "source": "AUTO:feedback_summary", "unit": "Surveys", "order": 3 },
+    { "criterion": "Criterion 2 - Teaching-Learning and Evaluation", "code": "2.1.1", "title": "Enrolment percentage against sanctioned intake", "type": "QUANTITATIVE", "source": "AUTO:enrolment_vs_intake", "unit": "%", "order": 4 },
+    { "criterion": "Criterion 2 - Teaching-Learning and Evaluation", "code": "2.1.2", "title": "Percentage of seats filled against reserved categories", "type": "QUANTITATIVE", "source": "AUTO:reserved_category_admissions", "unit": "Students", "order": 5 },
+    { "criterion": "Criterion 2 - Teaching-Learning and Evaluation", "code": "2.2.2", "title": "Student - Full time teacher ratio", "type": "QUANTITATIVE", "source": "AUTO:student_teacher_ratio", "unit": "Ratio", "order": 6 },
+    { "criterion": "Criterion 2 - Teaching-Learning and Evaluation", "code": "2.3.3", "title": "Ratio of students to mentor for academic and other related issues", "type": "QUANTITATIVE", "source": "AUTO:mentor_ratio", "unit": "Ratio", "order": 7 },
+    { "criterion": "Criterion 2 - Teaching-Learning and Evaluation", "code": "2.4.2", "title": "Number of full time teachers with Ph.D./D.Sc./D.Litt.", "type": "QUANTITATIVE", "source": "AUTO:faculty_phd_count", "unit": "Faculty", "order": 8 },
+    { "criterion": "Criterion 2 - Teaching-Learning and Evaluation", "code": "2.5.1", "title": "Average number of days from date of last semester-end exam till declaration of results", "type": "QUANTITATIVE", "source": "AUTO:result_declaration_days", "unit": "Days", "order": 9 },
+    { "criterion": "Criterion 2 - Teaching-Learning and Evaluation", "code": "2.6.2", "title": "Attainment of Programme Outcomes (POs) and Course Outcomes (COs) evaluated by the institution", "type": "QUANTITATIVE", "source": "AUTO:co_po_attainment", "unit": "%", "order": 10 },
+    { "criterion": "Criterion 2 - Teaching-Learning and Evaluation", "code": "2.6.3", "title": "Pass percentage of students during the year", "type": "QUANTITATIVE", "source": "AUTO:pass_percentage", "unit": "%", "order": 11 },
+    { "criterion": "Criterion 3 - Research, Innovations and Extension", "code": "3.1.1", "title": "Verified research publications, patents, funded projects and awards", "type": "QUANTITATIVE", "source": "AUTO:research_counts", "unit": "Outputs", "order": 12 },
+    { "criterion": "Criterion 3 - Research, Innovations and Extension", "code": "3.4.3", "title": "Number of extension and outreach programs conducted through NSS/NCC/Red Cross", "type": "QUANTITATIVE", "source": "AUTO:events_extension_counts", "unit": "Activities", "order": 13 },
+    { "criterion": "Criterion 4 - Infrastructure and Learning Resources", "code": "4.2.2", "title": "Library automation, holdings and annual book circulation usage", "type": "QUANTITATIVE", "source": "AUTO:library_usage", "unit": "Issues", "order": 14 },
+    { "criterion": "Criterion 5 - Student Support and Progression", "code": "5.2.1", "title": "Percentage of placement of outgoing students", "type": "QUANTITATIVE", "source": "AUTO:placement_summary", "unit": "%", "order": 15 },
+    { "criterion": "Criterion 5 - Student Support and Progression", "code": "5.2.2", "title": "Percentage of students progressing to higher education and employment", "type": "QUANTITATIVE", "source": "AUTO:higher_ed_progression", "unit": "%", "order": 16 },
+    { "criterion": "Criterion 5 - Student Support and Progression", "code": "5.4.1", "title": "Alumni Association contributions to institutional development", "type": "QUANTITATIVE", "source": "AUTO:alumni_contributions", "unit": "INR", "order": 17 },
+    { "criterion": "Criterion 6 - Governance, Leadership and Management", "code": "6.5.1", "title": "Internal Quality Assurance Cell (IQAC) initiatives for quality enhancement", "type": "QUALITATIVE", "source": "MANUAL", "unit": "Narrative", "order": 18 },
+    { "criterion": "Criterion 7 - Institutional Values and Best Practices", "code": "7.2.1", "title": "Two best practices successfully implemented by the Institution", "type": "QUALITATIVE", "source": "MANUAL", "unit": "Narrative", "order": 19 }
+  ]
+}

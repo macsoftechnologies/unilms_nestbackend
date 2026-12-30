@@ -7,6 +7,8 @@ import {
   computeStudentCgpaAndBacklogs,
   evaluateDriveEligibility,
 } from '../../common/helpers/student-academics.helper';
+import { isPagedRequest, parsePaging, pagedResult } from '../../common/helpers/paging.helper';
+import { sendTabularExport, formatDateDDMMYYYY, EXPORT_ROW_CAP } from '../../common/helpers/export.helper';
 
 @Injectable()
 export class PlacementsService {
@@ -59,7 +61,7 @@ export class PlacementsService {
         hrEmail: dto.hrEmail || dto.hr_email || null,
         hrPhone: dto.hrPhone || dto.hr_phone || null,
         website: dto.website || null,
-        location: dto.location || 'Pan-India',
+        location: dto.location || null,
         mouSigned: dto.mouSigned ?? dto.mou_signed ?? true,
         status: dto.status || 'Active'
       }
@@ -404,30 +406,63 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
   // ==========================================
   // 3. CANDIDATE APPLICATIONS & STAGE TRACKER
   // ==========================================
-  async findAllApplications(tenantId: string, driveId?: string, studentId?: string) {
-    const apps = await this.prisma.placementApplication.findMany({
-      where: {
-        tenantId,
-        ...(driveId ? { driveId } : {}),
-        ...(studentId ? { studentId } : {}),
-      },
-      include: {
-        drive: {
-          include: {
-            company: true,
-            eligibilities: true,
+  async findAllApplications(tenantId: string, driveId?: string, studentId?: string, query?: any) {
+    const baseWhere: any = {
+      tenantId,
+      ...(driveId ? { driveId } : {}),
+      ...(studentId ? { studentId } : {}),
+    };
+
+    const paged = isPagedRequest(query);
+    let where: any = { ...baseWhere };
+    if (paged) {
+      const search = String(query?.search || '').trim();
+      const status = String(query?.status || '').trim();
+      if (search) {
+        where.OR = [
+          { student: { firstName: { contains: search, mode: 'insensitive' } } },
+          { student: { lastName: { contains: search, mode: 'insensitive' } } },
+          { student: { rollNumber: { contains: search, mode: 'insensitive' } } },
+          { drive: { title: { contains: search, mode: 'insensitive' } } },
+          { drive: { company: { name: { contains: search, mode: 'insensitive' } } } },
+        ];
+      }
+      if (status && status.toLowerCase() !== 'all') {
+        if (status === 'In Progress') {
+          where.status = { in: ['In Progress', 'Shortlisted'] };
+        } else {
+          where.status = status;
+        }
+      }
+    }
+
+    const { page, pageSize, skip, take, orderBy } = paged
+      ? parsePaging(query, ['createdAt', 'status'], 'createdAt:desc')
+      : { page: 1, pageSize: undefined, skip: undefined, take: undefined, orderBy: { createdAt: 'desc' as const } };
+
+    const [apps, total] = await Promise.all([
+      this.prisma.placementApplication.findMany({
+        where,
+        include: {
+          drive: {
+            include: {
+              company: true,
+              eligibilities: true,
+            },
           },
-        },
-        student: {
-          include: {
-            program: true,
-            cohort: true,
+          student: {
+            include: {
+              program: true,
+              cohort: true,
+            },
           },
+          resumeFile: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
         },
-        resumeFile: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+        orderBy,
+        ...(paged ? { skip, take } : {}),
+      }),
+      paged ? this.prisma.placementApplication.count({ where }) : Promise.resolve(0),
+    ]);
 
     const settings = await this.getPlacementSettings(tenantId);
     const academicCache = new Map<string, { cgpa: number; activeBacklogs: number; hasAcceptedOffer: boolean }>();
@@ -463,7 +498,78 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
         },
       });
     }
-    return enriched;
+
+    if (!paged) return enriched;
+
+    let counts: Record<string, number> | undefined;
+    if (String(query?.withCounts) === 'true' || String(query?.withCounts) === '1') {
+      const grouped = await this.prisma.placementApplication.groupBy({
+        by: ['status'],
+        where: baseWhere,
+        _count: { _all: true },
+      });
+      counts = { all: 0, Applied: 0, Shortlisted: 0, 'In Progress': 0, Selected: 0, Rejected: 0 };
+      for (const g of grouped) {
+        const c = g._count._all;
+        counts.all += c;
+        if (g.status === 'Shortlisted' || g.status === 'In Progress') {
+          counts['In Progress'] += c;
+        }
+        counts[g.status] = (counts[g.status] || 0) + c;
+      }
+    }
+
+    return pagedResult(enriched, total, page, pageSize!, { counts });
+  }
+
+  async exportApplications(tenantId: string, query: any, res: any) {
+    const search = String(query?.search || '').trim();
+    const status = String(query?.status || '').trim();
+    const driveId = query?.driveId ? String(query.driveId) : undefined;
+    const where: any = {
+      tenantId,
+      ...(driveId ? { driveId } : {}),
+    };
+    if (search) {
+      where.OR = [
+        { student: { firstName: { contains: search, mode: 'insensitive' } } },
+        { student: { lastName: { contains: search, mode: 'insensitive' } } },
+        { student: { rollNumber: { contains: search, mode: 'insensitive' } } },
+        { drive: { title: { contains: search, mode: 'insensitive' } } },
+        { drive: { company: { name: { contains: search, mode: 'insensitive' } } } },
+      ];
+    }
+    if (status && status.toLowerCase() !== 'all') {
+      where.status = status === 'In Progress' ? { in: ['In Progress', 'Shortlisted'] } : status;
+    }
+
+    const rows = await this.prisma.placementApplication.findMany({
+      where,
+      include: {
+        drive: { include: { company: true } },
+        student: { include: { program: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: EXPORT_ROW_CAP + 1,
+    });
+
+    return sendTabularExport(res, {
+      format: query?.format === 'csv' ? 'csv' : 'xlsx',
+      filename: 'placement-applications',
+      sheetName: 'Placement Applications',
+      columns: [
+        { header: 'Roll Number', value: (a) => a.student?.rollNumber || 'N/A' },
+        { header: 'Student Name', value: (a) => `${a.student?.firstName || ''} ${a.student?.lastName || ''}`.trim() },
+        { header: 'Program', value: (a) => a.student?.program?.name || '' },
+        { header: 'Company', value: (a) => a.drive?.company?.name || '' },
+        { header: 'Drive Title', value: (a) => a.drive?.title || '' },
+        { header: 'Current Round', value: (a) => a.currentRound || a.status || 'Applied' },
+        { header: 'Status', value: (a) => a.status || 'Applied' },
+        { header: 'Remarks', value: (a) => a.remarks || '' },
+        { header: 'Applied Date', value: (a) => formatDateDDMMYYYY(a.createdAt) },
+      ],
+      rows,
+    });
   }
 
   async createApplication(tenantId: string, dto: any, studentUserId?: string) {
@@ -760,7 +866,7 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
   }
 
   async exportShortlistCsv(tenantId: string, driveId: string): Promise<string> {
-    const apps = await this.findAllApplications(tenantId, driveId);
+    const apps = (await this.findAllApplications(tenantId, driveId)) as any[];
     const header = ['Roll Number', 'Student Name', 'Program', 'Batch', 'CGPA', 'Active Backlogs', 'Stage', 'Eligibility'];
     const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const lines = [header.map(esc).join(',')];
@@ -1032,8 +1138,51 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
   // 5. INTERNSHIP POSTINGS & MILESTONES
   // ==========================================
   /** Students see only open (Published) postings; staff see all. */
-  async findAllInternships(tenantId: string, opts?: { onlyPublished?: boolean }) {
-    return this.prisma.internshipPosting.findMany({
+  private checkInternshipEligibility(
+    posting: any,
+    studentProfile: any,
+    acadMetrics?: { cgpa: number; activeBacklogs: number },
+  ): { eligible: boolean; reasons: string[] } {
+    const reasons: string[] = [];
+    if (!studentProfile) return { eligible: true, reasons };
+
+    const allowedProgs = Array.isArray(posting.eligibleProgramsJson) ? (posting.eligibleProgramsJson as any[]) : [];
+    if (allowedProgs.length > 0) {
+      const stuProgCode = String(studentProfile.program?.code || '').toUpperCase();
+      const stuProgName = String(studentProfile.program?.name || '').toLowerCase();
+      const stuProgId = String(studentProfile.programId || '');
+      const match = allowedProgs.some((p) => {
+        const val = String(p).trim();
+        return (
+          val === stuProgId ||
+          val.toUpperCase() === stuProgCode ||
+          stuProgName.includes(val.toLowerCase()) ||
+          val.toLowerCase().includes(stuProgName)
+        );
+      });
+      if (!match) {
+        reasons.push(`Restricted to: ${allowedProgs.join(', ')}`);
+      }
+    }
+    if (posting.eligibleYear) {
+      const studentYear = Math.ceil(Number(studentProfile.currentSemester || 1) / 2);
+      if (studentYear < posting.eligibleYear) {
+        reasons.push(`Requires Year ${posting.eligibleYear}+ (you are Year ${studentYear})`);
+      }
+    }
+    if (acadMetrics) {
+      if (posting.minCgpa !== null && acadMetrics.cgpa > 0 && acadMetrics.cgpa < Number(posting.minCgpa)) {
+        reasons.push(`Min CGPA ${Number(posting.minCgpa).toFixed(2)} (you have ${acadMetrics.cgpa.toFixed(2)})`);
+      }
+      if (posting.maxBacklogs !== null && acadMetrics.activeBacklogs > Number(posting.maxBacklogs)) {
+        reasons.push(`Max backlogs ${posting.maxBacklogs} (you have ${acadMetrics.activeBacklogs})`);
+      }
+    }
+    return { eligible: reasons.length === 0, reasons };
+  }
+
+  async findAllInternships(tenantId: string, opts?: { onlyPublished?: boolean; studentId?: string }) {
+    const postings = await this.prisma.internshipPosting.findMany({
       where: { tenantId, ...(opts?.onlyPublished ? { status: 'Published' } : {}) },
       include: {
         milestones: { orderBy: [{ order: 'asc' }, { createdAt: 'asc' }] },
@@ -1041,6 +1190,20 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
       },
       orderBy: { createdAt: 'desc' },
     });
+    if (!opts?.studentId) return postings;
+
+    const [studentProfile, acadMetrics] = await Promise.all([
+      this.prisma.studentProfile.findFirst({
+        where: { id: opts.studentId, tenantId },
+        include: { program: { select: { id: true, code: true, name: true } } },
+      }),
+      computeStudentCgpaAndBacklogs(this.prisma, tenantId, opts.studentId),
+    ]);
+
+    return postings.map((p) => ({
+      ...p,
+      eligibility: this.checkInternshipEligibility(p, studentProfile, acadMetrics),
+    }));
   }
 
   private parseInternshipDto(dto: any, existing?: any) {
@@ -1237,38 +1400,11 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
       include: { program: { select: { id: true, code: true, name: true } } },
     });
     if (studentProfile) {
-      const allowedProgs = Array.isArray(posting.eligibleProgramsJson) ? (posting.eligibleProgramsJson as any[]) : [];
-      if (allowedProgs.length > 0) {
-        const stuProgCode = String(studentProfile.program?.code || '').toUpperCase();
-        const stuProgName = String(studentProfile.program?.name || '').toLowerCase();
-        const stuProgId = String(studentProfile.programId || '');
-        const match = allowedProgs.some((p) => {
-          const val = String(p).trim();
-          return (
-            val === stuProgId ||
-            val.toUpperCase() === stuProgCode ||
-            stuProgName.includes(val.toLowerCase()) ||
-            val.toLowerCase().includes(stuProgName)
-          );
-        });
-        if (!match) {
-          throw new BadRequestException(`This internship is restricted to: ${allowedProgs.join(', ')}.`);
-        }
-      }
-      if (posting.eligibleYear) {
-        const studentYear = Math.ceil(Number(studentProfile.currentSemester || 1) / 2);
-        if (studentYear < posting.eligibleYear) {
-          throw new BadRequestException(`Requires Year ${posting.eligibleYear} or above (currently Year ${studentYear}).`);
-        }
-      }
-      if (posting.minCgpa !== null || posting.maxBacklogs !== null) {
-        const { cgpa, activeBacklogs } = await computeStudentCgpaAndBacklogs(this.prisma, tenantId, studentId);
-        if (posting.minCgpa !== null && cgpa > 0 && cgpa < Number(posting.minCgpa)) {
-          throw new BadRequestException(`CGPA ${cgpa.toFixed(2)} is below required minimum ${Number(posting.minCgpa).toFixed(2)}.`);
-        }
-        if (posting.maxBacklogs !== null && activeBacklogs > Number(posting.maxBacklogs)) {
-          throw new BadRequestException(`Active backlogs (${activeBacklogs}) exceed allowed maximum (${posting.maxBacklogs}).`);
-        }
+      const needsMetrics = posting.minCgpa !== null || posting.maxBacklogs !== null;
+      const acadMetrics = needsMetrics ? await computeStudentCgpaAndBacklogs(this.prisma, tenantId, studentId) : undefined;
+      const elig = this.checkInternshipEligibility(posting, studentProfile, acadMetrics);
+      if (!elig.eligible) {
+        throw new BadRequestException(elig.reasons[0] || 'You are not eligible for this internship.');
       }
     }
 
@@ -1323,47 +1459,186 @@ await assertSameTenant(this.prisma, tenantId, [['placementCompany', dto.companyI
     });
   }
 
-  async getInternshipApplications(tenantId: string, user?: any) {
+  async getInternshipApplications(tenantId: string, user?: any, query?: any) {
+    const role = String(user?.baseRole || user?.role || '').toUpperCase();
+    const userId = user?.id || user?.userId || user?.sub;
+    const baseWhere: any = { tenantId };
+    if (role === 'FACULTY' && userId) {
+      const staff = await this.prisma.staffProfile.findFirst({ where: { tenantId, userId }, select: { id: true } });
+      if (!staff) {
+        return isPagedRequest(query) ? pagedResult([], 0, 1, 25, { counts: { all: 0 } }) : [];
+      }
+      baseWhere.mentorStaffId = staff.id;
+    }
+
+    const paged = isPagedRequest(query);
+    const where: any = { ...baseWhere };
+    if (paged) {
+      const search = String(query?.search || '').trim();
+      const status = String(query?.status || '').trim();
+      const postingId = String(query?.postingId || '').trim();
+      const needsAction = String(query?.needsAction || '').toLowerCase() === 'true' || query?.needsAction === true;
+      if (search) {
+        where.OR = [
+          { student: { firstName: { contains: search, mode: 'insensitive' } } },
+          { student: { lastName: { contains: search, mode: 'insensitive' } } },
+          { student: { rollNumber: { contains: search, mode: 'insensitive' } } },
+          { posting: { companyName: { contains: search, mode: 'insensitive' } } },
+          { posting: { roleTitle: { contains: search, mode: 'insensitive' } } },
+        ];
+      }
+      if (status && status.toLowerCase() !== 'all') {
+        where.status = status;
+      }
+      if (postingId && postingId.toLowerCase() !== 'all') {
+        where.postingId = postingId;
+      }
+      if (needsAction) {
+        where.AND = [
+          ...(where.AND || []),
+          {
+            OR: [
+              {
+                status: 'Accepted',
+                OR: [
+                  { mentorStaffId: null },
+                  { supervisorTokens: { none: { revokedAt: null } } },
+                ],
+              },
+              { submissions: { some: { status: { not: 'Reviewed' } } } },
+            ],
+          },
+        ];
+      }
+    }
+
+    const { page, pageSize, skip, take, orderBy } = paged
+      ? parsePaging(query, ['createdAt', 'status'], 'createdAt:desc')
+      : { page: 1, pageSize: undefined, skip: undefined, take: undefined, orderBy: { createdAt: 'desc' as const } };
+
+    const [items, total] = await Promise.all([
+      this.prisma.internshipApplication.findMany({
+        where,
+        include: {
+          posting: { include: { milestones: { orderBy: { order: 'asc' } } } },
+          student: {
+            select: {
+              id: true,
+              rollNumber: true,
+              firstName: true,
+              lastName: true,
+              email: true,
+              phone: true,
+              program: { select: { name: true } },
+              cohort: { select: { name: true } },
+              section: { select: { name: true } },
+            },
+          },
+          mentor: { select: { id: true, firstName: true, lastName: true, designation: true } },
+          resumeFile: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+          submissions: {
+            include: {
+              milestone: true,
+              file: { select: { id: true, originalName: true } },
+            },
+          },
+          supervisorTokens: {
+            where: { revokedAt: null },
+            select: { id: true, supervisorName: true, supervisorEmail: true, expiresAt: true, createdAt: true },
+          },
+        },
+        orderBy,
+        ...(paged ? { skip, take } : {}),
+      }),
+      paged ? this.prisma.internshipApplication.count({ where }) : Promise.resolve(0),
+    ]);
+
+    if (!paged) return items;
+
+    let counts: Record<string, number> | undefined;
+    if (String(query?.withCounts) === 'true' || String(query?.withCounts) === '1') {
+      const [grouped, needsActionCount] = await Promise.all([
+        this.prisma.internshipApplication.groupBy({
+          by: ['status'],
+          where: baseWhere,
+          _count: { _all: true },
+        }),
+        this.prisma.internshipApplication.count({
+          where: {
+            ...baseWhere,
+            OR: [
+              {
+                status: 'Accepted',
+                OR: [
+                  { mentorStaffId: null },
+                  { supervisorTokens: { none: { revokedAt: null } } },
+                ],
+              },
+              { submissions: { some: { status: { not: 'Reviewed' } } } },
+            ],
+          },
+        }),
+      ]);
+      counts = { all: 0, Applied: 0, Selected: 0, Accepted: 0, Completed: 0, Rejected: 0, Declined: 0, NeedsAction: needsActionCount };
+      for (const g of grouped) {
+        counts.all += g._count._all;
+        counts[g.status] = g._count._all;
+      }
+    }
+
+    return pagedResult(items, total, page, pageSize!, { counts });
+  }
+
+  async exportInternshipApplications(tenantId: string, user: any, query: any, res: any) {
     const role = String(user?.baseRole || user?.role || '').toUpperCase();
     const userId = user?.id || user?.userId || user?.sub;
     const where: any = { tenantId };
     if (role === 'FACULTY' && userId) {
       const staff = await this.prisma.staffProfile.findFirst({ where: { tenantId, userId }, select: { id: true } });
-      if (!staff) return [];
-      where.mentorStaffId = staff.id;
+      if (staff) where.mentorStaffId = staff.id;
+      else where.id = '00000000-0000-0000-0000-000000000000';
     }
+    const search = String(query?.search || '').trim();
+    const status = String(query?.status || '').trim();
+    const postingId = String(query?.postingId || '').trim();
+    if (search) {
+      where.OR = [
+        { student: { firstName: { contains: search, mode: 'insensitive' } } },
+        { student: { lastName: { contains: search, mode: 'insensitive' } } },
+        { student: { rollNumber: { contains: search, mode: 'insensitive' } } },
+        { posting: { companyName: { contains: search, mode: 'insensitive' } } },
+        { posting: { roleTitle: { contains: search, mode: 'insensitive' } } },
+      ];
+    }
+    if (status && status.toLowerCase() !== 'all') where.status = status;
+    if (postingId && postingId.toLowerCase() !== 'all') where.postingId = postingId;
 
-    return this.prisma.internshipApplication.findMany({
+    const rows = await this.prisma.internshipApplication.findMany({
       where,
       include: {
-        posting: { include: { milestones: { orderBy: { order: 'asc' } } } },
-        student: {
-          select: {
-            id: true,
-            rollNumber: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            phone: true,
-            program: { select: { name: true } },
-            cohort: { select: { name: true } },
-            section: { select: { name: true } },
-          },
-        },
-        mentor: { select: { id: true, firstName: true, lastName: true, designation: true } },
-        resumeFile: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
-        submissions: {
-          include: {
-            milestone: true,
-            file: { select: { id: true, originalName: true } },
-          },
-        },
-        supervisorTokens: {
-          where: { revokedAt: null },
-          select: { id: true, supervisorName: true, supervisorEmail: true, expiresAt: true, createdAt: true },
-        },
+        posting: { select: { companyName: true, roleTitle: true } },
+        student: { select: { rollNumber: true, firstName: true, lastName: true, program: { select: { name: true } } } },
+        mentor: { select: { firstName: true, lastName: true } },
       },
       orderBy: { createdAt: 'desc' },
+      take: EXPORT_ROW_CAP + 1,
+    });
+
+    return sendTabularExport(res, {
+      format: query?.format === 'csv' ? 'csv' : 'xlsx',
+      filename: 'internship-applications',
+      sheetName: 'Internship Applications',
+      columns: [
+        { header: 'Roll Number', value: (a) => a.student?.rollNumber || 'N/A' },
+        { header: 'Student Name', value: (a) => `${a.student?.firstName || ''} ${a.student?.lastName || ''}`.trim() },
+        { header: 'Program', value: (a) => a.student?.program?.name || '' },
+        { header: 'Company', value: (a) => a.posting?.companyName || '' },
+        { header: 'Role', value: (a) => a.posting?.roleTitle || '' },
+        { header: 'Status', value: (a) => a.status || 'Applied' },
+        { header: 'Faculty Mentor', value: (a) => (a.mentor ? `${a.mentor.firstName} ${a.mentor.lastName || ''}`.trim() : 'Unassigned') },
+        { header: 'Applied Date', value: (a) => formatDateDDMMYYYY(a.createdAt) },
+      ],
+      rows,
     });
   }
 

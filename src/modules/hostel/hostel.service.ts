@@ -4,6 +4,7 @@ import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 import { generateTenantInvoiceNumber } from '../../common/helpers/invoice-number.helper';
+import { ListQuery, parsePaging, isPagedRequest, pagedResult } from '../../common/helpers/paging.helper';
 
 @Injectable()
 export class HostelService {
@@ -38,8 +39,8 @@ export class HostelService {
         name: dto.name,
         type: dto.type || 'BOYS',
         location: dto.location || 'Campus Quadrangle',
-        wardenName: dto.wardenName || dto.warden_name || 'Hostel Warden',
-        wardenContact: dto.wardenContact || dto.warden_contact || '+91 98450 11001',
+        wardenName: dto.wardenName || dto.warden_name || '',
+        wardenContact: dto.wardenContact || dto.warden_contact || '',
         capacity: Number(dto.capacity || 0),
       },
     });
@@ -135,10 +136,17 @@ export class HostelService {
       include: { hostel: true },
     });
 
-    await this.prisma.hostel.update({
-      where: { id: room.hostelId },
-      data: { capacity: { increment: room.capacity } },
-    });
+    const [hostel, rooms] = await Promise.all([
+      this.prisma.hostel.findFirst({ where: { id: room.hostelId }, select: { capacity: true } }),
+      this.prisma.hostelRoom.findMany({ where: { hostelId: room.hostelId, tenantId }, select: { capacity: true } }),
+    ]);
+    const roomsTotalCap = rooms.reduce((sum, r) => sum + Number(r.capacity || 0), 0);
+    if (roomsTotalCap > Number(hostel?.capacity || 0)) {
+      await this.prisma.hostel.update({
+        where: { id: room.hostelId },
+        data: { capacity: roomsTotalCap },
+      });
+    }
 
     await this.auditService?.log({
       tenantId,
@@ -184,7 +192,28 @@ export class HostelService {
   async deleteRoom(tenantId: string, id: string) {
     const existing = await this.prisma.hostelRoom.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Hostel room not found in this institution');
-    const deleted = await this.prisma.hostelRoom.delete({ where: { id } });
+
+    const activeCount = await this.prisma.hostelAllocation.count({
+      where: { tenantId, roomId: id, status: { in: ['ACTIVE', 'Active'] } },
+    });
+    if (activeCount > 0 || existing.occupied > 0) {
+      throw new BadRequestException('Cannot delete a room with active student allotments. Vacate students first.');
+    }
+
+    const deleted = await this.prisma.$transaction(async (tx) => {
+      const removed = await tx.hostelRoom.delete({ where: { id } });
+      if (existing.hostelId && existing.capacity > 0) {
+        const hostel = await tx.hostel.findUnique({ where: { id: existing.hostelId }, select: { capacity: true } });
+        if (hostel) {
+          await tx.hostel.update({
+            where: { id: existing.hostelId },
+            data: { capacity: Math.max(0, Number(hostel.capacity || 0) - Number(existing.capacity || 0)) },
+          });
+        }
+      }
+      return removed;
+    });
+
     await this.auditService?.log({
       tenantId,
       module: 'Hostel',
@@ -198,33 +227,65 @@ export class HostelService {
   }
 
   // --- ALLOCATIONS ---
-  async findAllocations(tenantId: string, roomId?: string, studentId?: string) {
+  private buildAllocationWhere(tenantId: string, query?: ListQuery & { roomId?: string; studentId?: string }) {
+    const where: any = {
+      tenantId,
+      status: 'ACTIVE',
+      ...(query?.roomId && query.roomId !== 'ALL' ? { roomId: query.roomId } : {}),
+      ...(query?.studentId ? { studentId: query.studentId } : {}),
+    };
+    const searchTerm = String(query?.search || '').trim();
+    if (searchTerm) {
+      where.OR = [
+        { student: { rollNumber: { contains: searchTerm, mode: 'insensitive' } } },
+        { student: { firstName: { contains: searchTerm, mode: 'insensitive' } } },
+        { student: { lastName: { contains: searchTerm, mode: 'insensitive' } } },
+        { room: { roomNumber: { contains: searchTerm, mode: 'insensitive' } } },
+        { room: { hostel: { name: { contains: searchTerm, mode: 'insensitive' } } } },
+      ];
+    }
+    return where;
+  }
+
+  async findAllocations(tenantId: string, roomIdOrQuery?: string | (ListQuery & { roomId?: string; studentId?: string }), studentId?: string) {
+    const query: ListQuery & { roomId?: string; studentId?: string } =
+      typeof roomIdOrQuery === 'object' ? roomIdOrQuery : { roomId: roomIdOrQuery, studentId };
+    const where = this.buildAllocationWhere(tenantId, query);
+    const include = {
+      room: { include: { hostel: true } },
+      student: {
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          rollNumber: true,
+          email: true,
+          phone: true,
+          program: { select: { name: true } },
+        },
+      },
+    };
+    if (!isPagedRequest(query)) {
+      return this.prisma.hostelAllocation.findMany({ where, include, orderBy: { createdAt: 'desc' } });
+    }
+    const { page, pageSize, skip, take, orderBy } = parsePaging(query, ['createdAt'], 'createdAt:desc');
+    const [items, total] = await Promise.all([
+      this.prisma.hostelAllocation.findMany({ where, skip, take, orderBy, include }),
+      this.prisma.hostelAllocation.count({ where }),
+    ]);
+    return pagedResult(items, total, page, pageSize);
+  }
+
+  async exportAllocations(tenantId: string, query?: ListQuery & { roomId?: string; studentId?: string }) {
+    const where = this.buildAllocationWhere(tenantId, query);
     return this.prisma.hostelAllocation.findMany({
-      where: {
-        tenantId,
-        status: 'ACTIVE',
-        ...(roomId ? { roomId } : {}),
-        ...(studentId ? { studentId } : {}),
-      },
-      include: {
-        room: {
-          include: {
-            hostel: true,
-          },
-        },
-        student: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            rollNumber: true,
-            email: true,
-            phone: true,
-            program: { select: { name: true } },
-          },
-        },
-      },
+      where,
+      take: 50_001,
       orderBy: { createdAt: 'desc' },
+      include: {
+        room: { include: { hostel: true } },
+        student: { select: { firstName: true, lastName: true, rollNumber: true, program: { select: { name: true } } } },
+      },
     });
   }
 
@@ -273,69 +334,99 @@ export class HostelService {
       );
     }
 
-    const existing = await this.prisma.hostelAllocation.findFirst({
-      where: { tenantId, studentId, status: 'ACTIVE' },
-    });
+    const result = await this.prisma.$transaction(async (tx) => {
+      const freshRoom = await tx.hostelRoom.findFirst({ where: { id: roomId, tenantId } });
+      if (!freshRoom) throw new NotFoundException('Hostel room not found in this institution.');
 
-    if (existing) {
-      await this.prisma.hostelAllocation.update({
-        where: { id: existing.id },
-        data: { status: 'TRANSFERRED' },
+      const existing = await tx.hostelAllocation.findFirst({
+        where: { tenantId, studentId, status: 'ACTIVE' },
       });
-      await this.prisma.hostelRoom.update({
-        where: { id: existing.roomId },
-        data: { occupied: { decrement: 1 } },
+
+      const activeInTarget = await tx.hostelAllocation.findMany({
+        where: { tenantId, roomId, status: 'ACTIVE' },
+        select: { bedNumber: true, studentId: true },
       });
-    }
 
-    const allocation = await this.prisma.hostelAllocation.create({
-      data: {
-        tenantId,
-        roomId,
-        studentId,
-        bedNumber: dto.bedNumber || dto.bed_number || 'Bed 1',
-        allocatedTill: dto.allocatedTill ? new Date(dto.allocatedTill) : new Date('2027-05-31'),
-        status: 'ACTIVE',
-      },
-      include: { room: true, student: true },
-    });
+      const occupiedCount = activeInTarget.filter((a) => a.studentId !== studentId).length;
+      if (occupiedCount >= freshRoom.capacity) {
+        throw new BadRequestException(`Room ${freshRoom.roomNumber} is full (${occupiedCount}/${freshRoom.capacity} beds occupied).`);
+      }
 
-    const nextOccupied = room.occupied + 1;
-    await this.prisma.hostelRoom.update({
-      where: { id: roomId },
-      data: {
-        occupied: nextOccupied,
-        status: nextOccupied >= room.capacity ? 'OCCUPIED' : 'AVAILABLE',
-      },
-    });
+      const normBed = (b: any) => String(b || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+      const takenBeds = new Set(activeInTarget.filter((a) => a.studentId !== studentId).map((a) => normBed(a.bedNumber)));
+      let chosenBed = String(dto.bedNumber || dto.bed_number || '').trim();
+      if (chosenBed && takenBeds.has(normBed(chosenBed))) {
+        throw new BadRequestException(`Bed "${chosenBed}" is already occupied in room ${freshRoom.roomNumber}.`);
+      }
+      if (!chosenBed) {
+        for (let b = 1; b <= freshRoom.capacity; b++) {
+          const candidate = `Bed ${b}`;
+          if (!takenBeds.has(normBed(candidate))) {
+            chosenBed = candidate;
+            break;
+          }
+        }
+        if (!chosenBed) chosenBed = `Bed ${occupiedCount + 1}`;
+      }
 
-    const fee = Number(room.monthlyFee ?? 0);
-    let invoice: any = null;
-    if (fee > 0) {
-      const invNum = await generateTenantInvoiceNumber(this.prisma, tenantId);
-      const [activeYear, studentRow] = await Promise.all([
-        getActiveAcademicYear(this.prisma, tenantId, true),
-        this.prisma.studentProfile.findFirst({
-          where: { id: studentId, tenantId },
-          select: { currentSemester: true },
-        }),
-      ]);
-      invoice = await this.prisma.studentInvoice.create({
+      if (existing) {
+        await tx.hostelAllocation.update({
+          where: { id: existing.id },
+          data: { status: 'TRANSFERRED' },
+        });
+        await tx.hostelRoom.update({
+          where: { id: existing.roomId },
+          data: { occupied: { decrement: 1 }, status: 'AVAILABLE' },
+        });
+      }
+
+      const allocation = await tx.hostelAllocation.create({
         data: {
           tenantId,
+          roomId,
           studentId,
-          invoiceNumber: invNum,
-          title: `Hostel Fee: Room ${room.roomNumber}`,
-          academicYear: activeYear?.name || String(new Date().getUTCFullYear()),
-          semester: String(studentRow?.currentSemester || 1),
-          totalAmount: fee,
-          paidAmount: 0,
-          balanceAmount: fee,
-          dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
-          status: 'PENDING',
+          bedNumber: chosenBed,
+          allocatedTill: dto.allocatedTill ? new Date(dto.allocatedTill) : new Date('2027-05-31'),
+          status: 'ACTIVE',
+        },
+        include: { room: true, student: true },
+      });
+
+      const nextOccupied = occupiedCount + 1;
+      await tx.hostelRoom.update({
+        where: { id: roomId },
+        data: {
+          occupied: nextOccupied,
+          status: nextOccupied >= freshRoom.capacity ? 'OCCUPIED' : 'AVAILABLE',
         },
       });
-    }
+
+      const fee = Number(freshRoom.monthlyFee ?? 0);
+      let invoice: any = null;
+      if (fee > 0) {
+        const invNum = await generateTenantInvoiceNumber(tx, tenantId);
+        const activeYear = await getActiveAcademicYear(tx, tenantId, true);
+        invoice = await tx.studentInvoice.create({
+          data: {
+            tenantId,
+            studentId,
+            invoiceNumber: invNum,
+            title: `Hostel Fee: Room ${freshRoom.roomNumber}`,
+            academicYear: activeYear?.name || String(new Date().getUTCFullYear()),
+            semester: String(targetStudent?.currentSemester || 1),
+            totalAmount: fee,
+            paidAmount: 0,
+            balanceAmount: fee,
+            dueDate: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000),
+            status: 'PENDING',
+          },
+        });
+      }
+
+      return { allocation, invoice };
+    });
+
+    const { allocation, invoice } = result;
 
     await this.auditService?.log({
       tenantId,
@@ -385,22 +476,64 @@ export class HostelService {
   }
 
   // --- OUTINGS & GATEPASSES ---
-  async findOutings(tenantId: string, status?: string, studentId?: string) {
+  private buildOutingWhere(tenantId: string, query?: ListQuery & { status?: string; studentId?: string }) {
+    const where: any = {
+      tenantId,
+      ...(query?.status && query.status !== 'all' && query.status !== 'ALL' ? { status: query.status } : {}),
+      ...(query?.studentId ? { studentId: query.studentId } : {}),
+    };
+    const searchTerm = String(query?.search || '').trim();
+    if (searchTerm) {
+      where.OR = [
+        { purpose: { contains: searchTerm, mode: 'insensitive' } },
+        { student: { rollNumber: { contains: searchTerm, mode: 'insensitive' } } },
+        { student: { firstName: { contains: searchTerm, mode: 'insensitive' } } },
+        { student: { lastName: { contains: searchTerm, mode: 'insensitive' } } },
+      ];
+    }
+    return where;
+  }
+
+  async findOutings(tenantId: string, statusOrQuery?: string | (ListQuery & { status?: string; studentId?: string }), studentId?: string) {
+    const query: ListQuery & { status?: string; studentId?: string } =
+      typeof statusOrQuery === 'object' ? statusOrQuery : { status: statusOrQuery, studentId };
+    const where = this.buildOutingWhere(tenantId, query);
+    const include = {
+      student: { select: { id: true, firstName: true, lastName: true, rollNumber: true, phone: true } },
+    };
+    if (!isPagedRequest(query)) {
+      return this.prisma.hostelOuting.findMany({ where, include, orderBy: { outTime: 'desc' } });
+    }
+    const { page, pageSize, skip, take, orderBy } = parsePaging(query, ['outTime', 'status'], 'outTime:desc');
+    const wantCounts = query?.withCounts === 'status';
+    const countsWhere = { ...where };
+    delete countsWhere.status;
+    const [items, total, groups] = await Promise.all([
+      this.prisma.hostelOuting.findMany({ where, skip, take, orderBy, include }),
+      this.prisma.hostelOuting.count({ where }),
+      wantCounts ? this.prisma.hostelOuting.groupBy({ by: ['status'], where: countsWhere, _count: { _all: true } }) : Promise.resolve(null),
+    ]);
+    let counts: Record<string, number> | undefined;
+    if (groups) {
+      counts = {};
+      for (const r of groups as any[]) counts[String(r.status || 'PENDING')] = r._count?._all ?? 0;
+    }
+    return pagedResult(items, total, page, pageSize, counts ? { counts } : undefined);
+  }
+
+  async exportOutings(tenantId: string, query?: ListQuery & { status?: string; studentId?: string }) {
+    const where = this.buildOutingWhere(tenantId, query);
     return this.prisma.hostelOuting.findMany({
-      where: {
-        tenantId,
-        ...(status && status !== 'all' ? { status } : {}),
-        ...(studentId ? { studentId } : {}),
-      },
-      include: {
-        student: { select: { id: true, firstName: true, lastName: true, rollNumber: true, phone: true } },
-      },
+      where,
+      take: 50_001,
       orderBy: { outTime: 'desc' },
+      include: { student: { select: { firstName: true, lastName: true, rollNumber: true, phone: true } } },
     });
   }
 
   async createOuting(tenantId: string, dto: any) {
     const studentId = dto.studentId || dto.student_id;
+    await assertSameTenant(this.prisma, tenantId, [['studentProfile', studentId, 'Student']]);
 
     const created = await this.prisma.hostelOuting.create({
       data: {
@@ -408,6 +541,7 @@ export class HostelService {
         studentId,
         purpose: dto.purpose || dto.reason || 'General Campus Outing',
         outTime: dto.outTime || dto.out_time ? new Date(dto.outTime || dto.out_time) : new Date(),
+        expectedReturnTime: dto.expectedReturnTime || dto.expected_return_time ? new Date(dto.expectedReturnTime || dto.expected_return_time) : null,
         parentApproved: dto.parentApproved === true,
         status: dto.status || 'PENDING',
       },
@@ -477,6 +611,33 @@ export class HostelService {
     });
   }
 
+  // D5: the room types a student can ask for come from this college's own hostel rooms.
+  async getRoomOptionsForStudent(tenantId: string, studentId: string) {
+    const student = await this.prisma.studentProfile.findFirst({ where: { id: studentId, tenantId }, select: { gender: true } });
+    const g = String(student?.gender || '').toUpperCase();
+    const rooms = await this.prisma.hostelRoom.findMany({
+      where: { tenantId, status: { notIn: ['MAINTENANCE', 'Maintenance', 'CLOSED', 'Closed', 'INACTIVE', 'Inactive'] } },
+      select: { roomType: true, capacity: true, occupied: true, monthlyFee: true, hostel: { select: { id: true, name: true, type: true } } },
+    });
+    const fits = (hostelType: string) => {
+      const t = String(hostelType || '').toUpperCase();
+      if (!g) return true;
+      if (t.startsWith('BOY') || t === 'MALE') return g.startsWith('M');
+      if (t.startsWith('GIRL') || t === 'FEMALE') return g.startsWith('F');
+      return true; // co-ed or unspecified
+    };
+    const groups = new Map<string, { hostelId: string; hostelName: string; hostelType: string; roomType: string; monthlyFee: number; freeBeds: number }>();
+    for (const r of rooms) {
+      if (!r.hostel || !fits(r.hostel.type)) continue;
+      const fee = Number(r.monthlyFee || 0);
+      const key = `${r.hostel.id}|${r.roomType}|${fee}`;
+      const g2 = groups.get(key) || { hostelId: r.hostel.id, hostelName: r.hostel.name, hostelType: r.hostel.type, roomType: r.roomType, monthlyFee: fee, freeBeds: 0 };
+      g2.freeBeds += Math.max(0, Number(r.capacity || 0) - Number(r.occupied || 0));
+      groups.set(key, g2);
+    }
+    return Array.from(groups.values()).sort((a, b) => a.hostelName.localeCompare(b.hostelName) || a.monthlyFee - b.monthlyFee);
+  }
+
   async createHostelRequest(
     tenantId: string,
     studentId: string,
@@ -501,6 +662,17 @@ export class HostelService {
     const fromDate = dto?.fromDate ? new Date(dto.fromDate) : new Date();
     if (Number.isNaN(fromDate.getTime())) {
       throw new BadRequestException('Invalid move-in date.');
+    }
+
+    // D5: when the college has set up rooms, the request must name one of its room types (and hostel).
+    const options = await this.getRoomOptionsForStudent(tenantId, studentId);
+    if (options.length > 0) {
+      const wantType = String(dto?.roomType || '').trim();
+      const wantHostel = dto?.preferredHostelId || dto?.hostelId || null;
+      const match = options.find((o) => o.roomType === wantType && (!wantHostel || o.hostelId === wantHostel));
+      if (!match) {
+        throw new BadRequestException('Choose one of the room types offered by your college hostel.');
+      }
     }
 
     const created = await this.prisma.hostelRequest.create({
@@ -644,6 +816,15 @@ export class HostelService {
       let roomLabel = '';
 
       if (decision === 'Approved') {
+        const activeTransport = await tx.transportSubscription.findFirst({
+          where: { tenantId, studentId: req.studentId, status: { in: ['Active', 'ACTIVE', 'active'] } },
+          select: { id: true },
+        });
+        if (activeTransport) {
+          throw new BadRequestException(
+            'Student has an active transport subscription. Cancel transport before allotting a hostel bed.',
+          );
+        }
         const targetRoomId = dto?.roomId;
         if (!targetRoomId) {
           throw new BadRequestException('Please select a hostel room to allot.');
@@ -682,18 +863,19 @@ export class HostelService {
           where: { tenantId, roomId: room.id, status: { in: ['ACTIVE', 'Active'] } },
           select: { bedNumber: true },
         });
+        const normBed = (b: any) => String(b || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
         const takenBeds = new Set(
-          activeAllocs.map((a) => String(a.bedNumber || '').trim().toLowerCase()).filter(Boolean),
+          activeAllocs.map((a) => normBed(a.bedNumber)).filter(Boolean),
         );
         let bedNumber = String(dto?.bedNumber || '').trim();
         if (bedNumber) {
-          if (takenBeds.has(bedNumber.toLowerCase())) {
+          if (takenBeds.has(normBed(bedNumber))) {
             throw new BadRequestException(`Bed "${bedNumber}" is already occupied in this room.`);
           }
         } else {
           for (let i = 1; i <= room.capacity; i++) {
             const candidate = `Bed-${i}`;
-            if (!takenBeds.has(candidate.toLowerCase())) {
+            if (!takenBeds.has(normBed(candidate))) {
               bedNumber = candidate;
               break;
             }

@@ -33,7 +33,7 @@ export class FilesController {
   }
 
   @Post()
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF', 'STUDENT')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF', 'STUDENT', 'PARENT')
   @ApiConsumes('multipart/form-data')
   @ApiOperation({ summary: 'Upload a validated file (PDF, DOCX, PPTX, XLSX, JPG, PNG, ZIP, max 20 MB)' })
   @UseInterceptors(
@@ -55,7 +55,7 @@ export class FilesController {
   }
 
   @Get(':id')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF', 'STUDENT')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'Download a stored file after purpose-based authorization' })
   async downloadFile(
     @CurrentTenant() tenant: Tenant,

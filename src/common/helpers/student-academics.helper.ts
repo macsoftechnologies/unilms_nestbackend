@@ -1,4 +1,5 @@
 import { PrismaService } from '../../prisma/prisma.service';
+import { computeSubjectResult, isResultExam, isSupplementaryExam, loadInternalPctMap, rulesFromRegulation } from './result-calc.helper';
 
 // Standard AICTE/UGC 10-point grading scale
 const AICTE_GRADE_POINT_MAP: Record<string, number> = {
@@ -85,30 +86,61 @@ export function gradePointsForMark(
   return { grade: 'F', gradePoint: 0 };
 }
 
+export interface SubjectResultRow {
+  subjectId: string;
+  subjectCode: string;
+  subjectName: string;
+  credits: number;
+  semester: number;
+  grade: string;
+  gradePoint: number;
+  marksObtained: number; // external marks as entered
+  maxMarks: number; // external maximum as entered
+  internalMarks: number; // scaled to the internal share
+  internalMax: number;
+  externalMarks: number; // scaled to the external share
+  externalMax: number;
+  totalMarks: number; // out of 100
+  passed: boolean;
+  failReason: string | null;
+  isAbsent: boolean;
+  externalOnly: boolean; // no internal marks used
+  isSupplementary: boolean;
+  examId: string;
+  examName: string;
+}
+
+export interface SemesterSummary {
+  semester: number;
+  sgpa: number;
+  credits: number;
+  earnedCredits: number;
+  passedAll: boolean;
+}
+
+/**
+ * Results, SGPA and CGPA of one student from PUBLISHED regular / supplementary exams only
+ * (mid-terms never count). Each subject uses its latest attempt (a supplementary pass replaces
+ * the failed regular attempt). Final marks = internal + external by the batch's regulation
+ * (see result-calc.helper). SGPA = credit-weighted grade points of one semester;
+ * CGPA = the same over all semesters; failed subjects count with 0 points.
+ */
 export async function computeStudentCgpaAndBacklogs(
   prisma: PrismaService,
   tenantId: string,
   studentId: string,
 ): Promise<{
   cgpa: number;
+  sgpa: number;
   sgpaPending: boolean;
   totalCredits: number;
+  earnedCredits: number;
   activeBacklogs: number;
   setupIssues: string[];
-  latestResults: Array<{
-    subjectId: string;
-    subjectCode: string;
-    subjectName: string;
-    credits: number;
-    grade: string;
-    gradePoint: number;
-    marksObtained: number;
-    maxMarks: number;
-    isAbsent: boolean;
-    examName: string;
-  }>;
+  semesters: SemesterSummary[];
+  latestResults: SubjectResultRow[];
 }> {
-  const [marks, activeBacklogs, studentProfile] = await Promise.all([
+  const [allMarks, activeBacklogs, studentProfile, openMalpractice] = await Promise.all([
     prisma.examMark.findMany({
       where: {
         tenantId,
@@ -122,8 +154,8 @@ export async function computeStudentCgpaAndBacklogs(
       include: {
         schedule: {
           include: {
-            exam: { select: { id: true, title: true, semester: true, startDate: true, createdAt: true } },
-            subject: { select: { id: true, code: true, name: true, credits: true } },
+            exam: { select: { id: true, title: true, semester: true, startDate: true, createdAt: true, examType: true } },
+            subject: { select: { id: true, code: true, name: true, credits: true, semester: true } },
           },
         },
       },
@@ -137,11 +169,21 @@ export async function computeStudentCgpaAndBacklogs(
     }),
     prisma.studentProfile.findFirst({
       where: { id: studentId, tenantId },
-      select: { programId: true },
+      select: { programId: true, cohort: { select: { regulation: true } } },
     }),
+    (prisma as any).malpracticeCase?.findMany
+      ? (prisma as any).malpracticeCase.findMany({
+          where: { tenantId, studentId, status: { in: ['REPORTED', 'UNDER_REVIEW'] } },
+          select: { scheduleId: true },
+        })
+      : Promise.resolve([]),
   ]);
+  const withheldScheduleIds = new Set<string>((openMalpractice || []).map((x: any) => x.scheduleId));
 
-  // Keep only the latest published result per subject
+  // Only end-semester (regular) and supplementary exams decide results.
+  const marks = allMarks.filter((m) => isResultExam((m.schedule?.exam as any)?.examType));
+
+  // Keep only the latest attempt per subject
   const latestBySubject = new Map<string, (typeof marks)[number]>();
   for (const m of marks) {
     const subId = m.schedule?.subjectId;
@@ -198,24 +240,24 @@ export async function computeStudentCgpaAndBacklogs(
     }
   }
 
+  const rules = rulesFromRegulation((studentProfile as any)?.cohort?.regulation);
+  const internalMap = await loadInternalPctMap(
+    prisma,
+    tenantId,
+    [studentId],
+    latestMarks.map((m) => m.schedule?.subjectId).filter(Boolean) as string[],
+    () => rules,
+  );
+
   let weightedPoints = 0;
   let totalCredits = 0;
+  let earnedCredits = 0;
   const setupIssues: string[] = [];
-  const latestResults: Array<{
-    subjectId: string;
-    subjectCode: string;
-    subjectName: string;
-    credits: number;
-    grade: string;
-    gradePoint: number;
-    marksObtained: number;
-    maxMarks: number;
-    isAbsent: boolean;
-    examName: string;
-  }> = [];
+  const latestResults: SubjectResultRow[] = [];
+  const perSem = new Map<number, { points: number; credits: number; earned: number; passedAll: boolean }>();
 
   for (const m of latestMarks) {
-    const sub = m.schedule?.subject;
+    const sub = m.schedule?.subject as any;
     const rawCredits = sub?.credits !== null && sub?.credits !== undefined ? Number(sub.credits) : 0;
     if (!sub || rawCredits <= 0) {
       const label = sub?.code || sub?.name || m.schedule?.subjectId || 'Unknown subject';
@@ -223,21 +265,75 @@ export async function computeStudentCgpaAndBacklogs(
       continue;
     }
 
-    const scale = scaleBySchedule.get(m.scheduleId) || null;
-    const { grade, gradePoint } = gradePointsForMark(m, scale);
-    weightedPoints += gradePoint * rawCredits;
-    totalCredits += rawCredits;
+    const isWithheld = withheldScheduleIds.has(m.scheduleId);
+    const res = computeSubjectResult({
+      rules,
+      externalObtained: Number(m.marksObtained || 0),
+      externalMax: Number(m.maxMarks || 100),
+      isAbsent: Boolean(m.isAbsent),
+      internalPct: internalMap.has(`${studentId}:${sub.id}`) ? internalMap.get(`${studentId}:${sub.id}`)! : null,
+    });
+    let grade: string;
+    let gradePoint: number;
+    if (isWithheld) {
+      grade = 'RW';
+      gradePoint = 0;
+    } else if (res.isAbsent) {
+      grade = 'AB';
+      gradePoint = 0;
+    } else if (!res.passed) {
+      grade = 'F';
+      gradePoint = 0;
+    } else {
+      const scale = scaleBySchedule.get(m.scheduleId) || null;
+      const g = gradePointsForMark({ marksObtained: res.totalMarks, maxMarks: 100, isAbsent: false, grade: null }, scale);
+      grade = g.grade;
+      gradePoint = g.gradePoint;
+      if (gradePoint <= 0) {
+        // Passed by the regulation's rule but below every band: lowest pass grade.
+        grade = 'P';
+        gradePoint = 4;
+      }
+    }
+
+    const semester = Number((m.schedule?.exam as any)?.semester || sub.semester || 0) || 0;
+    if (!isWithheld) {
+      weightedPoints += gradePoint * rawCredits;
+      totalCredits += rawCredits;
+      if (res.passed) earnedCredits += rawCredits;
+    }
+    const ps = perSem.get(semester) || { points: 0, credits: 0, earned: 0, passedAll: true };
+    if (!isWithheld) {
+      ps.points += gradePoint * rawCredits;
+      ps.credits += rawCredits;
+      if (res.passed) ps.earned += rawCredits;
+      else ps.passedAll = false;
+    } else {
+      ps.passedAll = false;
+    }
+    perSem.set(semester, ps);
 
     latestResults.push({
       subjectId: sub.id,
       subjectCode: sub.code,
       subjectName: sub.name,
       credits: rawCredits,
+      semester,
       grade,
       gradePoint,
-      marksObtained: Number(m.marksObtained || 0),
+      marksObtained: isWithheld ? 0 : Number(m.marksObtained || 0),
       maxMarks: Number(m.maxMarks || 100),
-      isAbsent: Boolean(m.isAbsent),
+      internalMarks: isWithheld ? 0 : res.internalMarks,
+      internalMax: res.internalMax,
+      externalMarks: isWithheld ? 0 : res.externalMarks,
+      externalMax: res.externalMax,
+      totalMarks: isWithheld ? 0 : res.totalMarks,
+      passed: isWithheld ? false : res.passed,
+      failReason: isWithheld ? 'Result withheld pending malpractice review' : res.failReason,
+      isAbsent: res.isAbsent,
+      externalOnly: res.externalOnly,
+      isSupplementary: isSupplementaryExam((m.schedule?.exam as any)?.examType),
+      examId: m.schedule?.exam?.id || '',
       examName: m.schedule?.exam?.title || 'Published Examination',
     });
   }
@@ -259,8 +355,19 @@ export async function computeStudentCgpaAndBacklogs(
     }
   }
 
+  const semesters: SemesterSummary[] = Array.from(perSem.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([semester, v]) => ({
+      semester,
+      sgpa: v.credits > 0 ? Math.round((v.points / v.credits) * 100) / 100 : 0,
+      credits: v.credits,
+      earnedCredits: v.earned,
+      passedAll: v.passedAll,
+    }));
+  latestResults.sort((a, b) => a.semester - b.semester || a.subjectCode.localeCompare(b.subjectCode));
   const cgpa = totalCredits > 0 ? Math.round((weightedPoints / totalCredits) * 100) / 100 : 0;
-  return { cgpa, sgpaPending, totalCredits, activeBacklogs, setupIssues, latestResults };
+  const sgpa = semesters.length ? semesters[semesters.length - 1].sgpa : 0;
+  return { cgpa, sgpa, sgpaPending, totalCredits, earnedCredits, activeBacklogs, setupIssues, semesters, latestResults };
 }
 
 export function evaluateDriveEligibility(params: {

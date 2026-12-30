@@ -2,6 +2,7 @@ import { Injectable, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { getAuditContext } from './audit-context';
 import { AccessService } from '../access/access.service';
+import { sendTabularExport, formatDateDDMMYYYY, EXPORT_ROW_CAP } from '../helpers/export.helper';
 
 export type AuditAction =
   | 'CREATE'
@@ -386,5 +387,37 @@ export class AuditService {
       subModules: subModulesRaw.map((s) => s.subModule).filter(Boolean),
       actors: actorsRaw.map((a) => a.performedBy).filter(Boolean),
     };
+  }
+
+  async exportLogs(tenantId: string | undefined, query: any = {}, res: any) {
+    const where = this.buildWhereClause(tenantId, query);
+    const items = await this.prisma.auditLog.findMany({
+      where,
+      orderBy: { performedAt: 'desc' },
+      take: EXPORT_ROW_CAP + 1,
+    });
+
+    const maskRow = (r: any) =>
+      String(r?.fieldChanged || '').toLowerCase() === 'password' ||
+      String(r?.fieldChanged || '').toLowerCase() === 'account password';
+
+    return sendTabularExport(res, {
+      format: query?.format === 'csv' ? 'csv' : 'xlsx',
+      filename: 'audit-trail-logs',
+      sheetName: 'Audit Trail Logs',
+      columns: [
+        { header: 'Date & Time', value: (r: any) => r.performedAt ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }).format(new Date(r.performedAt)) : '' },
+        { header: 'Module', value: (r: any) => r.module || '' },
+        { header: 'Section', value: (r: any) => r.subModule || '' },
+        { header: 'Activity Type', value: (r: any) => r.action || '' },
+        { header: 'Record', value: (r: any) => r.recordLabel || r.recordId || '' },
+        { header: 'Done By', value: (r: any) => r.performedBy || '' },
+        { header: 'What Changed', value: (r: any) => r.fieldChanged || '' },
+        { header: 'Previous Value', value: (r: any) => (maskRow(r) ? 'Hidden for privacy' : (r.oldValue ?? '')) },
+        { header: 'New Value', value: (r: any) => (maskRow(r) ? 'Updated securely' : (r.newValue ?? '')) },
+        { header: 'IP Address', value: (r: any) => r.ipAddress || '' },
+      ],
+      rows: items,
+    });
   }
 }

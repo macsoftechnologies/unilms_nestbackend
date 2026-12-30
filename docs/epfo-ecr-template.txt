@@ -1,0 +1,15 @@
+# EPFO Electronic Challan-cum-Return (ECR 2.0) Format
+# Delimiter: #~#
+# Columns (11 fields per member line, no header row in uploaded .txt):
+# 1. UAN (12 digits)
+# 2. Member Name
+# 3. Gross Wages (rounded integer)
+# 4. EPF Wages (capped at ceiling unless on actual basic)
+# 5. EPS Wages (capped at 15000)
+# 6. EDLI Wages (capped at 15000)
+# 7. EPF Contribution (EE share) remitted
+# 8. EPS Contribution (ER share) remitted
+# 9. EPF-EPS Difference (ER share) remitted
+# 10. NCP Days (Non-Contributing Period / LOP days)
+# 11. Refund of Advances (0)
+FORMAT={{UAN}}#~#{{NAME}}#~#{{GROSS}}#~#{{EPF_WAGES}}#~#{{EPS_WAGES}}#~#{{EDLI_WAGES}}#~#{{EE_EPF}}#~#{{ER_EPS}}#~#{{ER_EPF_DIFF}}#~#{{NCP_DAYS}}#~#0

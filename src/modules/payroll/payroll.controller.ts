@@ -3,13 +3,16 @@ import {
   Get,
   Post,
   Put,
+  Patch,
   Delete,
   Body,
   Param,
   Query,
+  Res,
   UnauthorizedException,
   ForbiddenException,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
 import { PayrollService } from './payroll.service';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
@@ -74,6 +77,26 @@ export class PayrollController {
       query = { ...(query || {}), staffId: user.staffId };
     }
     return this.payrollService.findAllPayslips(tenantId, query);
+  }
+
+  @Get('payslips/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
+  @ApiOperation({ summary: 'Export payslips as Excel/CSV' })
+  async exportPayslips(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const role = (user?.role || '').toUpperCase();
+    if (role === 'FACULTY' || role === 'STAFF') {
+      if (!user.staffId) {
+        throw new ForbiddenException('Staff identity not associated with user token.');
+      }
+      query = { ...(query || {}), staffId: user.staffId };
+    }
+    return this.payrollService.exportPayslips(tenantId, query, res);
   }
 
   // ==========================================
@@ -144,5 +167,197 @@ export class PayrollController {
   async deleteStructure(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
     return this.payrollService.deleteStructure(tenantId, id);
+  }
+
+  // ==========================================
+  // F5: STATUTORY SETTINGS, DECLARATIONS, APPROVAL & REPORTS
+  // ==========================================
+  @Get('statutory-settings')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  getStatutorySettings(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query('fy') fy?: string) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.payrollService.getOrInitStatutorySettings(tenantId, fy);
+  }
+
+  @Put('statutory-settings')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  upsertStatutorySettings(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.payrollService.upsertStatutorySettings(tenantId, dto);
+  }
+
+  @Get('tax-declarations')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'FACULTY', 'SUPER_ADMIN')
+  getTaxDeclarations(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('fy') fy?: string,
+    @Query('staffId') staffId?: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const role = String(user?.baseRole || user?.role || '').toUpperCase();
+    const isAdmin = role === 'CAMPUS_ADMIN' || role === 'SUPER_ADMIN' || Boolean(user?.isOrgAdmin) || Boolean(user?.actingAsAdmin);
+    const targetStaffId = isAdmin ? staffId : user?.staffId;
+    if (!isAdmin && !targetStaffId) throw new ForbiddenException('Staff identity not found.');
+    return this.payrollService.getTaxDeclarations(tenantId, fy, targetStaffId);
+  }
+
+  @Put('tax-declarations')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'FACULTY', 'SUPER_ADMIN')
+  upsertTaxDeclaration(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    const role = String(user?.baseRole || user?.role || '').toUpperCase();
+    const isAdmin = role === 'CAMPUS_ADMIN' || role === 'SUPER_ADMIN' || Boolean(user?.isOrgAdmin) || Boolean(user?.actingAsAdmin);
+    const targetStaffId = isAdmin && dto?.staffId ? String(dto.staffId) : user?.staffId;
+    if (!targetStaffId) throw new ForbiddenException('Staff identity not found.');
+    return this.payrollService.upsertTaxDeclaration(tenantId, targetStaffId, dto);
+  }
+
+  @Patch('staff/:staffId/statutory')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  updateStaffStatutory(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('staffId') staffId: string,
+    @Body() dto: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.payrollService.updateStaffStatutory(tenantId, staffId, dto);
+  }
+
+  @Post('runs/:id/approve')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  approveRun(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.payrollService.approveRun(tenantId, id, user);
+  }
+
+  @Get('runs/:id/register')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  exportSalaryRegister(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.payrollService.exportSalaryRegister(tenantId, id, res);
+  }
+
+  @Get('runs/:id/bank-transfer')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  exportBankTransfer(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.payrollService.exportBankTransferCsv(tenantId, id, res);
+  }
+
+  @Get('runs/:id/pf-ecr')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  exportPfEcr(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.payrollService.exportPfEcr(tenantId, id, res);
+  }
+
+  @Get('runs/:id/esi-summary')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  exportEsiSummary(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.payrollService.exportEsiSummary(tenantId, id, res);
+  }
+
+  @Get('runs/:id/pt-summary')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  exportPtSummary(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.payrollService.exportPtSummary(tenantId, id, res);
+  }
+
+  @Get('runs/:id/tds-summary')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  exportTdsSummary(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.payrollService.exportTdsSummary(tenantId, id, res);
+  }
+
+  @Get('form16')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'FACULTY', 'SUPER_ADMIN')
+  getForm16(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('fy') fy: string,
+    @Query('staffId') staffId?: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const role = String(user?.baseRole || user?.role || '').toUpperCase();
+    const isAdmin = role === 'CAMPUS_ADMIN' || role === 'SUPER_ADMIN' || Boolean(user?.isOrgAdmin) || Boolean(user?.actingAsAdmin);
+    const targetStaffId = isAdmin ? staffId : user?.staffId;
+    if (!isAdmin && !targetStaffId) throw new ForbiddenException('Staff identity not found.');
+    return this.payrollService.getForm16Summary(tenantId, fy, targetStaffId);
+  }
+}
+
+@ApiTags('Operations & HR: Designations')
+@ApiHeader({ name: 'X-Tenant-Code', description: 'Institution Identifier' })
+@Controller('hr')
+export class HrDesignationsController {
+  constructor(private readonly payrollService: PayrollService) {}
+
+  @Get('designations')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'List standard and college-specific HR designations' })
+  async getDesignations(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = tenant?.id || user?.tenantId;
+    if (!tenantId) {
+      throw new UnauthorizedException('Tenant context required.');
+    }
+    return this.payrollService.getDesignations(tenantId);
+  }
+
+  @Get('policies')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Employment types and leave policies from HR Settings' })
+  async getHrPolicies(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = tenant?.id || user?.tenantId;
+    if (!tenantId) throw new UnauthorizedException('Tenant context required.');
+    return this.payrollService.getHrPolicies(tenantId);
+  }
+
+  @Get('leave-balance')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Leave types and balance of one staff member for the year' })
+  async getLeaveBalance(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('staffId') staffId: string,
+    @Query('year') year?: string,
+  ) {
+    const tenantId = tenant?.id || user?.tenantId;
+    if (!tenantId) throw new UnauthorizedException('Tenant context required.');
+    return this.payrollService.getLeaveBalance(tenantId, staffId, year ? parseInt(year, 10) : undefined);
   }
 }

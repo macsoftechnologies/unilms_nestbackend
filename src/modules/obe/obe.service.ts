@@ -4,21 +4,35 @@ import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 
+/**
+ * Engineering Program Outcomes — NBA SAR 2025 (Graduate Attributes and Professional Competencies, GAPC 4.0).
+ * NBA replaced the earlier 12 POs with these 11. Titles follow NBA; descriptions are short summaries.
+ * Colleges should keep NBA's exact published wording: edit each PO on the "POs & PSOs" page if needed.
+ *
+ * PSOs are NOT seeded for any program: they are specific to each program and are written by its department.
+ */
 export const STANDARD_ENGINEERING_OUTCOMES = [
-  { code: 'PO1', title: 'Engineering Knowledge', description: 'Apply mathematics, natural sciences, and engineering fundamentals to solve complex engineering problems.' },
-  { code: 'PO2', title: 'Problem Analysis', description: 'Identify, formulate, review research literature, and analyze complex engineering problems reaching substantiated conclusions.' },
-  { code: 'PO3', title: 'Design & Development', description: 'Design solutions for complex problems and design system components or processes that meet specified public and safety needs.' },
-  { code: 'PO4', title: 'Complex Investigations', description: 'Use research-based knowledge and research methods including design of experiments and data analysis to synthesize conclusions.' },
-  { code: 'PO5', title: 'Modern Tool Usage', description: 'Create, select, and apply appropriate techniques, resources, and modern engineering and IT tools to complex activities.' },
-  { code: 'PO6', title: 'The Engineer and Society', description: 'Apply reasoning informed by contextual knowledge to assess societal, health, safety, legal, and cultural responsibilities.' },
-  { code: 'PO7', title: 'Environment & Sustainability', description: 'Understand the impact of professional engineering solutions in societal and environmental contexts, and demonstrate knowledge of sustainable development.' },
-  { code: 'PO8', title: 'Ethics & Professionalism', description: 'Apply ethical principles and commit to professional ethics, responsibilities, and norms of engineering practice.' },
-  { code: 'PO9', title: 'Individual and Team Work', description: 'Function effectively as an individual, and as a member or leader in diverse teams, and in multidisciplinary settings.' },
-  { code: 'PO10', title: 'Communication', description: 'Communicate effectively on complex engineering activities through technical reports, documentation, and presentations.' },
-  { code: 'PO11', title: 'Project Management & Finance', description: 'Demonstrate knowledge and understanding of engineering and management principles and apply them to manage projects.' },
-  { code: 'PO12', title: 'Life-long Learning', description: 'Recognize the need for, and have the preparation and ability to engage in independent and life-long learning.' },
-  { code: 'PSO1', title: 'Core Technical Competency', description: 'Formulate algorithms, data models, and scalable architectures for production computing environments.' },
-  { code: 'PSO2', title: 'Applied Innovation & Cloud Systems', description: 'Apply modern cloud platforms, distributed systems, and intelligent tooling to deliver real-world software solutions.' }
+  { code: 'PO1', title: 'Engineering Knowledge', description: 'Use mathematics, natural science, computing, engineering fundamentals and specialist knowledge to solve complex engineering problems.' },
+  { code: 'PO2', title: 'Problem Analysis', description: 'Identify, formulate, research and analyse complex engineering problems and reach substantiated conclusions, keeping sustainable development in view.' },
+  { code: 'PO3', title: 'Design/Development of Solutions', description: 'Design creative solutions to complex engineering problems, and systems, components or processes that meet identified needs with due regard to public health and safety, culture, society and the environment.' },
+  { code: 'PO4', title: 'Conduct Investigations of Complex Problems', description: 'Investigate complex engineering problems with research-based methods, including design of experiments, analysis and interpretation of data and synthesis of information, to reach valid conclusions.' },
+  { code: 'PO5', title: 'Engineering Tool Usage', description: 'Create, select and apply suitable techniques, resources and modern engineering and IT tools, including prediction and modelling, understanding their limitations.' },
+  { code: 'PO6', title: 'The Engineer and The World', description: 'Analyse and evaluate societal and environmental aspects — health, safety, legal, cultural, economic and sustainability — while solving complex engineering problems.' },
+  { code: 'PO7', title: 'Ethics', description: 'Apply ethical principles, commit to professional ethics and the norms of engineering practice, and respect diversity, inclusion and applicable national and international laws.' },
+  { code: 'PO8', title: 'Individual and Collaborative Team work', description: 'Work effectively as an individual and as a member or leader of diverse and multidisciplinary teams.' },
+  { code: 'PO9', title: 'Communication', description: 'Communicate effectively and inclusively about complex engineering activities with the engineering community and society, through reports, design documentation and presentations.' },
+  { code: 'PO10', title: 'Project Management and Finance', description: 'Apply engineering management principles and economic decision-making to manage projects, as a member or leader, in multidisciplinary settings.' },
+  { code: 'PO11', title: 'Life-Long Learning', description: 'Recognise the need for, and engage in, independent life-long learning, adapting to new and emerging technologies with critical thinking.' },
+];
+
+/** The previous (pre-2025) NBA engineering set, kept only to recognise programs seeded with it. */
+export const LEGACY_ENGINEERING_PO_CODES = ['PO1', 'PO2', 'PO3', 'PO4', 'PO5', 'PO6', 'PO7', 'PO8', 'PO9', 'PO10', 'PO11', 'PO12'];
+/** PSO titles the old templates used to seed; removed by scripts/update-outcomes-nba-2025.ts when unchanged and unmapped. */
+export const LEGACY_SEEDED_PSO_TITLES = [
+  'Core Technical Competency', 'Applied Innovation & Cloud Systems',
+  'Financial & Strategic Acumen', 'Digital Transformation & Supply Chain Operations',
+  'Hospital & Clinical Pharmacy Care', 'Drug Regulatory Affairs & Industrial QC',
+  'Applied Domain Investigation', 'Professional Practical Skill',
 ];
 
 export const STANDARD_MANAGEMENT_OUTCOMES = [
@@ -29,9 +43,7 @@ export const STANDARD_MANAGEMENT_OUTCOMES = [
   { code: 'PO5', title: 'Business Communication & Negotiation', description: 'Communicate complex managerial concepts persuasively through professional corporate reports, executive presentations, and cross-functional negotiations.' },
   { code: 'PO6', title: 'Ethics, Governance & CSR', description: 'Practice ethical decision-making, adhere to corporate governance principles, and champion social responsibility and environmental sustainability in business.' },
   { code: 'PO7', title: 'Innovation & Entrepreneurship', description: 'Identify emerging market opportunities, conceptualize scalable business models, and foster corporate intrapreneurship and new venture creation.' },
-  { code: 'PO8', title: 'Life-long Learning & Executive Agility', description: 'Commit to continuous professional development, executive learning, and adaptability in rapidly evolving global industry landscapes.' },
-  { code: 'PSO1', title: 'Financial & Strategic Acumen', description: 'Formulate capital budgeting decisions, corporate valuations, investment portfolios, risk hedges, and regulatory compliance strategies.' },
-  { code: 'PSO2', title: 'Digital Transformation & Supply Chain Operations', description: 'Leverage enterprise cloud ecosystems (ERP/CRM), digital marketing, and lean logistics to optimize end-to-end organizational operations.' }
+  { code: 'PO8', title: 'Life-long Learning & Executive Agility', description: 'Commit to continuous professional development, executive learning, and adaptability in rapidly evolving global industry landscapes.' }
 ];
 
 export const STANDARD_PHARMACY_OUTCOMES = [
@@ -45,9 +57,7 @@ export const STANDARD_PHARMACY_OUTCOMES = [
   { code: 'PO8', title: 'Communication Skills', description: 'Counsel patients and liaise with healthcare professionals regarding drug regimens and therapeutic outcomes.' },
   { code: 'PO9', title: 'The Pharmacist and Society', description: 'Apply contextual reasoning to assess public health issues, pharmacovigilance, and patient safety.' },
   { code: 'PO10', title: 'Environment & Sustainability', description: 'Understand the impact of pharmaceutical manufacturing waste and practice green chemistry principles.' },
-  { code: 'PO11', title: 'Life-long Learning', description: 'Keep abreast of advances in clinical therapeutics, biopharmaceutics, and global regulatory compliance.' },
-  { code: 'PSO1', title: 'Hospital & Clinical Pharmacy Care', description: 'Deliver evidence-based clinical pharmacy care, pharmacotherapy reviews, and therapeutic drug monitoring.' },
-  { code: 'PSO2', title: 'Drug Regulatory Affairs & Industrial QC', description: 'Prepare regulatory dossiers (CTD/eCTD) and oversee cGMP compliance in industrial formulation units.' }
+  { code: 'PO11', title: 'Life-long Learning', description: 'Keep abreast of advances in clinical therapeutics, biopharmaceutics, and global regulatory compliance.' }
 ];
 
 export const STANDARD_GENERAL_OUTCOMES = [
@@ -56,32 +66,110 @@ export const STANDARD_GENERAL_OUTCOMES = [
   { code: 'PO3', title: 'Analytical & Quantitative Reasoning', description: 'Interpret empirical data, scientific literature, and quantitative trends to substantiate conclusions.' },
   { code: 'PO4', title: 'Digital Literacy & Communication', description: 'Present complex information effectively across digital media, formal reports, and public discourse.' },
   { code: 'PO5', title: 'Ethics & Social Values', description: 'Uphold integrity, cultural empathy, and civic responsibility in scholarly and community endeavors.' },
-  { code: 'PO6', title: 'Self-Directed & Life-long Learning', description: 'Demonstrate the capacity for independent research and lifelong intellectual development.' },
-  { code: 'PSO1', title: 'Applied Domain Investigation', description: 'Execute rigorous domain-specific research methodologies to address societal and market needs.' },
-  { code: 'PSO2', title: 'Professional Practical Skill', description: 'Apply practical skills, specialized software, and professional practices for career readiness.' }
+  { code: 'PO6', title: 'Self-Directed & Life-long Learning', description: 'Demonstrate the capacity for independent research and lifelong intellectual development.' }
 ];
 
 export const STANDARD_PROGRAM_OUTCOMES = STANDARD_ENGINEERING_OUTCOMES;
 
-export function getStandardOutcomesForProgram(program?: {
-  code?: string;
-  name?: string;
-  type?: string;
-  department?: { code?: string; name?: string };
-}) {
-  if (!program) return STANDARD_ENGINEERING_OUTCOMES;
-  const text = `${program.code || ''} ${program.name || ''} ${program.type || ''} ${program.department?.name || ''} ${program.department?.code || ''}`.toUpperCase();
+/** What a program is accredited as. Decides which standard outcome list it gets. */
+export const ACCREDITATION_TYPES = ['ENGINEERING', 'MANAGEMENT', 'PHARMACY', 'COMPUTER_APPLICATIONS', 'ARCHITECTURE', 'GENERAL'] as const;
+export type AccreditationType = (typeof ACCREDITATION_TYPES)[number];
+export type OutcomeRow = { code: string; title: string; description: string };
 
-  if (text.includes('MBA') || text.includes('PGDM') || text.includes('MANAGEMENT') || text.includes('BBA') || text.includes('BUSINESS')) {
-    return STANDARD_MANAGEMENT_OUTCOMES;
+/**
+ * Built-in lists, used until the Super Admin saves the official wording
+ * (Super Admin → Settings → Master Data → Outcome Templates, platform setting `outcome_templates`).
+ * Only the engineering titles are NBA's exact titles; all descriptions here are summaries.
+ * COMPUTER_APPLICATIONS and ARCHITECTURE have no built-in list.
+ */
+export const BUILT_IN_OUTCOME_TEMPLATES: Record<AccreditationType, OutcomeRow[]> = {
+  ENGINEERING: STANDARD_ENGINEERING_OUTCOMES,
+  MANAGEMENT: STANDARD_MANAGEMENT_OUTCOMES,
+  PHARMACY: STANDARD_PHARMACY_OUTCOMES,
+  COMPUTER_APPLICATIONS: [],
+  ARCHITECTURE: [],
+  GENERAL: STANDARD_GENERAL_OUTCOMES,
+};
+
+export const OUTCOME_TEMPLATES_SETTING_KEY = 'outcome_templates';
+
+/** Version names of the built-in lists (stored on each program as outcomeVersion). */
+export const BUILT_IN_OUTCOME_VERSIONS: Record<AccreditationType, string | null> = {
+  ENGINEERING: 'NBA-ENG-2025',
+  MANAGEMENT: 'BUILTIN-MGMT-1',
+  PHARMACY: 'BUILTIN-PHARM-1',
+  COMPUTER_APPLICATIONS: null,
+  ARCHITECTURE: null,
+  GENERAL: 'BUILTIN-GEN-1',
+};
+
+export function normaliseAccreditationType(v: any): AccreditationType | null {
+  const t = String(v || '').trim().toUpperCase();
+  return (ACCREDITATION_TYPES as readonly string[]).includes(t) ? (t as AccreditationType) : null;
+}
+
+/** Old name-based guess. Used only for programs created before accreditationType existed. */
+export function guessAccreditationType(program?: {
+  code?: string; name?: string; type?: string; department?: { code?: string; name?: string } | null;
+}): AccreditationType {
+  if (!program) return 'ENGINEERING';
+  const text = ` ${program.code || ''} ${program.name || ''} ${program.department?.name || ''} ${program.department?.code || ''} `.toUpperCase();
+  if (/MBA|PGDM|MANAGEMENT|\bBBA\b|BUSINESS ADMIN/.test(text)) return 'MANAGEMENT';
+  if (/PHARM/.test(text)) return 'PHARMACY';
+  if (/\bMCA\b|COMPUTER APPLICATION/.test(text)) return 'COMPUTER_APPLICATIONS';
+  if (/B\.?\s?ARCH\b|ARCHITECTURE/.test(text)) return 'ARCHITECTURE';
+  if (/B\.?\s?COM\b|M\.?\s?COM\b|COMMERCE|\bARTS\b|\bB\.A\.?\s|\bB\.?\s?SC\b|\bM\.?\s?SC\b/.test(text)) return 'GENERAL';
+  return 'ENGINEERING';
+}
+
+function cleanRows(rows: any): OutcomeRow[] {
+  if (!Array.isArray(rows)) return [];
+  const seen = new Set<string>();
+  const out: OutcomeRow[] = [];
+  for (const r of rows) {
+    const code = String(r?.code || '').trim().toUpperCase();
+    const title = String(r?.title || '').trim();
+    const description = String(r?.description || '').trim();
+    if (!code || !title || seen.has(code)) continue;
+    seen.add(code);
+    out.push({ code, title, description: description || title });
   }
-  if (text.includes('PHARM') || text.includes('PHARMA') || text.includes('CLINICAL PHARM')) {
-    return STANDARD_PHARMACY_OUTCOMES;
+  return out;
+}
+
+/** Saved official lists (platform setting), cleaned. */
+export async function getSavedOutcomeTemplates(prisma: PrismaService): Promise<Partial<Record<AccreditationType, OutcomeRow[]>>> {
+  const row = await prisma.platformSetting.findUnique({ where: { key: OUTCOME_TEMPLATES_SETTING_KEY } }).catch(() => null);
+  const raw: any = row?.value && typeof row.value === 'object' ? row.value : {};
+  const out: Partial<Record<AccreditationType, OutcomeRow[]>> = {};
+  for (const t of ACCREDITATION_TYPES) {
+    const rows = cleanRows(raw[t]);
+    if (rows.length > 0) out[t] = rows;
   }
-  if (text.includes('B.COM') || text.includes('BCOM') || text.includes('M.COM') || text.includes('MCOM') || text.includes('B.A') || text.includes('ARTS') || text.includes('COMMERCE')) {
-    return STANDARD_GENERAL_OUTCOMES;
+  return out;
+}
+
+/** The standard list for a program: the Super Admin's saved list for its type, else the built-in one. */
+export async function resolveOutcomeTemplate(
+  prisma: PrismaService,
+  program: { accreditationType?: string | null; code?: string; name?: string; type?: string; department?: any },
+): Promise<{ type: AccreditationType; source: 'PLATFORM' | 'BUILT_IN'; outcomes: OutcomeRow[]; version: string | null }> {
+  const type = normaliseAccreditationType(program?.accreditationType) || guessAccreditationType(program);
+  const saved = await getSavedOutcomeTemplates(prisma);
+  if (saved[type]?.length) {
+    const row = await prisma.platformSetting.findUnique({ where: { key: OUTCOME_TEMPLATES_SETTING_KEY } }).catch(() => null);
+    const stamp = row?.updatedAt ? new Date(row.updatedAt).toISOString().slice(0, 10) : 'saved';
+    return { type, source: 'PLATFORM', outcomes: saved[type]!, version: `${type}-OFFICIAL-${stamp}` };
   }
-  return STANDARD_ENGINEERING_OUTCOMES;
+  return { type, source: 'BUILT_IN', outcomes: BUILT_IN_OUTCOME_TEMPLATES[type], version: BUILT_IN_OUTCOME_VERSIONS[type] };
+}
+
+/** Sync helper kept for old callers: built-in list for the program's type. */
+export function getStandardOutcomesForProgram(program?: {
+  accreditationType?: string | null; code?: string; name?: string; type?: string; department?: { code?: string; name?: string } | null;
+}): OutcomeRow[] {
+  const type = normaliseAccreditationType(program?.accreditationType) || guessAccreditationType(program);
+  return BUILT_IN_OUTCOME_TEMPLATES[type];
 }
 
 @Injectable()
@@ -142,12 +230,27 @@ export class ObeService {
     ]);
 
     const deptIds = Array.from(new Set([staff.departmentId, hodDept?.id].filter(Boolean) as string[]));
-    const [deptPrograms, hodSubjects] = await Promise.all([
+    const [deptPrograms, hodSubjects, hodAllocs] = await Promise.all([
       deptIds.length > 0
         ? this.prisma.program.findMany({ where: { tenantId, departmentId: { in: deptIds } }, select: { id: true } })
         : Promise.resolve([]),
       hodDept?.id
-        ? this.prisma.subject.findMany({ where: { tenantId, departmentId: hodDept.id }, select: { id: true } })
+        ? this.prisma.subject.findMany({
+            where: {
+              tenantId,
+              OR: [{ departmentId: hodDept.id }, { program: { departmentId: hodDept.id } }],
+            },
+            select: { id: true },
+          })
+        : Promise.resolve([]),
+      hodDept?.id
+        ? this.prisma.facultySubjectAllocation.findMany({
+            where: {
+              tenantId,
+              OR: [{ subject: { departmentId: hodDept.id } }, { staff: { departmentId: hodDept.id } }],
+            },
+            select: { subjectId: true },
+          })
         : Promise.resolve([]),
     ]);
 
@@ -161,6 +264,7 @@ export class ObeService {
       new Set([
         ...allocs.map((a) => a.subjectId),
         ...hodSubjects.map((s) => s.id),
+        ...hodAllocs.map((a) => a.subjectId),
       ]),
     );
     return { programIds, subjectIds };
@@ -314,12 +418,31 @@ export class ObeService {
     if (existingCount > 0 && !force) return { seeded: 0, message: 'Program outcomes already exist.' };
 
     if (force && existingCount > 0) {
+      // Replace only the POs; the department's own PSOs are kept. Never delete POs that have CO–PO
+      // mappings (deleting them would silently wipe the mappings and every attainment built on them).
+      const existingPos = await this.prisma.programOutcome.findMany({
+        where: { tenantId, programId, NOT: { code: { startsWith: 'PSO', mode: 'insensitive' } } },
+        select: { id: true, code: true, _count: { select: { mappings: true } } },
+      });
+      const mapped = existingPos.filter((p) => p._count.mappings > 0);
+      if (mapped.length > 0) {
+        throw new BadRequestException(
+          `CO–PO mappings exist for ${mapped.map((p) => p.code).join(', ')}. Remove or re-map them first, or edit those POs one by one.`,
+        );
+      }
       await this.prisma.programOutcome.deleteMany({
-        where: { tenantId, programId },
+        where: { tenantId, programId, id: { in: existingPos.map((p) => p.id) } },
       });
     }
 
-    const template = getStandardOutcomesForProgram(program);
+    const resolved = await resolveOutcomeTemplate(this.prisma, program);
+    if (resolved.outcomes.length === 0) {
+      return {
+        seeded: 0,
+        message: `No standard outcome list is set for ${resolved.type.replace('_', ' ').toLowerCase()} programs. Ask the Super Admin to add it (Settings → Master Data → Outcome Templates), or add the POs here.`,
+      };
+    }
+    const template = resolved.outcomes;
     const data = template.map((po) => ({
       tenantId,
       programId,
@@ -333,7 +456,8 @@ export class ObeService {
       skipDuplicates: true,
     });
 
-    return { seeded: data.length, message: `${data.length} standard accredited outcomes provisioned for ${program.name}.` };
+    await this.prisma.program.update({ where: { id: programId }, data: { outcomeVersion: resolved.version } }).catch(() => null);
+    return { seeded: data.length, version: resolved.version, message: `${data.length} standard program outcomes provisioned for ${program.name}${resolved.version ? ` (${resolved.version})` : ''}. Add the department's PSOs on this page.` };
   }
 
   async findPos(tenantId: string, programId?: string, user?: any) {
@@ -667,6 +791,7 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
       cie: { target_percentage: 60, level_1: 50, level_2: 65, level_3: 80 },
       see: { target_percentage: 50, level_1: 50, level_2: 60, level_3: 75 },
       weights: { direct_weight: 80, indirect_weight: 20, cie_weight: 40, see_weight: 60 },
+      levels: { co_target: 2, po_target: 2 },
     };
     const row = await this.prisma.platformSetting.findUnique({
       where: { key: `${tenantId}:obe_attainment_targets` },
@@ -678,6 +803,7 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
       cie: { ...defaults.cie, ...(val.cie || {}) },
       see: { ...defaults.see, ...(val.see || {}) },
       weights: { ...defaults.weights, ...(val.weights || {}) },
+      levels: { ...defaults.levels, ...(val.levels || {}) },
     };
   }
 
@@ -701,20 +827,50 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
     return 0;
   }
 
+  /** Start / end dates of a named academic year (falls back to 1 June – 31 May). */
+  private async yearBounds(tenantId: string, academicYear: string): Promise<{ start: Date; end: Date }> {
+    const ay = await this.prisma.academicYear.findFirst({ where: { tenantId, name: academicYear } });
+    if (ay) return { start: ay.startDate, end: ay.endDate };
+    const m = /^(\d{4})/.exec(academicYear || '');
+    const y = m ? Number(m[1]) : new Date().getFullYear();
+    return { start: new Date(Date.UTC(y, 5, 1)), end: new Date(Date.UTC(y + 1, 4, 31, 23, 59, 59)) };
+  }
+
+  /**
+   * CO attainment of one subject for one academic year.
+   *  1. Internal tests / assignments of that year tagged with the CO: % of students at or above the
+   *     CO target marks % -> level 0–3 (CIE thresholds).
+   *  2. University exam (REGULAR exams of that year; absent = did not reach target): % of students at
+   *     or above the SEE target -> level 0–3 (SEE thresholds).
+   *  3. Direct = CIE level x CIE weight + SEE level x SEE weight.
+   *  4. Indirect = course exit survey: average rating of the CO's question / 5 x 3.
+   *  5. Final = Direct x direct weight + Indirect x indirect weight (Direct only when no survey answers).
+   *  6. Attained when Final >= CO target level.
+   */
   private async computeSubjectAttainment(
     tenantId: string,
     subjectId: string,
     targets: Awaited<ReturnType<ObeService['getObeTargets']>>,
-    academicYear?: string,
+    academicYear: string,
   ) {
-    const [cos, assessments, examMarks] = await Promise.all([
+    const bounds = await this.yearBounds(tenantId, academicYear);
+    const [cos, assessments, examMarks, exitSurvey] = await Promise.all([
       this.prisma.courseOutcome.findMany({
         where: { tenantId, subjectId },
         orderBy: { code: 'asc' },
         include: { mappings: { include: { programOutcome: true } } },
       }),
       this.prisma.continuousAssessment.findMany({
-        where: { tenantId, subjectId },
+        where: {
+          tenantId,
+          subjectId,
+          status: { notIn: ['DELETED', 'ARCHIVED', 'CANCELLED', 'deleted', 'archived', 'cancelled'] },
+          OR: [
+            { academicYear },
+            // rows created before the academicYear column existed and not back-filled
+            { academicYear: null, assessmentDate: { gte: bounds.start, lte: bounds.end } },
+          ],
+        },
         include: {
           marks: { select: { studentId: true, score: true, questionScoresJson: true } },
           submissions: {
@@ -726,18 +882,21 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
       this.prisma.examMark.findMany({
         where: {
           tenantId,
-          schedule: {
-            subjectId,
-            ...(academicYear ? { exam: { academicYear } } : {}),
-          },
+          schedule: { subjectId, exam: { academicYear, examType: 'REGULAR' } },
         },
         select: { marksObtained: true, maxMarks: true, isAbsent: true },
       }),
+      this.prisma.survey.findFirst({
+        where: { tenantId, kind: 'COURSE_EXIT', subjectId, academicYear },
+        include: { questions: true, responses: { select: { answers: true } } },
+        orderBy: { createdAt: 'desc' },
+      }),
     ]);
 
+    // Absent students count as not reaching the target (obtained 0).
     const seeScores = examMarks
-      .filter((m) => !m.isAbsent && Number(m.maxMarks || 0) > 0)
-      .map((m) => ({ obtained: Number(m.marksObtained || 0), max: Number(m.maxMarks || 0) }));
+      .filter((m) => Number(m.maxMarks || 0) > 0)
+      .map((m) => ({ obtained: m.isAbsent ? 0 : Number(m.marksObtained || 0), max: Number(m.maxMarks || 0) }));
     const seeMeeting = this.pctMeetingTarget(seeScores, Number(targets.see.target_percentage ?? 50));
     const seeInfo = seeMeeting
       ? {
@@ -749,6 +908,25 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
     const cieWeight = Number(targets.weights.cie_weight ?? 40);
     const seeWeight = Number(targets.weights.see_weight ?? 60);
     const splitTotal = cieWeight + seeWeight > 0 ? cieWeight + seeWeight : 100;
+    const directWeight = Number(targets.weights.direct_weight ?? 80);
+    const indirectWeight = Number(targets.weights.indirect_weight ?? 20);
+    const diTotal = directWeight + indirectWeight > 0 ? directWeight + indirectWeight : 100;
+    const coTargetLevel = Number(targets.levels?.co_target ?? 2);
+
+    // Indirect: average rating per CO question of the exit survey
+    const indirectByCo = new Map<string, { avg: number; count: number }>();
+    if (exitSurvey) {
+      for (const q of exitSurvey.questions) {
+        const code = String(q.coCode || '').toUpperCase().trim();
+        if (!code || q.type !== 'RATING_5') continue;
+        const ratings = exitSurvey.responses
+          .map((r) => Number((r.answers as any)?.[q.id]))
+          .filter((v) => Number.isFinite(v) && v >= 1 && v <= 5);
+        if (ratings.length) {
+          indirectByCo.set(code, { avg: ratings.reduce((a, b) => a + b, 0) / ratings.length, count: ratings.length });
+        }
+      }
+    }
 
     const coAttainments = cos.map((co) => {
       const coCode = co.code.toUpperCase().trim();
@@ -764,7 +942,8 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
         const qMap = Array.isArray(assess.questionCoMapJson) ? (assess.questionCoMapJson as any[]) : [];
         const matchingParts = qMap.filter((q) => String(q?.coCode || '').toUpperCase().trim() === coCode);
 
-        const isMapped = coList.includes(coCode) || matchingParts.length > 0;
+        const isUnmappedGeneral = coList.length === 0 && qMap.length === 0;
+        const isMapped = coList.includes(coCode) || matchingParts.length > 0 || isUnmappedGeneral;
         if (!isMapped) continue;
         mappedAssessmentsCount += 1;
 
@@ -811,61 +990,70 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
         }
       }
 
-      if (cieResults.length === 0) {
-        return {
-          coId: co.id,
-          code: co.code,
-          description: co.description,
-          bloomLevel: co.bloomLevel,
-          target: coTarget,
-          ciePct: null,
-          cieLevel: null,
-          seePct: seeInfo?.pctStudents ?? null,
-          seeLevel: seeInfo?.level ?? null,
-          directAttainment: null,
-          level: null,
-          mappedAssessmentsCount,
-          status: 'NOT_ASSESSED',
-          mappedPos: co.mappings.map((m) => ({
-            poId: m.poId,
-            poCode: m.programOutcome.code,
-            correlation: m.correlationLevel,
-          })),
-        };
-      }
-
-      const ciePct = cieResults.reduce((a, b) => a + b.pctStudents, 0) / cieResults.length;
-      const cieLevel = cieResults.reduce((a, b) => a + b.level, 0) / cieResults.length;
-
-      const directPct = seeInfo
-        ? (cieWeight * ciePct + seeWeight * seeInfo.pctStudents) / splitTotal
-        : ciePct;
-      const directLevel = seeInfo
-        ? (cieWeight * cieLevel + seeWeight * seeInfo.level) / splitTotal
-        : cieLevel;
-
-      const roundedPct = Number(directPct.toFixed(1));
-      const roundedLevel = Number(directLevel.toFixed(2));
-
-      return {
+      const indirect = indirectByCo.get(coCode) || null;
+      const indirectLevel = indirect ? Number(((indirect.avg / 5) * 3).toFixed(2)) : null;
+      const base = {
         coId: co.id,
         code: co.code,
         description: co.description,
         bloomLevel: co.bloomLevel,
         target: coTarget,
-        ciePct: Number(ciePct.toFixed(1)),
-        cieLevel: Number(cieLevel.toFixed(2)),
         seePct: seeInfo?.pctStudents ?? null,
         seeLevel: seeInfo?.level ?? null,
-        directAttainment: roundedPct,
-        level: roundedLevel,
+        indirectAvgRating: indirect ? Number(indirect.avg.toFixed(2)) : null,
+        indirectResponses: indirect?.count ?? 0,
+        indirectLevel,
         mappedAssessmentsCount,
-        status: roundedLevel >= 1.5 || roundedPct >= coTarget ? 'ATTAINED' : 'NOT_ATTAINED',
         mappedPos: co.mappings.map((m) => ({
           poId: m.poId,
           poCode: m.programOutcome.code,
           correlation: m.correlationLevel,
         })),
+      };
+
+      if (cieResults.length === 0 && !seeInfo) {
+        return {
+          ...base,
+          ciePct: null,
+          cieLevel: null,
+          directAttainment: null,
+          directLevel: null,
+          finalLevel: null,
+          level: null,
+          status: 'NOT_ASSESSED',
+        };
+      }
+
+      const ciePct = cieResults.length ? cieResults.reduce((a, b) => a + b.pctStudents, 0) / cieResults.length : null;
+      const cieLevel = cieResults.length ? cieResults.reduce((a, b) => a + b.level, 0) / cieResults.length : null;
+
+      let directPct: number;
+      let directLevel: number;
+      if (ciePct !== null && cieLevel !== null && seeInfo) {
+        directPct = (cieWeight * ciePct + seeWeight * seeInfo.pctStudents) / splitTotal;
+        directLevel = (cieWeight * cieLevel + seeWeight * seeInfo.level) / splitTotal;
+      } else if (ciePct !== null && cieLevel !== null) {
+        directPct = ciePct;
+        directLevel = cieLevel;
+      } else {
+        directPct = seeInfo!.pctStudents;
+        directLevel = seeInfo!.level;
+      }
+
+      const finalLevel = indirectLevel !== null
+        ? (directWeight * directLevel + indirectWeight * indirectLevel) / diTotal
+        : directLevel;
+      const roundedFinal = Number(finalLevel.toFixed(2));
+
+      return {
+        ...base,
+        ciePct: ciePct !== null ? Number(ciePct.toFixed(1)) : null,
+        cieLevel: cieLevel !== null ? Number(cieLevel.toFixed(2)) : null,
+        directAttainment: Number(directPct.toFixed(1)),
+        directLevel: Number(directLevel.toFixed(2)),
+        finalLevel: roundedFinal,
+        level: roundedFinal,
+        status: roundedFinal >= coTargetLevel ? 'ATTAINED' : 'NOT_ATTAINED',
       };
     });
 
@@ -875,18 +1063,33 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
         ? Number((assessedCos.reduce((sum, c) => sum + Number(c.directAttainment || 0), 0) / assessedCos.length).toFixed(1))
         : 0;
 
-    return { coAttainments, assessedCos, overallAttainment, seeInfo };
+    return {
+      coAttainments,
+      assessedCos,
+      overallAttainment,
+      seeInfo,
+      exitSurvey: exitSurvey
+        ? { id: exitSurvey.id, status: exitSurvey.status, responses: exitSurvey.responses.length }
+        : null,
+    };
+  }
+
+  private async resolveYear(tenantId: string, academicYear?: string) {
+    if (academicYear) return academicYear;
+    const active = await getActiveAcademicYear(this.prisma, tenantId, true);
+    if (!active) throw new BadRequestException('No active academic year. Create one in Academics → Academic Years.');
+    return active.name;
   }
 
   async calculateAttainmentReport(tenantId: string, subjectId: string, academicYear?: string, user?: any) {
-    const resolvedYear = academicYear || (await getActiveAcademicYear(this.prisma, tenantId, false))!.name;
+    const resolvedYear = await this.resolveYear(tenantId, academicYear);
     const scope = await this.getFacultyObeScope(tenantId, user);
     if (scope && !scope.subjectIds.includes(subjectId)) {
       throw new ForbiddenException('You can only view attainment reports for your assigned subjects.');
     }
 
     const targets = await this.getObeTargets(tenantId);
-    const { coAttainments, assessedCos, overallAttainment } = await this.computeSubjectAttainment(
+    const { coAttainments, assessedCos, overallAttainment, exitSurvey } = await this.computeSubjectAttainment(
       tenantId,
       subjectId,
       targets,
@@ -902,6 +1105,10 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
       seePct: c.seePct,
       seeLevel: c.seeLevel,
       attainedPercent: c.directAttainment,
+      directLevel: c.directLevel,
+      indirectLevel: c.indirectLevel,
+      indirectResponses: c.indirectResponses,
+      finalLevel: c.finalLevel,
       level: c.level,
       status: c.status,
     }));
@@ -925,20 +1132,46 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
       }
     }
 
+    const saved = await this.prisma.coAttainment.findMany({
+      where: { tenantId, academicYear: resolvedYear, coId: { in: coAttainments.map((c) => c.coId) } },
+      select: { coId: true, finalLevel: true, attained: true, updatedAt: true, frozenBy: true },
+    });
+    let savedInfo: any = null;
+    if (saved.length > 0) {
+      const latest = saved.reduce((a, b) => (a.updatedAt > b.updatedAt ? a : b));
+      const by = latest.frozenBy
+        ? await this.prisma.user.findFirst({ where: { id: latest.frozenBy }, select: { name: true } })
+        : null;
+      savedInfo = {
+        savedAt: latest.updatedAt,
+        savedBy: by?.name || null,
+        complete: saved.length === coAttainments.length,
+        levels: Object.fromEntries(saved.map((s) => [s.coId, s.finalLevel !== null ? Number(s.finalLevel) : null])),
+      };
+    }
+
     return {
       academicYear: resolvedYear,
       overallAttainment,
       totalCos: coAttainments.length,
       assessedCos: assessedCos.length,
       targets,
+      coTargetLevel: Number(targets.levels.co_target),
+      poTargetLevel: Number(targets.levels.po_target),
       cos: coAttainments,
       attainments,
       poAttainments,
+      exitSurvey,
+      saved: savedInfo,
+      method:
+        'Internal tests of the year and the regular university exam give the Direct level (CIE/SEE weights). ' +
+        'The course exit survey gives the Indirect level (average rating ÷ 5 × 3). ' +
+        'Final = Direct × direct weight + Indirect × indirect weight; a CO is attained when Final ≥ the CO target level.',
     };
   }
 
   async calculatePoAttainment(tenantId: string, programId?: string, academicYear?: string, user?: any) {
-    const resolvedYear = academicYear || (await getActiveAcademicYear(this.prisma, tenantId, false))!.name;
+    const resolvedYear = await this.resolveYear(tenantId, academicYear);
     const scope = await this.getFacultyObeScope(tenantId, user);
 
     const subjectWhere: any = { tenantId };
@@ -956,9 +1189,10 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
       }),
       this.getObeTargets(tenantId),
     ]);
+    const poTarget = Number(targets.levels.po_target);
 
     if (pos.length === 0 || subjects.length === 0) {
-      return { academicYear: resolvedYear, programId: programId || null, hasData: false, pos: [] };
+      return { academicYear: resolvedYear, programId: programId || null, hasData: false, pos: [], poTargetLevel: poTarget };
     }
 
     const poAccById = new Map<string, { weighted: number; weight: number; subjectIds: Set<string> }>();
@@ -977,34 +1211,410 @@ await assertSameTenant(this.prisma, tenantId, [['courseOutcome', dto.coId, 'Cour
       }
     }
 
+    const savedRows = programId
+      ? await this.prisma.poAttainment.findMany({ where: { tenantId, programId, academicYear: resolvedYear } })
+      : [];
+    const savedByPo = new Map(savedRows.map((r) => [r.poId, r]));
+
     const poResults = pos.map((po) => {
       const acc = poAccById.get(po.id);
-      const direct = acc && acc.weight > 0 ? Number((acc.weighted / acc.weight).toFixed(2)) : null;
-      const directPct = direct !== null ? Number(((direct / 3) * 100).toFixed(1)) : null;
-      const indirect = null;
-      const total = direct;
-
+      const level = acc && acc.weight > 0 ? Number((acc.weighted / acc.weight).toFixed(2)) : null;
+      const directPct = level !== null ? Number(((level / 3) * 100).toFixed(1)) : null;
+      const saved = savedByPo.get(po.id);
       return {
         poId: po.id,
         code: po.code,
         title: po.title,
         description: po.description,
-        direct,
+        direct: level,
         directPct,
-        indirect,
-        total,
-        target: 2.0,
+        indirect: null,
+        total: level,
+        target: poTarget,
+        attained: level !== null ? level >= poTarget : null,
         subjectCount: acc ? acc.subjectIds.size : 0,
+        savedLevel: saved?.finalLevel !== undefined && saved?.finalLevel !== null ? Number(saved.finalLevel) : null,
       };
     });
 
     const hasData = poResults.some((p) => p.direct !== null);
+    const latestSaved = savedRows.length ? savedRows.reduce((a, b) => (a.updatedAt > b.updatedAt ? a : b)) : null;
     return {
       academicYear: resolvedYear,
       programId: programId || null,
       hasData,
+      poTargetLevel: poTarget,
       pos: hasData ? poResults : [],
+      saved: latestSaved ? { savedAt: latestSaved.updatedAt } : null,
     };
   }
-}
 
+  // ------------------------------------------------------------------
+  // Bulk upload: course outcomes and CO–PO mapping (CSV rows sent by the screen)
+  // ------------------------------------------------------------------
+  private static BLOOM = ['Remember', 'Understand', 'Apply', 'Analyze', 'Evaluate', 'Create'];
+
+  private async resolveImportSubjects(tenantId: string, programId: string, regulationId: string | undefined, user: any) {
+    if (!programId) throw new BadRequestException('Choose the program.');
+    const program = await this.prisma.program.findFirst({ where: { id: programId, tenantId }, select: { id: true, code: true } });
+    if (!program) throw new NotFoundException('Program not found.');
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    const subjects = await this.prisma.subject.findMany({
+      where: { tenantId, programId, ...(regulationId ? { regulationId } : {}), ...(scope ? { id: { in: scope.subjectIds } } : {}) },
+      select: { id: true, code: true, regulationId: true },
+    });
+    const byCode = new Map<string, Array<{ id: string; code: string }>>();
+    for (const s of subjects) {
+      const k = s.code.toUpperCase().trim();
+      byCode.set(k, [...(byCode.get(k) || []), s]);
+    }
+    return { program, byCode, restricted: Boolean(scope) };
+  }
+
+  async importCourseOutcomes(tenantId: string, dto: any, user?: any) {
+    const rows: any[] = Array.isArray(dto?.rows) ? dto.rows : [];
+    if (rows.length === 0) throw new BadRequestException('The file has no rows.');
+    if (rows.length > 5000) throw new BadRequestException('At most 5000 rows per upload.');
+    const { program, byCode, restricted } = await this.resolveImportSubjects(tenantId, dto?.programId, dto?.regulationId || undefined, user);
+    const subjectIds = Array.from(new Set(Array.from(byCode.values()).flat().map((s) => s.id)));
+    const existing = await this.prisma.courseOutcome.findMany({ where: { tenantId, subjectId: { in: subjectIds } } });
+    const existingKey = new Map(existing.map((c) => [`${c.subjectId}:${c.code.toUpperCase()}`, c]));
+
+    const seen = new Set<string>();
+    const result = rows.map((r, i) => {
+      const rowNo = i + 2; // row 1 is the header
+      const subjectCode = String(r?.subject_code || '').trim().toUpperCase();
+      const coCode = String(r?.co_code || '').trim().toUpperCase();
+      const statement = String(r?.statement || '').trim();
+      const bloomRaw = String(r?.bloom_level || '').trim();
+      const target = r?.target_pct === undefined || r?.target_pct === '' ? null : Number(r.target_pct);
+      const base = { row: rowNo, subject_code: subjectCode, co_code: coCode };
+      if (!subjectCode || !coCode || !statement) return { ...base, status: 'error', message: 'subject_code, co_code and statement are required.' };
+      if (!/^CO\d{1,2}$/.test(coCode)) return { ...base, status: 'error', message: 'co_code must look like CO1.' };
+      const matches = byCode.get(subjectCode) || [];
+      if (matches.length === 0) return { ...base, status: 'error', message: restricted ? `Subject ${subjectCode} is not one of your subjects in ${program.code}.` : `Subject ${subjectCode} not found in ${program.code}.` };
+      if (matches.length > 1) return { ...base, status: 'error', message: `Subject ${subjectCode} exists in more than one regulation: choose the regulation.` };
+      const bloom = bloomRaw
+        ? ObeService.BLOOM.find((b) => b.toLowerCase() === bloomRaw.toLowerCase().replace('analyse', 'analyze'))
+        : 'Understand';
+      if (!bloom) return { ...base, status: 'error', message: `bloom_level must be one of ${ObeService.BLOOM.join(', ')}.` };
+      if (target !== null && (!Number.isFinite(target) || target < 1 || target > 100)) return { ...base, status: 'error', message: 'target_pct must be 1 to 100.' };
+      const subjectId = matches[0].id;
+      const key = `${subjectId}:${coCode}`;
+      if (seen.has(key)) return { ...base, status: 'error', message: `${subjectCode} ${coCode} is listed twice in the file.` };
+      seen.add(key);
+      const cur = existingKey.get(key);
+      const data = { description: statement, bloomLevel: bloom, ...(target !== null ? { targetPercentage: target } : {}) };
+      if (!cur) return { ...base, status: 'create', subjectId, data };
+      const same = cur.description === statement && cur.bloomLevel === bloom && (target === null || Number(cur.targetPercentage) === target);
+      return { ...base, status: same ? 'unchanged' : 'update', subjectId, id: cur.id, data };
+    });
+
+    const summary = {
+      create: result.filter((r) => r.status === 'create').length,
+      update: result.filter((r) => r.status === 'update').length,
+      unchanged: result.filter((r) => r.status === 'unchanged').length,
+      error: result.filter((r) => r.status === 'error').length,
+    };
+    const view = result.map(({ data, subjectId, id, ...rest }: any) => rest);
+    if (dto?.preview !== false) return { preview: true, summary, rows: view };
+    if (summary.error > 0) throw new BadRequestException(`Fix the ${summary.error} row(s) with errors first.`);
+
+    await this.prisma.$transaction(
+      result
+        .filter((r: any) => r.status === 'create' || r.status === 'update')
+        .map((r: any) =>
+          r.status === 'create'
+            ? this.prisma.courseOutcome.create({ data: { tenantId, subjectId: r.subjectId, code: r.co_code, ...r.data } })
+            : this.prisma.courseOutcome.update({ where: { id: r.id }, data: r.data }),
+        ),
+    );
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'OBE',
+      action: 'CREATE',
+      recordId: program.id,
+      recordLabel: `Course outcomes uploaded for ${program.code}: ${summary.create} new, ${summary.update} updated`,
+    });
+    return { preview: false, summary, rows: view };
+  }
+
+  async importCoPoMappings(tenantId: string, dto: any, user?: any) {
+    const rows: any[] = Array.isArray(dto?.rows) ? dto.rows : [];
+    if (rows.length === 0) throw new BadRequestException('The file has no rows.');
+    if (rows.length > 20000) throw new BadRequestException('At most 20000 rows per upload.');
+    const { program, byCode, restricted } = await this.resolveImportSubjects(tenantId, dto?.programId, dto?.regulationId || undefined, user);
+    const subjectIds = Array.from(new Set(Array.from(byCode.values()).flat().map((s) => s.id)));
+    const [cos, pos] = await Promise.all([
+      this.prisma.courseOutcome.findMany({ where: { tenantId, subjectId: { in: subjectIds } }, include: { mappings: true } }),
+      this.prisma.programOutcome.findMany({ where: { tenantId, programId: program.id } }),
+    ]);
+    const coByKey = new Map(cos.map((c) => [`${c.subjectId}:${c.code.toUpperCase()}`, c]));
+    const poByCode = new Map(pos.map((p) => [p.code.toUpperCase().trim(), p]));
+
+    const seen = new Set<string>();
+    const result = rows.map((r, i) => {
+      const rowNo = i + 2;
+      const subjectCode = String(r?.subject_code || '').trim().toUpperCase();
+      const coCode = String(r?.co_code || '').trim().toUpperCase();
+      const poCode = String(r?.po_code || '').trim().toUpperCase();
+      const strengthRaw = String(r?.strength ?? '').trim();
+      const strength = strengthRaw === '' || strengthRaw === '-' ? 0 : Number(strengthRaw);
+      const base = { row: rowNo, subject_code: subjectCode, co_code: coCode, po_code: poCode, strength };
+      if (!subjectCode || !coCode || !poCode) return { ...base, status: 'error', message: 'subject_code, co_code and po_code are required.' };
+      if (![0, 1, 2, 3].includes(strength)) return { ...base, status: 'error', message: 'strength must be 1, 2 or 3 (0 or blank removes the mapping).' };
+      const matches = byCode.get(subjectCode) || [];
+      if (matches.length === 0) return { ...base, status: 'error', message: restricted ? `Subject ${subjectCode} is not one of your subjects in ${program.code}.` : `Subject ${subjectCode} not found in ${program.code}.` };
+      if (matches.length > 1) return { ...base, status: 'error', message: `Subject ${subjectCode} exists in more than one regulation: choose the regulation.` };
+      const co = coByKey.get(`${matches[0].id}:${coCode}`);
+      if (!co) return { ...base, status: 'error', message: `${subjectCode} has no ${coCode}. Upload the course outcomes first.` };
+      const po = poByCode.get(poCode);
+      if (!po) return { ...base, status: 'error', message: `${program.code} has no ${poCode}.` };
+      const key = `${co.id}:${po.id}`;
+      if (seen.has(key)) return { ...base, status: 'error', message: `${subjectCode} ${coCode}–${poCode} is listed twice in the file.` };
+      seen.add(key);
+      const cur = co.mappings.find((m) => m.poId === po.id);
+      if (strength === 0) return { ...base, status: cur ? 'remove' : 'unchanged', coId: co.id, poId: po.id, id: cur?.id };
+      if (!cur) return { ...base, status: 'create', coId: co.id, poId: po.id };
+      return { ...base, status: cur.correlationLevel === strength ? 'unchanged' : 'update', coId: co.id, poId: po.id, id: cur.id };
+    });
+
+    const count = (s: string) => result.filter((r: any) => r.status === s).length;
+    const summary = { create: count('create'), update: count('update'), remove: count('remove'), unchanged: count('unchanged'), error: count('error') };
+    const view = result.map(({ coId, poId, id, ...rest }: any) => rest);
+    if (dto?.preview !== false) return { preview: true, summary, rows: view };
+    if (summary.error > 0) throw new BadRequestException(`Fix the ${summary.error} row(s) with errors first.`);
+
+    const ops: any[] = [];
+    for (const r of result as any[]) {
+      if (r.status === 'create') ops.push(this.prisma.coPoMapping.create({ data: { tenantId, coId: r.coId, poId: r.poId, correlationLevel: r.strength } }));
+      if (r.status === 'update') ops.push(this.prisma.coPoMapping.update({ where: { id: r.id }, data: { correlationLevel: r.strength } }));
+      if (r.status === 'remove') ops.push(this.prisma.coPoMapping.delete({ where: { id: r.id } }));
+    }
+    if (ops.length) await this.prisma.$transaction(ops);
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'OBE',
+      action: 'UPDATE',
+      recordId: program.id,
+      recordLabel: `CO–PO mapping uploaded for ${program.code}: ${summary.create} new, ${summary.update} changed, ${summary.remove} removed`,
+    });
+    return { preview: false, summary, rows: view };
+  }
+
+  // ------------------------------------------------------------------
+  // OB4: course exit survey (indirect attainment)
+  // ------------------------------------------------------------------
+  async createExitSurvey(tenantId: string, subjectId: string, academicYear: string | undefined, user?: any) {
+    const year = await this.resolveYear(tenantId, academicYear);
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (scope && !scope.subjectIds.includes(subjectId)) {
+      throw new ForbiddenException('You can only create the exit survey for your own subjects.');
+    }
+    const existing = await this.prisma.survey.findFirst({
+      where: { tenantId, kind: 'COURSE_EXIT', subjectId, academicYear: year },
+      include: { _count: { select: { responses: true } } },
+    });
+    if (existing) {
+      return { created: false, surveyId: existing.id, status: existing.status, responses: existing._count.responses };
+    }
+    const subject = await this.prisma.subject.findFirst({ where: { id: subjectId, tenantId }, select: { code: true, name: true } });
+    if (!subject) throw new NotFoundException('Subject not found.');
+    const cos = await this.prisma.courseOutcome.findMany({ where: { tenantId, subjectId }, orderBy: { code: 'asc' } });
+    if (cos.length === 0) throw new BadRequestException('Add the course outcomes (COs) of this subject first.');
+    const allocs = await this.prisma.facultySubjectAllocation.findMany({
+      where: { tenantId, subjectId, academicYear: year, sectionId: { not: null } },
+      select: { sectionId: true },
+    });
+    const sectionIds = Array.from(new Set(allocs.map((a) => a.sectionId).filter(Boolean) as string[]));
+    if (sectionIds.length === 0) {
+      throw new BadRequestException(`No section studied ${subject.code} in ${year} (no faculty allocation), so there is nobody to ask.`);
+    }
+    const survey = await this.prisma.survey.create({
+      data: {
+        tenantId,
+        title: `Course exit survey — ${subject.code} ${subject.name} (${year})`,
+        description: 'Rate how well you can now do each of the following (1 = not at all, 5 = very well). Your answers are anonymous.',
+        audience: 'STUDENT',
+        kind: 'COURSE_EXIT',
+        subjectId,
+        targetJson: { sectionIds } as any,
+        academicYear: year,
+        anonymous: true,
+        status: 'OPEN',
+        opensAt: new Date(),
+        questions: {
+          create: cos.map((co, i) => ({
+            order: i + 1,
+            text: `${co.code}: How well can you now — ${String(co.description || co.code).slice(0, 400)}`,
+            type: 'RATING_5',
+            coCode: co.code.toUpperCase().trim(),
+            subjectWise: false,
+          })),
+        },
+      },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'OBE',
+      action: 'CREATE',
+      recordId: survey.id,
+      recordLabel: `Course exit survey: ${subject.code} (${year})`,
+    });
+    return { created: true, surveyId: survey.id, status: survey.status, responses: 0 };
+  }
+
+  // ------------------------------------------------------------------
+  // OB6: save (freeze) attainment for the year
+  // ------------------------------------------------------------------
+  private async assertCanSave(tenantId: string, user: any, departmentId: string | null | undefined) {
+    const scope = await this.getFacultyObeScope(tenantId, user);
+    if (!scope) return; // college admin / OBE desk permission
+    const userId = user?.id || user?.userId || user?.sub;
+    const staff = await this.prisma.staffProfile.findFirst({ where: { tenantId, userId }, select: { id: true } });
+    const hodDept = staff
+      ? await this.prisma.department.findFirst({ where: { tenantId, headStaffId: staff.id }, select: { id: true } })
+      : null;
+    if (!hodDept || !departmentId || hodDept.id !== departmentId) {
+      throw new ForbiddenException('Only the college admin or the Head of the Department can save attainment.');
+    }
+  }
+
+  async freezeSubjectAttainment(tenantId: string, subjectId: string, academicYear: string | undefined, user?: any) {
+    const year = await this.resolveYear(tenantId, academicYear);
+    const subject = await this.prisma.subject.findFirst({ where: { id: subjectId, tenantId }, select: { code: true, departmentId: true } });
+    if (!subject) throw new NotFoundException('Subject not found.');
+    await this.assertCanSave(tenantId, user, subject.departmentId);
+    const targets = await this.getObeTargets(tenantId);
+    const { coAttainments } = await this.computeSubjectAttainment(tenantId, subjectId, targets, year);
+    const notAssessed = coAttainments.filter((c) => c.level === null).map((c) => c.code);
+    if (coAttainments.length === 0) throw new BadRequestException('This subject has no course outcomes.');
+    if (notAssessed.length === coAttainments.length) {
+      throw new BadRequestException(`No marks for ${year} yet: nothing to save.`);
+    }
+    const userId = user?.id || user?.userId || user?.sub || null;
+    const before = await this.prisma.coAttainment.findMany({
+      where: { tenantId, academicYear: year, coId: { in: coAttainments.map((c) => c.coId) } },
+      select: { coId: true, finalLevel: true },
+    });
+    const dec = (v: number | null) => (v === null || v === undefined ? null : v);
+    await this.prisma.$transaction(
+      coAttainments.map((c) =>
+        this.prisma.coAttainment.upsert({
+          where: { coId_academicYear: { coId: c.coId, academicYear: year } },
+          create: {
+            tenantId, coId: c.coId, subjectId, academicYear: year,
+            targetPercentage: c.target,
+            attainedPercentage: c.directAttainment ?? 0,
+            cieLevel: dec(c.cieLevel), seeLevel: dec(c.seeLevel), directLevel: dec(c.directLevel),
+            indirectLevel: dec(c.indirectLevel), finalLevel: dec(c.finalLevel),
+            attained: c.status === 'NOT_ASSESSED' ? null : c.status === 'ATTAINED',
+            frozenBy: userId,
+          },
+          update: {
+            subjectId,
+            targetPercentage: c.target,
+            attainedPercentage: c.directAttainment ?? 0,
+            cieLevel: dec(c.cieLevel), seeLevel: dec(c.seeLevel), directLevel: dec(c.directLevel),
+            indirectLevel: dec(c.indirectLevel), finalLevel: dec(c.finalLevel),
+            attained: c.status === 'NOT_ASSESSED' ? null : c.status === 'ATTAINED',
+            frozenBy: userId,
+          },
+        }),
+      ),
+    );
+    const beforeMap = new Map(before.map((b) => [b.coId, b.finalLevel !== null ? Number(b.finalLevel) : null]));
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'OBE',
+      action: before.length ? 'UPDATE' : 'CREATE',
+      recordId: subjectId,
+      recordLabel: `CO attainment saved: ${subject.code} (${year})`,
+      oldValue: before.length ? coAttainments.map((c) => `${c.code}=${beforeMap.get(c.coId) ?? '-'}`).join(', ') : undefined,
+      newValue: coAttainments.map((c) => `${c.code}=${c.finalLevel ?? '-'}`).join(', '),
+    });
+    return { saved: coAttainments.length, notAssessed, academicYear: year };
+  }
+
+  async freezeProgramAttainment(tenantId: string, programId: string, academicYear: string | undefined, user?: any) {
+    const year = await this.resolveYear(tenantId, academicYear);
+    const program = await this.prisma.program.findFirst({ where: { id: programId, tenantId }, select: { code: true, departmentId: true } });
+    if (!program) throw new NotFoundException('Program not found.');
+    await this.assertCanSave(tenantId, user, program.departmentId);
+
+    // Subjects of this program taught this year (allocated) that have COs.
+    const allocs = await this.prisma.facultySubjectAllocation.findMany({
+      where: { tenantId, academicYear: year, subject: { programId } },
+      select: { subjectId: true, subject: { select: { code: true } } },
+    });
+    const taught = new Map(allocs.map((a) => [a.subjectId, a.subject?.code || a.subjectId]));
+    const withCos = await this.prisma.courseOutcome.findMany({
+      where: { tenantId, subjectId: { in: Array.from(taught.keys()) } },
+      select: { id: true, subjectId: true },
+    });
+    const subjectsWithCos = new Set(withCos.map((c) => c.subjectId));
+    if (subjectsWithCos.size === 0) throw new BadRequestException(`No subject of ${program.code} taught in ${year} has course outcomes.`);
+    const saved = await this.prisma.coAttainment.findMany({
+      where: { tenantId, academicYear: year, coId: { in: withCos.map((c) => c.id) } },
+      select: { coId: true, finalLevel: true },
+    });
+    const savedCoIds = new Set(saved.map((s) => s.coId));
+    const unsaved = Array.from(subjectsWithCos).filter((sid) => withCos.some((c) => c.subjectId === sid && !savedCoIds.has(c.id)));
+    if (unsaved.length > 0) {
+      throw new BadRequestException(
+        `Save the CO attainment of these subjects first: ${unsaved.map((sid) => taught.get(sid)).join(', ')}.`,
+      );
+    }
+
+    const targets = await this.getObeTargets(tenantId);
+    const poTarget = Number(targets.levels.po_target);
+    const levelByCo = new Map(saved.map((s) => [s.coId, s.finalLevel !== null ? Number(s.finalLevel) : null]));
+    const mappings = await this.prisma.coPoMapping.findMany({
+      where: { tenantId, coId: { in: withCos.map((c) => c.id) }, programOutcome: { programId } },
+      select: { coId: true, poId: true, correlationLevel: true, courseOutcome: { select: { subjectId: true } } },
+    });
+    const acc = new Map<string, { weighted: number; weight: number; subjects: Set<string> }>();
+    for (const m of mappings) {
+      const lvl = levelByCo.get(m.coId);
+      const w = Number(m.correlationLevel || 0);
+      if (lvl === null || lvl === undefined || w <= 0) continue;
+      const cur = acc.get(m.poId) || { weighted: 0, weight: 0, subjects: new Set<string>() };
+      cur.weighted += lvl * w;
+      cur.weight += w;
+      cur.subjects.add(m.courseOutcome.subjectId);
+      acc.set(m.poId, cur);
+    }
+    const pos = await this.prisma.programOutcome.findMany({ where: { tenantId, programId }, select: { id: true, code: true } });
+    const userId = user?.id || user?.userId || user?.sub || null;
+    await this.prisma.$transaction(
+      pos.map((po) => {
+        const a = acc.get(po.id);
+        const level = a && a.weight > 0 ? Number((a.weighted / a.weight).toFixed(2)) : null;
+        const data = {
+          finalLevel: level,
+          attained: level === null ? null : level >= poTarget,
+          subjectCount: a ? a.subjects.size : 0,
+          frozenBy: userId,
+        };
+        return this.prisma.poAttainment.upsert({
+          where: { poId_academicYear: { poId: po.id, academicYear: year } },
+          create: { tenantId, programId, poId: po.id, academicYear: year, ...data },
+          update: data,
+        });
+      }),
+    );
+    await this.auditService?.log({
+      tenantId,
+      module: 'Academics',
+      subModule: 'OBE',
+      action: 'UPDATE',
+      recordId: programId,
+      recordLabel: `PO attainment saved: ${program.code} (${year})`,
+    });
+    return { saved: pos.length, academicYear: year };
+  }
+}

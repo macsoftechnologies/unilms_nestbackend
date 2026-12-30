@@ -1,10 +1,19 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import { buildReceiptNumber, cleanReceiptPrefix, getReceiptPrefix, receiptPrefixKey } from '../../common/helpers/receipt-prefix.helper';
+import { sameAcademicYear } from '../../common/helpers/academic-year.helper';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 import { generateTenantInvoiceNumber } from '../../common/helpers/invoice-number.helper';
+import {
+  ListQuery,
+  parsePaging,
+  isPagedRequest,
+  pagedResult,
+} from '../../common/helpers/paging.helper';
+import { istDateRangeBounds } from '../../common/helpers/export.helper';
 
 @Injectable()
 export class FinanceService {
@@ -117,7 +126,7 @@ export class FinanceService {
         subModule: 'Fee Structures',
         action: 'UPDATE',
         recordId: updated.id,
-        recordLabel: `Fee Structure (Upsert): ${updated.name} (₹${updated.totalAmount})`,
+        recordLabel: `Fee Structure (Upsert): ${updated.name} (₹${Number(updated.totalAmount || 0).toLocaleString('en-IN')})`,
       });
       return updated;
     }
@@ -149,7 +158,7 @@ export class FinanceService {
       subModule: 'Fee Structures',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Fee Structure: ${created.name} (₹${created.totalAmount})`,
+      recordLabel: `Fee Structure: ${created.name} (₹${Number(created.totalAmount || 0).toLocaleString('en-IN')})`,
     });
     return created;
   }
@@ -315,43 +324,254 @@ export class FinanceService {
   }
 
   // --- STUDENT INVOICING & DUES ---
-  async findInvoices(tenantId: string, query?: { studentId?: string; status?: string; search?: string }) {
+  private buildInvoiceWhere(tenantId: string, query?: ListQuery & { studentId?: string }) {
     const where: any = { tenantId };
     if (query?.studentId) where.studentId = query.studentId;
-    if (query?.status && query.status.toLowerCase() !== 'all') {
-      where.status = query.status.toUpperCase();
+    if (query?.status && String(query.status).toLowerCase() !== 'all') {
+      where.status = String(query.status).toUpperCase();
     }
-
-    if (query?.search) {
+    if (query?.semester && String(query.semester).toUpperCase() !== 'ALL') {
+      const semNum = Number(query.semester);
+      where.semester = Number.isFinite(semNum)
+        ? { in: [String(semNum), `Semester ${semNum}`, `Sem ${semNum}`] }
+        : { contains: String(query.semester), mode: 'insensitive' };
+    }
+    const studentFilter: any = {};
+    if (query?.programId && query.programId !== 'ALL') studentFilter.programId = query.programId;
+    if (query?.cohortId && query.cohortId !== 'ALL') studentFilter.cohortId = query.cohortId;
+    if (query?.sectionId && query.sectionId !== 'ALL') studentFilter.sectionId = query.sectionId;
+    if (query?.departmentId && query.departmentId !== 'ALL') {
+      studentFilter.program = { departmentId: query.departmentId };
+    }
+    if (Object.keys(studentFilter).length > 0) {
+      where.student = studentFilter;
+    }
+    const dateBounds = istDateRangeBounds(query?.from, query?.to);
+    if (dateBounds) {
+      where.createdAt = dateBounds;
+    }
+    const searchTerm = String(query?.search || '').trim();
+    if (searchTerm) {
       where.OR = [
-        { invoiceNumber: { contains: query.search, mode: 'insensitive' } },
-        { student: { rollNumber: { contains: query.search, mode: 'insensitive' } } },
-        { student: { user: { name: { contains: query.search, mode: 'insensitive' } } } },
-        { student: { firstName: { contains: query.search, mode: 'insensitive' } } },
+        { invoiceNumber: { contains: searchTerm, mode: 'insensitive' } },
+        { student: { rollNumber: { contains: searchTerm, mode: 'insensitive' } } },
+        { student: { user: { name: { contains: searchTerm, mode: 'insensitive' } } } },
+        { student: { firstName: { contains: searchTerm, mode: 'insensitive' } } },
+        { student: { lastName: { contains: searchTerm, mode: 'insensitive' } } },
       ];
     }
+    return where;
+  }
 
+  async findInvoices(tenantId: string, query?: ListQuery & { studentId?: string }) {
+    const where = this.buildInvoiceWhere(tenantId, query);
+    const include = {
+      student: {
+        select: {
+          id: true,
+          rollNumber: true,
+          firstName: true,
+          lastName: true,
+          user: { select: { name: true, email: true } },
+          program: { select: { id: true, name: true, code: true } },
+          cohort: { select: { id: true, name: true } },
+          section: { select: { id: true, name: true } },
+        },
+      },
+      payments: {
+        orderBy: { createdAt: 'desc' as const },
+      },
+    };
+
+    if (!isPagedRequest(query)) {
+      return this.prisma.studentInvoice.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        include,
+      });
+    }
+
+    const { page, pageSize, skip, take, orderBy } = parsePaging(
+      query,
+      ['createdAt', 'dueDate', 'totalAmount', 'balanceAmount', 'status', 'invoiceNumber'],
+      'createdAt:desc',
+    );
+    const wantCounts = query?.withCounts === 'status';
+    const countsWhere = { ...where };
+    delete countsWhere.status;
+
+    const [items, total, statusGroups] = await Promise.all([
+      this.prisma.studentInvoice.findMany({ where, skip, take, orderBy, include }),
+      this.prisma.studentInvoice.count({ where }),
+      wantCounts
+        ? this.prisma.studentInvoice.groupBy({
+            by: ['status'],
+            where: countsWhere,
+            _count: { _all: true },
+          })
+        : Promise.resolve(null),
+    ]);
+
+    let counts: Record<string, number> | undefined;
+    if (statusGroups) {
+      counts = {};
+      for (const row of statusGroups as any[]) {
+        counts[String(row.status || 'UNKNOWN')] = row._count?._all ?? 0;
+      }
+    }
+
+    return pagedResult(items, total, page, pageSize, counts ? { counts } : undefined);
+  }
+
+  async exportInvoices(tenantId: string, query?: ListQuery & { studentId?: string }) {
+    const where = this.buildInvoiceWhere(tenantId, query);
+    const { orderBy } = parsePaging(
+      query || {},
+      ['createdAt', 'dueDate', 'totalAmount', 'balanceAmount', 'status', 'invoiceNumber'],
+      'createdAt:desc',
+    );
     return this.prisma.studentInvoice.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      take: 50_001,
+      orderBy,
       include: {
         student: {
           select: {
-            id: true,
             rollNumber: true,
             firstName: true,
             lastName: true,
-            user: { select: { name: true, email: true } },
-            program: { select: { id: true, name: true, code: true } },
-            cohort: { select: { id: true, name: true } },
-            section: { select: { id: true, name: true } },
+            program: { select: { name: true } },
+            cohort: { select: { name: true } },
           },
-        },
-        payments: {
-          orderBy: { createdAt: 'desc' },
         },
       },
     });
+  }
+
+  /**
+   * True when a concession's scope (academic year, semester, fee type) covers this invoice.
+   * Fine invoices are never discounted.
+   */
+  /** Fee structure (with heads) for an invoice's program, semester and academic year ("2026-27" = "2026-2027"). */
+  private async findStructureForInvoice(db: any, tenantId: string, programId: string, academicYear: any, invSem: number) {
+    const rows = await db.feeStructure.findMany({
+      where: {
+        tenantId,
+        programId,
+        ...(Number.isFinite(invSem) ? { semester: invSem } : {}),
+      },
+      include: { heads: true },
+      orderBy: { updatedAt: 'desc' },
+    });
+    if (!academicYear) return rows[0] || null;
+    return rows.find((r: any) => sameAcademicYear(r.academicYear, academicYear)) || null;
+  }
+
+  private async concessionMatchesInvoice(db: any, tenantId: string, conc: any, inv: any): Promise<boolean> {
+    if (String(inv.title || '').trim() === 'Institutional Fines & Dues') return false;
+    if (conc.academicYearId) {
+      const ay = await db.academicYear.findFirst({ where: { id: conc.academicYearId, tenantId }, select: { name: true } });
+      // "2026-27" and "2026-2027" are the same year.
+      if (!ay || !inv.academicYear || !sameAcademicYear(ay.name, inv.academicYear)) return false;
+    }
+    if (conc.semester !== null && conc.semester !== undefined) {
+      const invSem = parseInt(String(inv.semester || '').replace(/[^0-9]/g, ''), 10);
+      if (!Number.isFinite(invSem) || invSem !== Number(conc.semester)) return false;
+    }
+    if (conc.feeTypeId) {
+      const ft = await db.feeType.findFirst({ where: { id: conc.feeTypeId, tenantId }, select: { name: true } });
+      if (!ft) return false;
+      const ftName = String(ft.name).trim().toLowerCase();
+      const title = String(inv.title || '').toLowerCase();
+      if (title.includes(ftName)) return true;
+      // Combined semester invoices (e.g. "Semester 1 Fees") may not name each fee type in the title;
+      // check the student's matching FeeStructure heads for this fee type.
+      const stu = await db.studentProfile.findFirst({ where: { id: inv.studentId, tenantId }, select: { programId: true } });
+      if (!stu?.programId) return false;
+      const invSem = parseInt(String(inv.semester || '').replace(/[^0-9]/g, ''), 10);
+      const structure = await this.findStructureForInvoice(db, tenantId, stu.programId, inv.academicYear, invSem);
+      const matchedHead = (structure?.heads || []).find((h: any) =>
+        String(h.name || '').trim().toLowerCase().includes(ftName) ||
+        ftName.includes(String(h.name || '').trim().toLowerCase()),
+      );
+      if (!matchedHead) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Discount a concession gives on one invoice.
+   * PERCENT applies once per matching invoice; AMOUNT is a total budget used up across invoices.
+   */
+  private async concessionDiscountFor(db: any, conc: any, inv: any): Promise<number> {
+    const balance = Number(inv.balanceAmount || 0);
+    if (balance <= 0) return 0;
+    const applied = await db.invoiceAdjustment.findMany({
+      where: { sourceType: 'FEE_CONCESSION', sourceId: conc.id, cancelledAt: null },
+      select: { invoiceId: true, amount: true },
+    });
+    if (applied.some((a: any) => a.invoiceId === inv.id)) return 0;
+    if (conc.mode === 'PERCENT') {
+      const pct = Math.min(100, Math.max(0, Number(conc.value || 0)));
+      let baseAmount = Number(inv.totalAmount || 0);
+      if (conc.feeTypeId) {
+        const concTenantId = conc.tenantId || inv.tenantId;
+        const ft = await db.feeType.findFirst({ where: { id: conc.feeTypeId, tenantId: concTenantId }, select: { name: true } });
+        const stu = await db.studentProfile.findFirst({ where: { id: inv.studentId, tenantId: concTenantId }, select: { programId: true } });
+        if (ft && stu?.programId) {
+          const ftName = String(ft.name).trim().toLowerCase();
+          const invSem = parseInt(String(inv.semester || '').replace(/[^0-9]/g, ''), 10);
+          const structure = await this.findStructureForInvoice(db, concTenantId, stu.programId, inv.academicYear, invSem);
+          const matchedHead = (structure?.heads || []).find((h: any) =>
+            String(h.name || '').trim().toLowerCase().includes(ftName) ||
+            ftName.includes(String(h.name || '').trim().toLowerCase()),
+          );
+          if (matchedHead && Number(matchedHead.amount || 0) > 0) {
+            baseAmount = Number(matchedHead.amount);
+          }
+        }
+      }
+      return Math.min(balance, Math.round((baseAmount * pct) / 100));
+    }
+    const used = applied.reduce((sum: number, a: any) => sum + Math.abs(Number(a.amount || 0)), 0);
+    const left = Math.max(0, Number(conc.value || 0) - used);
+    return Math.min(balance, left);
+  }
+
+  private async applyConcessionToInvoice(db: any, tenantId: string, conc: any, inv: any, createdBy?: string | null): Promise<number> {
+    if (!(await this.concessionMatchesInvoice(db, tenantId, conc, inv))) return 0;
+    const discount = await this.concessionDiscountFor(db, conc, inv);
+    if (discount <= 0) return 0;
+    await db.invoiceAdjustment.create({
+      data: {
+        tenantId,
+        invoiceId: inv.id,
+        type: conc.payer === 'GOVERNMENT' ? 'SCHOLARSHIP' : 'CONCESSION',
+        amount: -discount,
+        reason: conc.reason || `${conc.kind} (${conc.payer})`,
+        sourceType: 'FEE_CONCESSION',
+        sourceId: conc.id,
+        createdBy: createdBy || null,
+      },
+    });
+    const newBal = Math.max(0, Number(inv.balanceAmount || 0) - discount);
+    await db.studentInvoice.update({
+      where: { id: inv.id },
+      data: { balanceAmount: newBal, status: newBal <= 0 ? 'PAID' : inv.status },
+    });
+    inv.balanceAmount = newBal;
+    return discount;
+  }
+
+  async applyApprovedConcessionsToNewInvoice(tenantId: string, inv: any) {
+    const approved = await (this.prisma as any).feeConcession.findMany({
+      where: { tenantId, studentId: inv.studentId, status: 'APPROVED' },
+      orderBy: { approvedAt: 'asc' },
+    });
+    for (const conc of approved) {
+      if (Number(inv.balanceAmount || 0) <= 0) break;
+      await this.applyConcessionToInvoice(this.prisma as any, tenantId, conc, inv, conc.approvedBy);
+    }
   }
 
   async createInvoice(tenantId: string, dto: {
@@ -401,13 +621,14 @@ export class FinanceService {
         },
       },
     });
+    await this.applyApprovedConcessionsToNewInvoice(tenantId, created);
     await this.auditService?.log({
       tenantId,
       module: 'Fees & Finance',
       subModule: 'Invoices',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Invoice ${created.invoiceNumber}: ₹${total} for ${created.student?.rollNumber || dto.studentId}`,
+      recordLabel: `Invoice ${created.invoiceNumber}: ₹${Number(total || 0).toLocaleString('en-IN')} for ${created.student?.rollNumber || dto.studentId}`,
     });
     return created;
   }
@@ -470,6 +691,7 @@ export class FinanceService {
           status: 'PENDING',
         },
       });
+      await this.applyApprovedConcessionsToNewInvoice(tenantId, inv);
       created.push(inv);
     }
 
@@ -479,7 +701,7 @@ export class FinanceService {
       subModule: 'Invoices',
       action: 'CREATE',
       recordId: `bulk-inv-${Date.now()}`,
-      recordLabel: `Bulk invoices: ${created.length} invoice(s) issued (₹${dto.totalAmount} each, ${dto.semester || 'Semester 1'})`,
+      recordLabel: `Bulk invoices: ${created.length} invoice(s) issued (₹${Number(dto.totalAmount || 0).toLocaleString('en-IN')} each, ${dto.semester || 'Semester 1'})`,
     });
 
     return { count: created.length, message: `Successfully issued ${created.length} invoices.` };
@@ -503,7 +725,8 @@ export class FinanceService {
     const pMode = dto.paymentMode || 'UPI';
     const isCashMode = String(pMode).toUpperCase() === 'CASH';
     const year = new Date().getFullYear();
-    const rcptNum = `RCP-FEE-${year}-${randomBytes(3).toString('hex').toUpperCase()}`;
+    void year;
+    const rcptNum = await buildReceiptNumber(this.prisma, tenantId, 'RCP-FEE', randomBytes(3).toString('hex').toUpperCase());
     const rawTxRef = (dto.transactionRef || dto.referenceNo || '').trim();
     if (!isCashMode && !rawTxRef) {
       throw new BadRequestException('Transaction / UTR reference number is required for non-cash payments.');
@@ -535,7 +758,7 @@ export class FinanceService {
         throw new BadRequestException('This invoice is already fully paid.');
       }
       if (amount > currentBalance + 0.01) {
-        throw new BadRequestException(`Payment amount (₹${amount}) exceeds remaining balance (₹${currentBalance}).`);
+        throw new BadRequestException(`Payment amount (₹${Number(amount || 0).toLocaleString('en-IN')}) exceeds remaining balance (₹${Number(currentBalance || 0).toLocaleString('en-IN')}).`);
       }
 
       const newPaid = Number(lockedInvoice.paidAmount) + amount;
@@ -573,12 +796,45 @@ export class FinanceService {
         },
       });
 
+      // FX-10: Resolve fee income head & bank account for this payment mode
+      const acctSettingRow = await tx.platformSetting
+        .findUnique({ where: { key: `${tenantId}:fee_accounting_settings` } })
+        .catch(() => null);
+      const acctCfg = (acctSettingRow?.value as any) || {};
+      const modeKey = pMode.toUpperCase() === 'NETBANKING' ? 'NEFT' : pMode.toUpperCase(); // S5: older receipts used NETBANKING
+      let resolvedHeadId: string | null = acctCfg.feeIncomeHeadId || null;
+      let resolvedBankId: string | null = acctCfg.bankByModeJson?.[modeKey] || null;
+
+      if (!resolvedHeadId) {
+        const incomeHeads = await tx.accountHead.findMany({
+          where: { tenantId, isActive: true, type: { equals: 'Income', mode: 'insensitive' } },
+          orderBy: { code: 'asc' },
+        });
+        const feeHead =
+          incomeHeads.find((h) => /tuition|fee/i.test(h.name)) || incomeHeads[0];
+        resolvedHeadId = feeHead?.id || null;
+      }
+
+      if (!resolvedBankId) {
+        const activeBanks = await tx.bankAccount.findMany({
+          where: { tenantId, isActive: true },
+          orderBy: { createdAt: 'asc' },
+        });
+        const wantType = modeKey === 'CASH' ? 'Cash' : 'Bank';
+        const matchedBank =
+          activeBanks.find((b) => String(b.accountType || '').toLowerCase() === wantType.toLowerCase()) ||
+          activeBanks[0];
+        resolvedBankId = matchedBank?.id || null;
+      }
+
       await tx.financialTransaction.create({
         data: {
           tenantId,
           voucherNumber: `VCH-${rcptNum}`,
           voucherType: 'Receipt',
           transactionType: 'Credit',
+          headId: resolvedHeadId,
+          bankAccountId: resolvedBankId,
           amount,
           partyName: lockedInvoice.student?.user?.name || 'Student',
           referenceNo: rcptNum,
@@ -586,6 +842,17 @@ export class FinanceService {
           status: 'POSTED',
         },
       });
+
+      if (resolvedBankId) {
+        await tx.bankAccount.update({
+          where: { id: resolvedBankId },
+          data: {
+            currentBalance: {
+              increment: amount,
+            },
+          },
+        });
+      }
 
       return {
         payment: createdPayment,
@@ -601,7 +868,7 @@ export class FinanceService {
       subModule: 'Payments',
       action: 'CREATE',
       recordId: payment.id,
-      recordLabel: `Receipt ${rcptNum}: ₹${amount} via ${pMode} for Inv ${invoice.invoiceNumber} (${invoice.student?.rollNumber || ''})`,
+      recordLabel: `Receipt ${rcptNum}: ₹${Number(amount || 0).toLocaleString('en-IN')} via ${pMode} for Inv ${invoice.invoiceNumber} (${invoice.student?.rollNumber || ''})`,
       fieldChanged: 'invoiceStatus',
       oldValue: invoice.status,
       newValue: newStatus,
@@ -678,8 +945,11 @@ export class FinanceService {
     const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
 
     return {
+      id: payment.id,
+      status: (payment as any).status || 'ACTIVE',
+      cancel_reason: (payment as any).cancelReason || null,
       receipt_no: payment.receiptNumber,
-      date: payment.paidAt.toLocaleDateString('en-GB'),
+      date: new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric' }).format(payment.paidAt),
       student_name: payment.invoice.student?.user?.name || `${payment.invoice.student?.firstName} ${payment.invoice.student?.lastName || ''}`.trim(),
       roll_number: payment.invoice.student?.rollNumber || '—',
       program_name: payment.invoice.student?.program?.name || 'Degree Program',
@@ -689,8 +959,8 @@ export class FinanceService {
       amount: Number(payment.amountPaid),
       invoice_number: payment.invoice.invoiceNumber,
       remarks: `Term Fee Clearance & Academic Invoicing`,
-      college_name: tenant?.name || 'UniLMS University Campus',
-      address: 'University Knowledge Park, Academic Block A',
+      college_name: tenant?.name || 'Institution',
+      address: '',
     };
   }
 
@@ -751,8 +1021,718 @@ export class FinanceService {
       subModule: 'Daybook',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Daybook ${created.entryType}: ₹${created.amount} (${created.category})`,
+      recordLabel: `Daybook ${created.entryType}: ₹${Number(created.amount || 0).toLocaleString('en-IN')} (${created.category})`,
     });
     return created;
+  }
+
+  // ==========================================
+  // S3: FEE ACCOUNTING SETTINGS
+  // ==========================================
+  async getFeeAccountingSettings(tenantId: string) {
+    const row = await (this.prisma as any).feeAccountingSetting.findUnique({ where: { tenantId } });
+    const receiptPrefix = await getReceiptPrefix(this.prisma, tenantId);
+    if (row) return { ...row, receiptPrefix };
+    const legacy = await this.prisma.platformSetting
+      .findUnique({ where: { key: `${tenantId}:fee_accounting_settings` } })
+      .catch(() => null);
+    return {
+      tenantId,
+      feeIncomeHeadId: (legacy?.value as any)?.feeIncomeHeadId || null,
+      concessionHeadId: (legacy?.value as any)?.concessionHeadId || null,
+      lateFeeHeadId: (legacy?.value as any)?.lateFeeHeadId || null,
+      refundHeadId: (legacy?.value as any)?.refundHeadId || null,
+      bankByModeJson: (legacy?.value as any)?.bankByModeJson || {},
+      receiptCancelSameDayRole: (legacy?.value as any)?.receiptCancelSameDayRole || 'cashier',
+      receiptPrefix,
+    };
+  }
+
+  async saveFeeAccountingSettings(tenantId: string, dto: any) {
+    if (dto.receiptPrefix !== undefined) {
+      let prefix = '';
+      try {
+        prefix = cleanReceiptPrefix(dto.receiptPrefix);
+      } catch (e: any) {
+        throw new BadRequestException(e.message);
+      }
+      await this.prisma.platformSetting.upsert({
+        where: { key: receiptPrefixKey(tenantId) },
+        update: { value: prefix as any },
+        create: { key: receiptPrefixKey(tenantId), value: prefix as any },
+      });
+    }
+    const data = {
+      feeIncomeHeadId: dto.feeIncomeHeadId || null,
+      concessionHeadId: dto.concessionHeadId || null,
+      lateFeeHeadId: dto.lateFeeHeadId || null,
+      refundHeadId: dto.refundHeadId || null,
+      bankByModeJson: dto.bankByModeJson || {},
+      receiptCancelSameDayRole: String(dto.receiptCancelSameDayRole || 'cashier').trim(),
+    };
+    const saved = await (this.prisma as any).feeAccountingSetting.upsert({
+      where: { tenantId },
+      update: data,
+      create: { tenantId, ...data },
+    });
+    await this.prisma.platformSetting.upsert({
+      where: { key: `${tenantId}:fee_accounting_settings` },
+      update: { value: data as any },
+      create: { key: `${tenantId}:fee_accounting_settings`, value: data as any },
+    });
+    return { ...saved, receiptPrefix: await getReceiptPrefix(this.prisma, tenantId) };
+  }
+
+  // ==========================================
+  // S3: CONCESSIONS & SCHOLARSHIPS
+  // ==========================================
+  async getConcessions(tenantId: string, query?: any) {
+    const where: any = { tenantId };
+    if (query?.studentId) where.studentId = query.studentId;
+    if (query?.status && query.status !== 'ALL') where.status = String(query.status).toUpperCase();
+    return (this.prisma as any).feeConcession.findMany({
+      where,
+      include: {
+        student: { select: { id: true, rollNumber: true, firstName: true, lastName: true, program: { select: { name: true } } } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createConcession(tenantId: string, dto: any, user?: any) {
+    const studentId = dto.studentId || dto.student_id;
+    if (!studentId) throw new BadRequestException('studentId is required.');
+    const mode = String(dto.mode || 'AMOUNT').toUpperCase();
+    const value = Number(dto.value);
+    if (!Number.isFinite(value) || value <= 0) throw new BadRequestException('Concession value must be > 0.');
+    if (mode === 'PERCENT' && value > 100) throw new BadRequestException('Percentage concession cannot exceed 100%.');
+
+    const created = await (this.prisma as any).feeConcession.create({
+      data: {
+        tenantId,
+        studentId,
+        academicYearId: dto.academicYearId || null,
+        semester: dto.semester ? Number(dto.semester) : null,
+        feeTypeId: dto.feeTypeId || null,
+        kind: String(dto.kind || 'MERIT').toUpperCase(),
+        payer: String(dto.payer || 'COLLEGE').toUpperCase(),
+        mode,
+        value,
+        scholarshipId: dto.scholarshipId || null,
+        status: 'PENDING',
+        requestedBy: user?.id || user?.userId || user?.sub || null,
+        reason: String(dto.reason || '').trim() || null,
+      },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Concessions',
+      action: 'CREATE',
+      recordId: created.id,
+      recordLabel: `${created.kind} (${created.mode} ${created.value})`,
+    });
+    return created;
+  }
+
+  async decideConcession(tenantId: string, id: string, decision: string, reason?: string, user?: any) {
+    const conc = await (this.prisma as any).feeConcession.findFirst({ where: { id, tenantId } });
+    if (!conc) throw new NotFoundException('Concession request not found.');
+    const next = String(decision || '').toUpperCase();
+    if (!['APPROVED', 'REJECTED', 'CANCELLED'].includes(next)) {
+      throw new BadRequestException('Decision must be APPROVED, REJECTED, or CANCELLED.');
+    }
+    if ((next === 'REJECTED' || next === 'CANCELLED') && !String(reason || '').trim()) {
+      throw new BadRequestException('Reason is required to reject or cancel a concession.');
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const saved = await (tx as any).feeConcession.update({
+        where: { id: conc.id },
+        data: {
+          status: next,
+          approvedBy: user?.id || user?.userId || user?.sub || null,
+          approvedAt: new Date(),
+          reason: String(reason || conc.reason || '').trim() || null,
+        },
+      });
+
+      const actorId = user?.id || user?.userId || user?.sub || null;
+      if (next === 'APPROVED') {
+        const openInvoices = await tx.studentInvoice.findMany({
+          where: {
+            tenantId,
+            studentId: conc.studentId,
+            status: { in: ['PENDING', 'PARTIAL', 'OVERDUE'] },
+          },
+          orderBy: { dueDate: 'asc' },
+        });
+        for (const inv of openInvoices) {
+          await this.applyConcessionToInvoice(tx as any, tenantId, saved, inv, actorId);
+        }
+      } else if (conc.status === 'APPROVED') {
+        // Cancelling an approved concession reverses what it took off open invoices.
+        const applied = await (tx as any).invoiceAdjustment.findMany({
+          where: { tenantId, sourceType: 'FEE_CONCESSION', sourceId: conc.id, cancelledAt: null },
+        });
+        for (const adj of applied) {
+          await (tx as any).invoiceAdjustment.update({
+            where: { id: adj.id },
+            data: { cancelledAt: new Date(), cancelledBy: actorId, cancelReason: String(reason || '').trim() || 'Concession cancelled' },
+          });
+          const inv = await tx.studentInvoice.findFirst({ where: { id: adj.invoiceId, tenantId } });
+          if (!inv) continue;
+          const restored = Number(inv.balanceAmount) + Math.abs(Number(adj.amount));
+          const paid = Number(inv.paidAmount || 0);
+          await tx.studentInvoice.update({
+            where: { id: inv.id },
+            data: { balanceAmount: restored, status: restored <= 0 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'PENDING' },
+          });
+        }
+      }
+      return saved;
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Concessions',
+      action: next,
+      recordId: conc.id,
+      recordLabel: `Concession ${conc.kind} -> ${next}`,
+      oldValue: conc.status,
+      newValue: next,
+    });
+    return updated;
+  }
+
+  // ==========================================
+  // S3: RECEIPT CANCELLATION
+  // ==========================================
+  async getCancelledPayments(tenantId: string) {
+    return (this.prisma as any).feePayment.findMany({
+      where: { tenantId, status: 'CANCELLED' },
+      include: {
+        invoice: {
+          include: {
+            student: { select: { rollNumber: true, firstName: true, lastName: true } },
+          },
+        },
+      },
+      orderBy: { cancelledAt: 'desc' },
+    });
+  }
+
+  async cancelPayment(tenantId: string, id: string, reason: string, user?: any) {
+    const cleanReason = String(reason || '').trim();
+    if (!cleanReason) throw new BadRequestException('A reason is required to cancel a receipt.');
+
+    const payment = await (this.prisma as any).feePayment.findFirst({
+      where: { id, tenantId },
+      include: { invoice: true },
+    });
+    if (!payment) throw new NotFoundException('Fee receipt not found.');
+    if (payment.status === 'CANCELLED') throw new BadRequestException('Receipt is already cancelled.');
+
+    const paidDate = new Date(payment.paidAt).toISOString().slice(0, 10);
+    const todayDate = new Date().toISOString().slice(0, 10);
+    const isSameDay = paidDate === todayDate;
+    const role = String(user?.role || '').toUpperCase();
+    if (!isSameDay && !['CAMPUS_ADMIN', 'SUPER_ADMIN'].includes(role)) {
+      throw new ForbiddenException('Only Accounts Officer or Admin can cancel an older receipt.');
+    }
+
+    const amt = Number(payment.amountPaid);
+    const result = await this.prisma.$transaction(async (tx) => {
+      const acctCfg = await this.getFeeAccountingSettings(tenantId);
+      const rawModeKey = String(payment.paymentMode || 'CASH').toUpperCase();
+      const modeKey = rawModeKey === 'NETBANKING' ? 'NEFT' : rawModeKey; // S5
+      const bankId = acctCfg?.bankByModeJson?.[modeKey] || null;
+
+      const revVch = await tx.financialTransaction.create({
+        data: {
+          tenantId,
+          voucherNumber: `REV-${payment.receiptNumber}`,
+          voucherType: 'Payment',
+          transactionType: 'Debit',
+          headId: acctCfg?.feeIncomeHeadId || null,
+          bankAccountId: bankId,
+          amount: amt,
+          partyName: payment.invoice?.invoiceNumber || '',
+          referenceNo: payment.receiptNumber,
+          description: `Cancelled Receipt ${payment.receiptNumber}: ${cleanReason}`,
+          status: 'POSTED',
+        },
+      });
+
+      if (bankId) {
+        await tx.bankAccount.update({
+          where: { id: bankId },
+          data: { currentBalance: { decrement: amt } },
+        });
+      }
+
+      const cancelled = await (tx as any).feePayment.update({
+        where: { id: payment.id },
+        data: {
+          status: 'CANCELLED',
+          cancelledAt: new Date(),
+          cancelledBy: user?.id || user?.userId || user?.sub || null,
+          cancelReason: cleanReason,
+          reversalTransactionId: revVch.id,
+        },
+      });
+
+      const inv = payment.invoice;
+      if (inv) {
+        const nextPaid = Math.max(0, Number(inv.paidAmount) - amt);
+        const nextBal = Number(inv.balanceAmount) + amt;
+        await tx.studentInvoice.update({
+          where: { id: inv.id },
+          data: {
+            paidAmount: nextPaid,
+            balanceAmount: nextBal,
+            status: nextPaid > 0 ? 'PARTIAL' : 'PENDING',
+          },
+        });
+      }
+
+      return cancelled;
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Receipts',
+      action: 'CANCEL',
+      recordId: payment.id,
+      recordLabel: `Receipt ${payment.receiptNumber} cancelled (${cleanReason})`,
+      oldValue: String(amt),
+      newValue: 'CANCELLED',
+    });
+    return result;
+  }
+
+  // ==========================================
+  // S3: LATE FEE RULES & WAIVER
+  // ==========================================
+  async getLateFeeRules(tenantId: string) {
+    return (this.prisma as any).lateFeeRule.findMany({
+      where: { tenantId },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async saveLateFeeRule(tenantId: string, dto: any) {
+    const data = {
+      tenantId,
+      feeTypeId: dto.feeTypeId || null,
+      programId: dto.programId || null,
+      graceDays: Math.max(0, Number(dto.graceDays) || 0),
+      mode: String(dto.mode || 'PER_DAY').toUpperCase(),
+      amount: Math.max(0, Number(dto.amount) || 0),
+      slabsJson: dto.slabsJson || null,
+      maxAmount: dto.maxAmount !== undefined && dto.maxAmount !== null && dto.maxAmount !== '' ? Number(dto.maxAmount) : null,
+      active: dto.active !== false,
+    };
+    if (dto.id) {
+      return (this.prisma as any).lateFeeRule.update({ where: { id: dto.id }, data });
+    }
+    return (this.prisma as any).lateFeeRule.create({ data });
+  }
+
+  /** F07-14: runs late fees and keeps the last 20 runs for this college (shown on the Late Fee Rules tab). */
+  async applyLateFeesForTenant(tenantId: string, trigger = 'Manual', by?: string) {
+    let result: any;
+    let error = '';
+    try {
+      result = await this.computeLateFeesForTenant(tenantId);
+    } catch (e: any) {
+      error = e?.message || 'Late fee run failed';
+    }
+    try {
+      const key = `${tenantId}:late_fee_runs`;
+      const row = await this.prisma.platformSetting.findUnique({ where: { key } });
+      const prev = Array.isArray(row?.value) ? (row!.value as any[]) : [];
+      const entry = {
+        at: new Date().toISOString(),
+        trigger,
+        by: by || null,
+        updated: Number(result?.updated || 0),
+        status: error ? 'FAILED' : 'SUCCESS',
+        note: error || (result?.updated === 0 && result?.reason ? String(result.reason) : null),
+      };
+      const next = [entry, ...prev].slice(0, 20);
+      await this.prisma.platformSetting.upsert({ where: { key }, update: { value: next as any }, create: { key, value: next as any } });
+    } catch {
+      // History is best effort; the run itself already finished.
+    }
+    if (error) throw new BadRequestException(error);
+    return result;
+  }
+
+  async getLateFeeRuns(tenantId: string) {
+    const row = await this.prisma.platformSetting.findUnique({ where: { key: `${tenantId}:late_fee_runs` } }).catch(() => null);
+    return Array.isArray(row?.value) ? row!.value : [];
+  }
+
+  private async computeLateFeesForTenant(tenantId: string) {
+    const rules = await (this.prisma as any).lateFeeRule.findMany({ where: { tenantId, active: true } });
+    if (!rules.length) return { updated: 0 };
+    const rule = rules[0];
+
+    const today = new Date();
+    const overdueInvoices = await this.prisma.studentInvoice.findMany({
+      where: {
+        tenantId,
+        dueDate: { lt: today },
+        balanceAmount: { gt: 0 },
+        status: { in: ['PENDING', 'PARTIAL', 'OVERDUE'] },
+      },
+    });
+
+    let updated = 0;
+    for (const inv of overdueInvoices) {
+      const daysLate = Math.floor((today.getTime() - new Date(inv.dueDate).getTime()) / 86400000);
+      const chargeableDays = daysLate - Number(rule.graceDays || 0);
+      if (chargeableDays <= 0) continue;
+
+      let fee = 0;
+      if (rule.mode === 'FLAT') {
+        fee = Number(rule.amount || 0);
+      } else if (rule.mode === 'SLAB' && Array.isArray(rule.slabsJson)) {
+        const matched = rule.slabsJson.find(
+          (s: any) => chargeableDays >= Number(s.from || 0) && (s.to == null || chargeableDays <= Number(s.to)),
+        );
+        fee = matched ? Number(matched.amount || 0) : 0;
+      } else {
+        fee = chargeableDays * Number(rule.amount || 0);
+      }
+      if (rule.maxAmount !== null && rule.maxAmount !== undefined) {
+        fee = Math.min(fee, Number(rule.maxAmount));
+      }
+      if (fee <= 0) continue;
+
+      const existingAdj = await (this.prisma as any).invoiceAdjustment.findFirst({
+        where: { tenantId, invoiceId: inv.id, type: 'LATE_FEE', cancelledAt: null },
+      });
+
+      const prevFee = existingAdj ? Number(existingAdj.amount) : 0;
+      const delta = fee - prevFee;
+      if (delta === 0) continue;
+
+      await this.prisma.$transaction(async (tx) => {
+        if (existingAdj) {
+          await (tx as any).invoiceAdjustment.update({
+            where: { id: existingAdj.id },
+            data: { amount: fee, reason: `Late fee (${chargeableDays} days overdue)` },
+          });
+        } else {
+          await (tx as any).invoiceAdjustment.create({
+            data: {
+              tenantId,
+              invoiceId: inv.id,
+              type: 'LATE_FEE',
+              amount: fee,
+              reason: `Late fee (${chargeableDays} days overdue)`,
+              sourceType: 'LATE_FEE_RULE',
+              sourceId: rule.id,
+            },
+          });
+        }
+        await tx.studentInvoice.update({
+          where: { id: inv.id },
+          data: {
+            balanceAmount: Math.max(0, Number(inv.balanceAmount) + delta),
+            status: 'OVERDUE',
+          },
+        });
+      });
+      updated++;
+    }
+    return { updated };
+  }
+
+  async waiveLateFee(tenantId: string, invoiceIdOrNo: string, amount: number, reason: string, user?: any) {
+    const cleanReason = String(reason || '').trim();
+    if (!cleanReason) throw new BadRequestException('A reason is required to waive late fee.');
+    const ref = String(invoiceIdOrNo || '').trim();
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref);
+    const inv = await this.prisma.studentInvoice.findFirst({
+      where: {
+        tenantId,
+        OR: [...(isUuid ? [{ id: ref }] : []), { invoiceNumber: { equals: ref, mode: 'insensitive' } }],
+      },
+    });
+    if (!inv) throw new NotFoundException('Invoice not found.');
+    const waiveAmt = Math.min(Number(inv.balanceAmount), Math.max(0, Number(amount) || 0));
+    if (waiveAmt <= 0) throw new BadRequestException('Waiver amount must be > 0.');
+
+    return this.prisma.$transaction(async (tx) => {
+      const adj = await (tx as any).invoiceAdjustment.create({
+        data: {
+          tenantId,
+          invoiceId: inv.id,
+          type: 'WAIVER',
+          amount: -waiveAmt,
+          reason: cleanReason,
+          createdBy: user?.id || user?.userId || user?.sub || null,
+        },
+      });
+      const newBal = Math.max(0, Number(inv.balanceAmount) - waiveAmt);
+      await tx.studentInvoice.update({
+        where: { id: inv.id },
+        data: { balanceAmount: newBal, status: newBal === 0 ? 'PAID' : inv.status },
+      });
+      return adj;
+    });
+  }
+
+  // ==========================================
+  // S3: REFUNDS
+  // ==========================================
+  async getRefunds(tenantId: string, query?: any) {
+    const where: any = { tenantId };
+    if (query?.studentId) where.studentId = query.studentId;
+    if (query?.status && query.status !== 'ALL') where.status = String(query.status).toUpperCase();
+    return (this.prisma as any).feeRefund.findMany({
+      where,
+      include: {
+        student: { select: { id: true, rollNumber: true, firstName: true, lastName: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async createRefund(tenantId: string, dto: any, user?: any) {
+    const paymentRef = String(dto.paymentId || dto.payment_id || dto.receiptNumber || dto.receiptNo || '').trim();
+    const reason = String(dto.reason || '').trim();
+    const amount = Number(dto.amount);
+    if (!paymentRef || !reason || !Number.isFinite(amount) || amount <= 0) {
+      throw new BadRequestException('Receipt number or Payment ID, positive amount, and reason are required.');
+    }
+
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(paymentRef);
+    const payment = await (this.prisma as any).feePayment.findFirst({
+      where: {
+        tenantId,
+        status: { not: 'CANCELLED' },
+        OR: [...(isUuid ? [{ id: paymentRef }] : []), { receiptNumber: { equals: paymentRef, mode: 'insensitive' } }],
+      },
+      include: { invoice: true },
+    });
+    if (!payment || !payment.invoice) throw new NotFoundException('Active payment receipt not found.');
+
+    const earlier = await (this.prisma as any).feeRefund.aggregate({
+      where: { tenantId, paymentId: payment.id, status: { not: 'REJECTED' } },
+      _sum: { amount: true },
+    });
+    const maxRefundable = Number(payment.amountPaid) - Number(earlier._sum?.amount || 0);
+    if (amount > maxRefundable) {
+      throw new BadRequestException(`Refund cannot exceed refundable amount ₹${Number(maxRefundable || 0).toLocaleString('en-IN')}.`);
+    }
+
+    return (this.prisma as any).feeRefund.create({
+      data: {
+        tenantId,
+        studentId: payment.invoice.studentId,
+        invoiceId: payment.invoiceId,
+        paymentId: payment.id,
+        amount,
+        reason,
+        mode: dto.mode || payment.paymentMode || 'UPI',
+        bankAccountId: dto.bankAccountId || null,
+        utrOrChequeNo: dto.utrOrChequeNo || null,
+        status: 'REQUESTED',
+        requestedBy: user?.id || user?.userId || user?.sub || null,
+      },
+    });
+  }
+
+  async decideRefund(tenantId: string, id: string, dto: any, user?: any) {
+    const refund = await (this.prisma as any).feeRefund.findFirst({ where: { id, tenantId } });
+    if (!refund) throw new NotFoundException('Refund request not found.');
+    const next = String(dto?.status || dto?.decision || '').toUpperCase();
+    if (!['APPROVED', 'REJECTED', 'PAID'].includes(next)) {
+      throw new BadRequestException('Status must be APPROVED, REJECTED, or PAID.');
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      let voucherId = refund.voucherId || null;
+      if (next === 'PAID' && refund.status !== 'PAID') {
+        const acctCfg = await this.getFeeAccountingSettings(tenantId);
+        const bankId = dto.bankAccountId || refund.bankAccountId || null;
+        const amt = Number(refund.amount);
+
+        const vch = await tx.financialTransaction.create({
+          data: {
+            tenantId,
+            voucherNumber: `RFN-${Date.now().toString().slice(-6)}`,
+            voucherType: 'Payment',
+            transactionType: 'Debit',
+            headId: acctCfg?.refundHeadId || null,
+            bankAccountId: bankId,
+            amount: amt,
+            referenceNo: dto.utrOrChequeNo || refund.utrOrChequeNo || '',
+            description: `Fee Refund: ${refund.reason}`,
+            status: 'POSTED',
+          },
+        });
+        voucherId = vch.id;
+
+        if (bankId) {
+          await tx.bankAccount.update({
+            where: { id: bankId },
+            data: { currentBalance: { decrement: amt } },
+          });
+        }
+
+        await (tx as any).invoiceAdjustment.create({
+          data: {
+            tenantId,
+            invoiceId: refund.invoiceId,
+            type: 'REFUND',
+            amount: amt,
+            reason: `Refund paid: ${refund.reason}`,
+            sourceType: 'FEE_REFUND',
+            sourceId: refund.id,
+            createdBy: user?.id || user?.userId || user?.sub || null,
+          },
+        });
+      }
+
+      return (tx as any).feeRefund.update({
+        where: { id: refund.id },
+        data: {
+          status: next,
+          ...(next === 'APPROVED' ? { approvedBy: user?.id || user?.userId || user?.sub || null } : {}),
+          ...(next === 'PAID'
+            ? {
+                paidBy: user?.id || user?.userId || user?.sub || null,
+                paidAt: new Date(),
+                bankAccountId: dto.bankAccountId || refund.bankAccountId || null,
+                utrOrChequeNo: dto.utrOrChequeNo || refund.utrOrChequeNo || null,
+                voucherId,
+              }
+            : {}),
+        },
+      });
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Fees & Finance',
+      subModule: 'Refunds',
+      action: next,
+      recordId: refund.id,
+      recordLabel: `Refund ₹${Number(refund.amount || 0).toLocaleString('en-IN')} -> ${next}`,
+      oldValue: refund.status,
+      newValue: next,
+    });
+    return updated;
+  }
+
+  // ==========================================
+  // S3: FINES FROM OTHER MODULES & NO-DUES
+  // ==========================================
+  async addFineToStudentInvoice(
+    tenantId: string,
+    studentId: string,
+    type: string,
+    amount: number,
+    reason: string,
+    sourceType?: string,
+    sourceId?: string,
+    createdBy?: string,
+  ) {
+    const fineAmt = Math.max(0, Number(amount) || 0);
+    if (fineAmt <= 0) throw new BadRequestException('Fine amount must be > 0.');
+
+    return this.prisma.$transaction(async (tx) => {
+      let invoice = await tx.studentInvoice.findFirst({
+        where: {
+          tenantId,
+          studentId,
+          status: { in: ['PENDING', 'PARTIAL', 'OVERDUE'] },
+        },
+        orderBy: { dueDate: 'asc' },
+      });
+
+      if (!invoice) {
+        const invNo = await generateTenantInvoiceNumber(tx, tenantId);
+        invoice = await tx.studentInvoice.create({
+          data: {
+            tenantId,
+            studentId,
+            invoiceNumber: invNo,
+            title: 'Institutional Fines & Dues',
+            totalAmount: fineAmt,
+            paidAmount: 0,
+            balanceAmount: fineAmt,
+            dueDate: new Date(),
+            status: 'PENDING',
+          },
+        });
+      } else {
+        await tx.studentInvoice.update({
+          where: { id: invoice.id },
+          data: {
+            totalAmount: Number(invoice.totalAmount) + fineAmt,
+            balanceAmount: Number(invoice.balanceAmount) + fineAmt,
+          },
+        });
+      }
+
+      const adj = await (tx as any).invoiceAdjustment.create({
+        data: {
+          tenantId,
+          invoiceId: invoice.id,
+          type: String(type || 'OTHER_FINE').toUpperCase(),
+          amount: fineAmt,
+          reason: String(reason || 'Institutional fine').trim(),
+          sourceType: sourceType || null,
+          sourceId: sourceId || null,
+          createdBy: createdBy || null,
+        },
+      });
+      return { invoice, adjustment: adj };
+    });
+  }
+
+  async getStudentNoDuesStatus(tenantId: string, studentId: string) {
+    const [openInvoices, unpaidLibFines, activeHostel, activeTransport] = await Promise.all([
+      this.prisma.studentInvoice.findMany({
+        where: { tenantId, studentId, balanceAmount: { gt: 0 }, status: { not: 'CANCELLED' } },
+        select: { id: true, invoiceNumber: true, title: true, balanceAmount: true },
+      }),
+      this.prisma.libraryIssue.findMany({
+        where: { tenantId, studentId, fineAmount: { gt: 0 }, status: { in: ['ISSUED', 'OVERDUE', 'LOST'] } },
+        select: { id: true, fineAmount: true, book: { select: { title: true } } },
+      }),
+      this.prisma.hostelAllocation.findMany({
+        where: { tenantId, studentId, status: { in: ['ACTIVE', 'Active'] } },
+        select: { id: true },
+      }),
+      this.prisma.transportSubscription.findMany({
+        where: { tenantId, studentId, feeStatus: { notIn: ['Paid', 'Free'] }, status: 'Active' },
+        select: { id: true, passNumber: true, annualFee: true },
+      }),
+    ]);
+
+    const feeDue = openInvoices.reduce((s, i) => s + Number(i.balanceAmount || 0), 0);
+    const libraryDue = unpaidLibFines.reduce((s, l) => s + Number(l.fineAmount || 0), 0);
+    const transportDue = activeTransport.reduce((s, t) => s + Number(t.annualFee || 0), 0);
+    const cleared = feeDue === 0 && libraryDue === 0 && transportDue === 0;
+
+    return {
+      cleared,
+      totalDue: feeDue + libraryDue + transportDue,
+      feeDue,
+      libraryDue,
+      transportDue,
+      hasActiveHostel: activeHostel.length > 0,
+      openInvoices,
+      unpaidLibFines,
+    };
   }
 }

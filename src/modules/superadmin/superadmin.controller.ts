@@ -4,6 +4,7 @@ import {
   Post,
   Patch,
   Delete,
+  Put,
   Body,
   Param,
   Request,
@@ -14,6 +15,7 @@ import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { SuperAdminService } from './superadmin.service';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { SubscriptionMonitorService } from '../../common/subscription/subscription-monitor.service';
+import { LMS_FEATURES } from '../../common/constants/lms-features';
 
 @ApiTags('Super Admin')
 @ApiBearerAuth()
@@ -32,6 +34,12 @@ export class SuperAdminController {
   @ApiOperation({ summary: 'Platform global telemetry, KPIs, and recent activities' })
   async getDashboardStats() {
     return this.superAdminService.getDashboardStats();
+  }
+
+  @Get('lms-features/catalog')
+  @ApiOperation({ summary: 'Return LMS feature switch catalog for Super Admin' })
+  getLmsFeaturesCatalog() {
+    return LMS_FEATURES;
   }
 
   // ==========================================
@@ -141,8 +149,9 @@ export class SuperAdminController {
 
   @Patch('admins/:id')
   @ApiOperation({ summary: 'Update administrator account' })
-  async updateAdmin(@Param('id') id: string, @Body() dto: any) {
-    return this.superAdminService.updateAdmin(id, dto);
+  async updateAdmin(@Param('id') id: string, @Body() dto: any, @Request() req: any) {
+    const currentUserId = req.user?.id || req.user?.userId || req.user?.sub;
+    return this.superAdminService.updateAdmin(id, dto, currentUserId);
   }
 
   @Delete('admins/:id')
@@ -200,6 +209,48 @@ export class SuperAdminController {
   // ==========================================
   // PLATFORM SETTINGS (PAYMENT GATEWAYS, SMTP, SMS)
   // ==========================================
+  @Get('tenants/:id/offered-degrees')
+  @ApiOperation({ summary: 'Degrees this college may offer (from the degree catalogue)' })
+  async getOfferedDegrees(@Param('id') id: string) {
+    return this.superAdminService.getOfferedDegrees(id);
+  }
+
+  @Put('tenants/:id/offered-degrees')
+  @ApiOperation({ summary: 'Set the degrees this college may offer. Body: { mode: ALL|SELECTED, codes: [], allowOther }' })
+  async saveOfferedDegrees(@Param('id') id: string, @Body() body: any) {
+    return this.superAdminService.saveOfferedDegrees(id, body);
+  }
+
+  @Get('degree-catalog')
+  @ApiOperation({ summary: 'Degree catalogue used to create programs (saved or defaults)' })
+  async getDegreeCatalog() {
+    return this.superAdminService.getDegreeCatalogAdmin();
+  }
+
+  @Post('degree-catalog')
+  @ApiOperation({ summary: 'Save the degree catalogue' })
+  async saveDegreeCatalog(@Body() body: any) {
+    return this.superAdminService.saveDegreeCatalog(body);
+  }
+
+  @Get('outcome-templates')
+  @ApiOperation({ summary: 'Standard PO lists per program type: built-in and saved official wording' })
+  async getOutcomeTemplates() {
+    return this.superAdminService.getOutcomeTemplates();
+  }
+
+  @Post('outcome-templates')
+  @ApiOperation({ summary: 'Save the official PO wording per program type' })
+  async saveOutcomeTemplates(@Body() body: any) {
+    return this.superAdminService.saveOutcomeTemplates(body);
+  }
+
+  @Post('outcome-templates/apply')
+  @ApiOperation({ summary: 'Apply the saved PO wording to existing programs (dryRun=true to preview)' })
+  async applyOutcomeTemplates(@Query('dryRun') dryRun?: string) {
+    return this.superAdminService.applyOutcomeTemplates(dryRun === 'true' || dryRun === '1');
+  }
+
   @Get('settings')
   @ApiOperation({ summary: 'Get global platform settings (Gateways, SMTP, SMS)' })
   async getSettings() {

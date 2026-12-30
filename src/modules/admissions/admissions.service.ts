@@ -1,19 +1,89 @@
-import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
+import { checkEmail, checkPhone, requireText } from '../../common/helpers/input-validation.helper';
+import { Injectable, NotFoundException, BadRequestException,
+  ForbiddenException, ConflictException, Optional } from '@nestjs/common';
+import { canonicalAcademicYear } from '../../common/helpers/academic-year.helper';
 import { PrismaService } from '../../prisma/prisma.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 import { generateTenantInvoiceNumber } from '../../common/helpers/invoice-number.helper';
+import { assertRollNumberFree, normaliseRollNumber } from '../../common/helpers/roll-number.helper';
 import * as bcrypt from 'bcryptjs';
 import * as crypto from 'crypto';
 import { Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
 import { assertStudentCapacity } from '../../common/subscription/subscription.policy';
+import {
+  ListQuery,
+  parsePaging,
+  isPagedRequest,
+  pagedResult,
+} from '../../common/helpers/paging.helper';
+import { istDateRangeBounds } from '../../common/helpers/export.helper';
 
 @Injectable()
 export class AdmissionsService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly auditService?: AuditService,
-  ) {}
+  ) { }
+
+  // ================= D3: MANDATORY ADMISSION DOCUMENTS =================
+  static readonly STANDARD_DOC_TYPES = [
+    '10th Standard Marksheet',
+    '12th / Diploma Certificate',
+    'Transfer Certificate',
+    'Caste / Quota Certificate',
+    'Aadhaar / National ID Proof',
+  ];
+  // Used until the college saves its own list: the two marksheets every admission needs.
+  static readonly DEFAULT_MANDATORY_DOCS = ['10th Standard Marksheet', '12th / Diploma Certificate'];
+
+  async getMandatoryDocuments(tenantId: string) {
+    const row = await this.prisma.platformSetting
+      .findUnique({ where: { key: `${tenantId}:admission_mandatory_documents` } })
+      .catch(() => null);
+    const saved = Array.isArray((row?.value as any)?.documentTypes) ? (row?.value as any).documentTypes : null;
+    return {
+      documentTypes: (saved ?? AdmissionsService.DEFAULT_MANDATORY_DOCS) as string[],
+      availableTypes: AdmissionsService.STANDARD_DOC_TYPES,
+      isDefault: saved === null,
+    };
+  }
+
+  async setMandatoryDocuments(tenantId: string, documentTypes: any, user?: any) {
+    if (!Array.isArray(documentTypes)) throw new BadRequestException('documentTypes must be a list.');
+    const clean = Array.from(new Set(documentTypes.map((d: any) => String(d || '').trim()).filter(Boolean)));
+    const unknown = clean.filter((d) => !AdmissionsService.STANDARD_DOC_TYPES.includes(d));
+    if (unknown.length) throw new BadRequestException(`Unknown document type: ${unknown.join(', ')}.`);
+    const key = `${tenantId}:admission_mandatory_documents`;
+    await this.prisma.platformSetting.upsert({
+      where: { key },
+      update: { value: { documentTypes: clean } as any },
+      create: { key, value: { documentTypes: clean } as any },
+    });
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions & CRM',
+      subModule: 'Settings',
+      action: 'UPDATE',
+      recordId: key,
+      recordLabel: `Mandatory admission documents: ${clean.join(', ') || 'none'}`,
+      performedBy: user?.name || user?.email,
+    });
+    return { documentTypes: clean, availableTypes: AdmissionsService.STANDARD_DOC_TYPES, isDefault: false };
+  }
+
+  /** Mandatory document types not yet uploaded (with a file) or verified for this application. */
+  async missingMandatoryDocuments(tenantId: string, applicationId: string): Promise<string[]> {
+    const { documentTypes } = await this.getMandatoryDocuments(tenantId);
+    if (documentTypes.length === 0) return [];
+    const docs = await this.prisma.admissionDocument.findMany({
+      where: { tenantId, applicationId },
+      select: { documentType: true, status: true, fileId: true },
+    });
+    const ok = (d: { status: string; fileId: string | null }) =>
+      d.status === 'Verified' || (Boolean(d.fileId) && !['Rejected', 'Action Required'].includes(d.status));
+    return documentTypes.filter((t) => !docs.some((d) => d.documentType === t && ok(d)));
+  }
 
   private nextNumberFromCodes(codes: string[], prefix: string, startAt: number, pad: number): string {
     let maxSeq = startAt - 1;
@@ -31,7 +101,8 @@ export class AdmissionsService {
   }
 
   private normalizeAcademicYear(val?: string | null): string {
-    return String(val || '').replace(/[\u2012-\u2015\u2212]/g, '-').trim().toLowerCase();
+    // "2026-27", "2026-2027" and "2026/27" are the same academic year.
+    return canonicalAcademicYear(val);
   }
 
   private async resolveProgram(
@@ -108,9 +179,9 @@ export class AdmissionsService {
     const startYear = academicYearName ? String(academicYearName).match(/\d{4}/)?.[0] : null;
     const byBatch = startYear
       ? sorted.filter((fs) => {
-          if (fs.batchLabel) return String(fs.batchLabel).startsWith(startYear);
-          return !fs.name?.includes('Batch ') || fs.name.includes(`Batch ${startYear}`);
-        })
+        if (fs.batchLabel) return String(fs.batchLabel).startsWith(startYear);
+        return !fs.name?.includes('Batch ') || fs.name.includes(`Batch ${startYear}`);
+      })
       : sorted;
     const pool = byBatch;
     return pool.find((fs) => Number(fs.semester) === entrySemester) || null;
@@ -145,31 +216,74 @@ export class AdmissionsService {
   }
 
   // ================= LEADS CRM =================
-  async findAllLeads(tenantId: string, query?: { search?: string; status?: string }) {
+  private buildLeadWhere(tenantId: string, query?: ListQuery) {
     const where: any = { tenantId };
-
     if (query?.status && query.status !== 'ALL') {
       where.status = { equals: query.status, mode: 'insensitive' };
     }
-
-    if (query?.search) {
+    if (query?.programId && query.programId !== 'ALL') {
+      where.programId = query.programId;
+    }
+    const dateBounds = istDateRangeBounds(query?.from, query?.to);
+    if (dateBounds) {
+      where.createdAt = dateBounds;
+    }
+    const searchTerm = String(query?.search || '').trim();
+    if (searchTerm) {
       where.OR = [
-        { fullName: { contains: query.search, mode: 'insensitive' } },
-        { phone: { contains: query.search, mode: 'insensitive' } },
-        { email: { contains: query.search, mode: 'insensitive' } },
-        { city: { contains: query.search, mode: 'insensitive' } },
-        { programName: { contains: query.search, mode: 'insensitive' } },
+        { fullName: { contains: searchTerm, mode: 'insensitive' } },
+        { phone: { contains: searchTerm, mode: 'insensitive' } },
+        { email: { contains: searchTerm, mode: 'insensitive' } },
+        { city: { contains: searchTerm, mode: 'insensitive' } },
+        { programName: { contains: searchTerm, mode: 'insensitive' } },
       ];
     }
+    return where;
+  }
 
+  async findAllLeads(tenantId: string, query?: ListQuery) {
+    const where = this.buildLeadWhere(tenantId, query);
+    const include = { program: { select: { id: true, name: true, code: true } } };
+
+    if (!isPagedRequest(query)) {
+      return this.prisma.lead.findMany({ where, orderBy: { createdAt: 'desc' }, include });
+    }
+
+    const { page, pageSize, skip, take, orderBy } = parsePaging(
+      query,
+      ['createdAt', 'fullName', 'status'],
+      'createdAt:desc',
+    );
+    const wantCounts = query?.withCounts === 'status';
+    const countsWhere = { ...where };
+    delete countsWhere.status;
+
+    const [items, total, statusGroups] = await Promise.all([
+      this.prisma.lead.findMany({ where, skip, take, orderBy, include }),
+      this.prisma.lead.count({ where }),
+      wantCounts
+        ? this.prisma.lead.groupBy({ by: ['status'], where: countsWhere, _count: { _all: true } })
+        : Promise.resolve(null),
+    ]);
+
+    let counts: Record<string, number> | undefined;
+    if (statusGroups) {
+      counts = {};
+      for (const row of statusGroups as any[]) {
+        counts[String(row.status || 'new')] = row._count?._all ?? 0;
+      }
+    }
+
+    return pagedResult(items, total, page, pageSize, counts ? { counts } : undefined);
+  }
+
+  async exportLeads(tenantId: string, query?: ListQuery) {
+    const where = this.buildLeadWhere(tenantId, query);
     return this.prisma.lead.findMany({
       where,
+      take: 50_001,
       orderBy: { createdAt: 'desc' },
-      include: {
-        program: {
-          select: { id: true, name: true, code: true },
-        },
-      },
+      include: { program: { select: { name: true } } },
     });
   }
 
@@ -177,6 +291,10 @@ export class AdmissionsService {
     if (!dto.fullName || !dto.phone) {
       throw new BadRequestException('Full name and phone number are required.');
     }
+    // M6: the server checks name length, phone and email (phone "abc" was accepted).
+    dto.fullName = requireText(dto.fullName, 'Full name', 150);
+    checkPhone(dto.phone, 'Phone number', true);
+    if (dto.email) checkEmail(dto.email, 'Email');
 
     const rawProgramId = dto.programId || dto.program_id || null;
     const rawProgramName = dto.programName || dto.program_name || null;
@@ -193,9 +311,10 @@ export class AdmissionsService {
         programName: matchedProg?.name || null,
         source: dto.source || 'Website',
         status: dto.status || 'New',
-        assignedTo: dto.assignedTo || dto.assigned_name || null,
+        assignedTo: dto.assignedTo && dto.assignedTo !== '-- Unassigned --' ? dto.assignedTo : (dto.assigned_name && dto.assigned_name !== '-- Unassigned --' ? dto.assigned_name : null),
         followUpDate: dto.followUpDate || dto.follow_up_date ? new Date(dto.followUpDate || dto.follow_up_date) : null,
         notes: dto.notes || null,
+        stageHistoryJson: [{ status: dto.status || 'New', date: new Date().toISOString() }],
       },
       include: { program: { select: { id: true, name: true, code: true } } },
     });
@@ -235,6 +354,18 @@ export class AdmissionsService {
       nextProgramName = matchedProg?.name || null;
     }
 
+    const prevHistory = Array.isArray((existing as any).stageHistoryJson) ? (existing as any).stageHistoryJson : [];
+    const nextStatus = dto.status ?? existing.status;
+    const nextHistory =
+      dto.status && dto.status !== existing.status
+        ? [...prevHistory, { status: dto.status, from: existing.status, date: new Date().toISOString(), ...(dto.changedBy ? { by: String(dto.changedBy) } : {}) }]
+        : prevHistory;
+    const rawAssigned = dto.assignedTo !== undefined ? dto.assignedTo : dto.assigned_name;
+    const nextAssigned =
+      rawAssigned !== undefined
+        ? (rawAssigned && rawAssigned !== '-- Unassigned --' && rawAssigned !== 'Unassigned' ? rawAssigned : null)
+        : existing.assignedTo;
+
     const updated = await this.prisma.lead.update({
       where: { id },
       data: {
@@ -245,13 +376,14 @@ export class AdmissionsService {
         programId: nextProgramId,
         programName: nextProgramName,
         source: dto.source ?? existing.source,
-        status: dto.status ?? existing.status,
-        assignedTo: dto.assignedTo ?? dto.assigned_name ?? existing.assignedTo,
-        followUpDate: dto.followUpDate !== undefined 
-          ? (dto.followUpDate ? new Date(dto.followUpDate) : null) 
+        status: nextStatus,
+        assignedTo: nextAssigned,
+        followUpDate: dto.followUpDate !== undefined
+          ? (dto.followUpDate ? new Date(dto.followUpDate) : null)
           : (dto.follow_up_date !== undefined ? (dto.follow_up_date ? new Date(dto.follow_up_date) : null) : existing.followUpDate),
         notes: dto.notes !== undefined ? dto.notes : existing.notes,
-      },
+        stageHistoryJson: nextHistory,
+      } as any,
       include: { program: { select: { id: true, name: true, code: true } } },
     });
     await this.auditService?.logDiff({
@@ -269,6 +401,15 @@ export class AdmissionsService {
   }
 
   async convertLeadToApplication(tenantId: string, id: string, dto?: any) {
+    const activeNotice = await this.prisma.privacyNotice.findFirst({
+      where: { tenantId, active: true },
+      orderBy: { effectiveFrom: 'desc' },
+    });
+    const consentGiven = dto?.consentAccepted === true;
+    if (activeNotice && !consentGiven) {
+      throw new BadRequestException('Privacy notice consent is required before converting a lead to an application.');
+    }
+
     const { lead, app } = await this.prisma.$transaction(async (tx) => {
       const lead = await tx.lead.findFirst({ where: { id, tenantId } });
       if (!lead) throw new NotFoundException(`Lead #${id} not found.`);
@@ -276,9 +417,13 @@ export class AdmissionsService {
         throw new ConflictException(`Lead "${lead.fullName}" has already been converted to an application.`);
       }
 
+      const prevHist = Array.isArray((lead as any).stageHistoryJson) ? (lead as any).stageHistoryJson : [];
       const claimed = await tx.lead.updateMany({
         where: { id: lead.id, tenantId, status: { not: 'Converted' } },
-        data: { status: 'Converted' },
+        data: {
+          status: 'Converted',
+          stageHistoryJson: [...prevHist, { status: 'Converted', date: new Date().toISOString() }],
+        } as any,
       });
       if (claimed.count === 0) {
         throw new ConflictException(`Lead "${lead.fullName}" has already been converted to an application.`);
@@ -314,6 +459,13 @@ export class AdmissionsService {
       });
       const appNum = this.nextNumberFromCodes(existingApps.map(a => a.applicationNumber), prefix, 1, 4);
 
+      const admissionType = String(dto?.admissionType || dto?.admission_type || 'REGULAR').toUpperCase() === 'LATERAL_ENTRY'
+        ? 'LATERAL_ENTRY'
+        : 'REGULAR';
+      const entrySemester = admissionType === 'LATERAL_ENTRY'
+        ? Math.max(2, Math.min(8, Number(dto?.entrySemester ?? dto?.entry_semester ?? 3) || 3))
+        : 1;
+
       const app = await tx.application.create({
         data: {
           tenantId,
@@ -324,6 +476,8 @@ export class AdmissionsService {
           programId,
           programName,
           admissionCategory: dto?.admissionCategory || 'General',
+          admissionType,
+          entrySemester,
           status: 'Submitted',
         },
         include: {
@@ -333,6 +487,31 @@ export class AdmissionsService {
 
       return { lead, app };
     });
+
+    if (consentGiven) {
+      let givenBy = String(dto?.givenBy || 'SELF').toUpperCase();
+      if (dto?.dob) {
+        const dobDt = new Date(dto.dob);
+        if (!Number.isNaN(dobDt.getTime())) {
+          const age = (Date.now() - dobDt.getTime()) / (365.25 * 24 * 60 * 60 * 1000);
+          if (age < 18) givenBy = 'GUARDIAN';
+        }
+      }
+      await this.prisma.consentRecord.create({
+        data: {
+          tenantId,
+          subjectType: 'APPLICANT',
+          subjectId: app.id,
+          noticeVersion: activeNotice?.version || '1.0',
+          purposes: {
+            academic: true,
+            photos: Boolean(dto?.consentPurposes?.photos),
+            marketing: Boolean(dto?.consentPurposes?.marketing),
+          } as any,
+          givenBy,
+        },
+      });
+    }
 
     await this.auditService?.log({
       tenantId,
@@ -373,30 +552,63 @@ export class AdmissionsService {
   }
 
   // ================= APPLICATIONS =================
-  async findAllApplications(tenantId: string, query?: { search?: string; status?: string; programId?: string }) {
+  private buildApplicationWhere(tenantId: string, query?: ListQuery) {
     const where: any = { tenantId };
-
-    if (query?.status && query.status !== 'ALL') {
+    if (query?.enrollmentTab === 'PENDING') {
+      where.status = { in: ['Offer Issued', 'Accepted'] };
+    } else if (query?.enrollmentTab === 'ENROLLED') {
+      where.status = 'Enrolled';
+    } else if (query?.status && query.status !== 'ALL') {
       where.status = { equals: query.status, mode: 'insensitive' };
     }
-
     if (query?.programId && query.programId !== 'ALL') {
       where.programId = query.programId;
     }
-
-    if (query?.search) {
-      where.OR = [
-        { applicationNumber: { contains: query.search, mode: 'insensitive' } },
-        { fullName: { contains: query.search, mode: 'insensitive' } },
-        { email: { contains: query.search, mode: 'insensitive' } },
-        { phone: { contains: query.search, mode: 'insensitive' } },
+    if (query?.departmentId && query.departmentId !== 'ALL') {
+      where.program = { departmentId: query.departmentId };
+    }
+    if (query?.offeredOnly === 'true') {
+      where.AND = [
+        ...(where.AND || []),
+        {
+          OR: [
+            { offerLetterSent: true },
+            { status: { in: ['Offer Issued', 'Accepted', 'Enrolled'] } },
+          ],
+        },
       ];
     }
+    const dateBounds = istDateRangeBounds(query?.from, query?.to);
+    if (dateBounds) {
+      where.createdAt = dateBounds;
+    }
+    const searchTerm = String(query?.search || '').trim();
+    if (searchTerm) {
+      where.OR = [
+        { applicationNumber: { contains: searchTerm, mode: 'insensitive' } },
+        { fullName: { contains: searchTerm, mode: 'insensitive' } },
+        { email: { contains: searchTerm, mode: 'insensitive' } },
+        { phone: { contains: searchTerm, mode: 'insensitive' } },
+      ];
+    }
+    return where;
+  }
 
-    const [apps, feeStructures, currentYear, cohorts] = await Promise.all([
+  async findAllApplications(tenantId: string, query?: ListQuery) {
+    const where = this.buildApplicationWhere(tenantId, query);
+    const paged = isPagedRequest(query);
+    const paging = paged
+      ? parsePaging(query, ['createdAt', 'fullName', 'applicationNumber', 'status'], 'createdAt:desc')
+      : null;
+    const wantCounts = paged && query?.withCounts === 'status';
+    const countsWhere = { ...where };
+    delete countsWhere.status;
+
+    const [apps, total, statusGroups, feeStructures, currentYear, cohorts] = await Promise.all([
       this.prisma.application.findMany({
         where,
-        orderBy: { createdAt: 'desc' },
+        ...(paging ? { skip: paging.skip, take: paging.take } : {}),
+        orderBy: paging ? paging.orderBy : { createdAt: 'desc' },
         include: {
           program: {
             select: { id: true, name: true, code: true },
@@ -413,6 +625,10 @@ export class AdmissionsService {
           },
         },
       }),
+      paged ? this.prisma.application.count({ where }) : Promise.resolve(0),
+      wantCounts
+        ? this.prisma.application.groupBy({ by: ['status'], where: countsWhere, _count: { _all: true } })
+        : Promise.resolve(null),
       this.prisma.feeStructure.findMany({
         where: { tenantId, status: { equals: 'ACTIVE', mode: 'insensitive' } },
         orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
@@ -437,7 +653,43 @@ export class AdmissionsService {
       feesByProgram.set(fs.programId, list);
     }
 
-    return apps.map((app) => {
+    const enrolledEmails = apps
+      .filter((a) => a.status === 'Enrolled' && a.email)
+      .map((a) => String(a.email).toLowerCase());
+    const enrolledPhones = apps
+      .filter((a) => a.status === 'Enrolled' && a.phone)
+      .map((a) => String(a.phone));
+    const enrolledStudents = (enrolledEmails.length > 0 || enrolledPhones.length > 0)
+      ? await this.prisma.studentProfile.findMany({
+        where: {
+          tenantId,
+          OR: [
+            ...(enrolledEmails.length > 0 ? [{ email: { in: enrolledEmails, mode: 'insensitive' as const } }] : []),
+            ...(enrolledPhones.length > 0 ? [{ phone: { in: enrolledPhones } }] : []),
+          ],
+        },
+        select: {
+          email: true,
+          phone: true,
+          rollNumber: true,
+          currentSemester: true,
+          cohort: { select: { id: true, name: true } },
+          section: { select: { id: true, name: true } },
+        },
+      })
+      : [];
+    const studentByEmail = new Map(
+      enrolledStudents.filter((s) => s.email).map((s) => [s.email!.toLowerCase(), s]),
+    );
+    const studentByPhone = new Map(
+      enrolledStudents.filter((s) => s.phone).map((s) => [s.phone!, s]),
+    );
+
+    const mappedApps = apps.map((app) => {
+      const matchedStudent = app.status === 'Enrolled'
+        ? (app.email ? studentByEmail.get(String(app.email).toLowerCase()) : undefined)
+        || (app.phone ? studentByPhone.get(String(app.phone)) : undefined)
+        : undefined;
       const completedPayments = (app.payments || []).filter((p) =>
         ['completed', 'paid', 'success'].includes(String(p.status || '').toLowerCase()),
       );
@@ -450,7 +702,7 @@ export class AdmissionsService {
       const progCohorts = (cohorts || []).filter((c) => c.programId === app.programId && String(c.status || '').toLowerCase() !== 'completed');
       const matchedCohort = (app.regulationId
         ? progCohorts.find((c) => c.regulationId === app.regulationId && (!isLateral || this.parseSemesterNum(c.semesterName) === appEntrySem))
-          || progCohorts.find((c) => c.regulationId === app.regulationId)
+        || progCohorts.find((c) => c.regulationId === app.regulationId)
         : null)
         || (isLateral ? progCohorts.find((c) => this.parseSemesterNum(c.semesterName) === appEntrySem) : null)
         || progCohorts[0]
@@ -497,7 +749,35 @@ export class AdmissionsService {
         isPaid,
         latestReceipt: completedPayments[0]?.receiptNumber || null,
         feeStatus: isPaid ? 'Paid in Full' : (paidAmount > 0 ? 'Partial Payment' : (app.offerLetterSent ? 'Payment Pending' : 'Not Offered')),
+        rollNumber: matchedStudent?.rollNumber || null,
+        currentSemester: matchedStudent?.currentSemester || null,
+        cohort: matchedStudent?.cohort || null,
+        section: matchedStudent?.section || null,
       };
+    });
+
+    if (!paged || !paging) return mappedApps;
+
+    let counts: Record<string, number> | undefined;
+    if (statusGroups) {
+      counts = {};
+      for (const row of statusGroups as any[]) {
+        counts[String(row.status || 'submitted')] = row._count?._all ?? 0;
+      }
+    }
+    return pagedResult(mappedApps, total, paging.page, paging.pageSize, counts ? { counts } : undefined);
+  }
+
+  async exportApplications(tenantId: string, query?: ListQuery) {
+    const where = this.buildApplicationWhere(tenantId, query);
+    return this.prisma.application.findMany({
+      where,
+      take: 50_001,
+      orderBy: { createdAt: 'desc' },
+      include: {
+        program: { select: { name: true } },
+        regulation: { select: { code: true } },
+      },
     });
   }
 
@@ -505,6 +785,10 @@ export class AdmissionsService {
     if (!dto.fullName || !dto.phone) {
       throw new BadRequestException('Full name and phone number are required.');
     }
+    // M6: the server checks name length, phone and email (phone "abc" was accepted).
+    dto.fullName = requireText(dto.fullName, 'Full name', 150);
+    checkPhone(dto.phone, 'Phone number', true);
+    if (dto.email) checkEmail(dto.email, 'Email');
 
     const rawProgramId = dto.programId || dto.program_id || null;
     const rawProgramName = dto.programName || dto.program_name || null;
@@ -533,6 +817,21 @@ export class AdmissionsService {
       ? Math.max(2, parseInt(String(rawEntrySem || '3'), 10) || 3)
       : 1;
 
+    const rawApaar = dto.apaarId ?? dto.apaar_id;
+    const apaarId = rawApaar ? String(rawApaar).trim() : null;
+    if (apaarId && !/^\d{12}$/.test(apaarId)) {
+      throw new BadRequestException('APAAR / ABC ID must be exactly 12 digits.');
+    }
+
+    const activeNotice = await this.prisma.privacyNotice.findFirst({
+      where: { tenantId, active: true },
+      orderBy: { effectiveFrom: 'desc' },
+    });
+    const consentGiven = dto.consentAccepted === true;
+    if (activeNotice && !consentGiven) {
+      throw new BadRequestException('Privacy notice consent is required before submitting an application.');
+    }
+
     const created = await this.prisma.application.create({
       data: {
         tenantId,
@@ -541,6 +840,7 @@ export class AdmissionsService {
         photoUrl: dto.photoUrl || dto.photo_url || null,
         email: dto.email?.trim() || null,
         phone: dto.phone,
+        apaarId,
         programId: matchedProg!.id,
         programName: matchedProg!.name,
         regulationId: validRegulationId,
@@ -555,6 +855,31 @@ export class AdmissionsService {
       },
       include: { program: { select: { id: true, name: true, code: true } } },
     });
+
+    if (consentGiven) {
+      let givenBy = String(dto.givenBy || 'SELF').toUpperCase();
+      if (dto.dob) {
+        const dobDt = new Date(dto.dob);
+        if (!Number.isNaN(dobDt.getTime())) {
+          const age = (Date.now() - dobDt.getTime()) / (365.25 * 24 * 60 * 60 * 1000);
+          if (age < 18) givenBy = 'GUARDIAN';
+        }
+      }
+      await this.prisma.consentRecord.create({
+        data: {
+          tenantId,
+          subjectType: 'APPLICANT',
+          subjectId: created.id,
+          noticeVersion: activeNotice?.version || '1.0',
+          purposes: {
+            academic: true,
+            photos: Boolean(dto.consentPurposes?.photos),
+            marketing: Boolean(dto.consentPurposes?.marketing),
+          } as any,
+          givenBy,
+        },
+      });
+    }
     await this.auditService?.log({
       tenantId,
       module: 'Admissions & CRM',
@@ -566,7 +891,7 @@ export class AdmissionsService {
     return created;
   }
 
-  async updateApplicationStatus(tenantId: string, id: string, status: string) {
+  async updateApplicationStatus(tenantId: string, id: string, status: string, user?: any, opts?: { overrideMissingDocuments?: boolean; overrideReason?: string }) {
     const existing = await this.prisma.application.findFirst({
       where: { id, tenantId },
       include: { payments: true },
@@ -603,6 +928,28 @@ export class AdmissionsService {
       );
     }
 
+    // D3: a fresh approval needs the mandatory documents, unless an admin approves anyway with a reason.
+    let overrideNote: string | null = null;
+    if (status === 'Approved' && ['submitted', 'Submitted', 'Under Review', 'Rejected'].includes(curr)) {
+      const missing = await this.missingMandatoryDocuments(tenantId, id);
+      if (missing.length > 0) {
+        const role = String(user?.baseRole || user?.role || '').toUpperCase();
+        const isAdmin = role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin);
+        const reason = String(opts?.overrideReason || '').trim();
+        if (!opts?.overrideMissingDocuments) {
+          throw new BadRequestException({
+            message: `Mandatory documents missing: ${missing.join(', ')}. Upload or verify them before approving.`,
+            error: 'MISSING_MANDATORY_DOCUMENTS',
+            missingDocuments: missing,
+            canOverride: isAdmin,
+          });
+        }
+        if (!isAdmin) throw new ForbiddenException('Only a college admin can approve without the mandatory documents.');
+        if (reason.length < 5) throw new BadRequestException('Give a reason (at least 5 characters) to approve without the mandatory documents.');
+        overrideNote = `Approved without: ${missing.join(', ')}. Reason: ${reason.slice(0, 500)}`;
+      }
+    }
+
     const updateData: any = { status };
     // If reverting an unpaid offer back to Approved or Rejected, clear offer fields
     if (['Approved', 'Rejected'].includes(status) && ['Offer Issued', 'Accepted'].includes(curr)) {
@@ -627,10 +974,27 @@ export class AdmissionsService {
       oldValue: existing.status,
       newValue: status,
     });
+    if (overrideNote) {
+      await this.auditService?.log({
+        tenantId,
+        module: 'Admissions & CRM',
+        subModule: 'Applications',
+        action: 'APPROVE',
+        recordId: id,
+        recordLabel: `Application ${existing.applicationNumber}: ${existing.fullName} (approved without mandatory documents)`,
+        fieldChanged: 'mandatoryDocumentsOverride',
+        newValue: overrideNote,
+        performedBy: user?.name || user?.email,
+      });
+    }
     return updated;
   }
 
   async updateApplication(tenantId: string, id: string, dto: any) {
+    // M6: same checks for the fields being changed.
+    if (dto.fullName !== undefined) dto.fullName = requireText(dto.fullName, 'Full name', 150);
+    if (dto.phone !== undefined) checkPhone(dto.phone, 'Phone number', true);
+    if (dto.email !== undefined && dto.email) checkEmail(dto.email, 'Email');
     const existing = await this.prisma.application.findFirst({
       where: { id, tenantId },
     });
@@ -650,6 +1014,14 @@ export class AdmissionsService {
     }
     if (dto.phone !== undefined) {
       data.phone = dto.phone;
+    }
+    if (dto.apaarId !== undefined || dto.apaar_id !== undefined) {
+      const rawApaar = dto.apaarId !== undefined ? dto.apaarId : dto.apaar_id;
+      const nextApaar = rawApaar ? String(rawApaar).trim() : null;
+      if (nextApaar && !/^\d{12}$/.test(nextApaar)) {
+        throw new BadRequestException('APAAR / ABC ID must be exactly 12 digits.');
+      }
+      data.apaarId = nextApaar;
     }
     if (dto.programId !== undefined || dto.program_id !== undefined || dto.programName !== undefined || dto.program_name !== undefined) {
       const rawPid = dto.programId !== undefined ? dto.programId : dto.program_id;
@@ -681,6 +1053,18 @@ export class AdmissionsService {
     }
     if (dto.admissionCategory || dto.admission_category) {
       data.admissionCategory = dto.admissionCategory || dto.admission_category;
+    }
+    if (dto.admissionType !== undefined || dto.admission_type !== undefined || dto.entrySemester !== undefined || dto.entry_semester !== undefined) {
+      if (['Offer Issued', 'Accepted', 'Enrolled'].includes(existing.status) || existing.offerLetterSent) {
+        throw new BadRequestException('Admission type and entry semester cannot be changed after an offer has been issued.');
+      }
+      const nextType = String(
+        dto.admissionType ?? dto.admission_type ?? existing.admissionType ?? 'REGULAR',
+      ).toUpperCase() === 'LATERAL_ENTRY' ? 'LATERAL_ENTRY' : 'REGULAR';
+      data.admissionType = nextType;
+      data.entrySemester = nextType === 'LATERAL_ENTRY'
+        ? Math.max(2, Math.min(8, Number(dto.entrySemester ?? dto.entry_semester ?? existing.entrySemester ?? 3) || 3))
+        : 1;
     }
 
     const updated = await this.prisma.application.update({
@@ -738,7 +1122,7 @@ export class AdmissionsService {
       });
       cohort = ((existing as any).regulationId
         ? progCohorts.find((c) => c.regulationId === (existing as any).regulationId && (!isLateral || this.parseSemesterNum(c.semesterName) === appEntrySem))
-          || progCohorts.find((c) => c.regulationId === (existing as any).regulationId)
+        || progCohorts.find((c) => c.regulationId === (existing as any).regulationId)
         : null)
         || (isLateral ? progCohorts.find((c) => this.parseSemesterNum(c.semesterName) === appEntrySem) : null)
         || progCohorts[0]
@@ -795,7 +1179,7 @@ export class AdmissionsService {
       subModule: 'Offer Letters',
       action: 'APPROVE',
       recordId: id,
-      recordLabel: `Offer letter issued: ${existing.applicationNumber} (${existing.fullName}) — Academic Year ${academicYearName} — Fee ₹${fee}`,
+      recordLabel: `Offer letter issued: ${existing.applicationNumber} (${existing.fullName}) — Academic Year ${academicYearName} — Fee ₹${Number(fee || 0).toLocaleString('en-IN')}`,
       fieldChanged: 'status',
       oldValue: existing.status,
       newValue: 'Offer Issued',
@@ -927,23 +1311,11 @@ export class AdmissionsService {
       // 3. Check subscription plan capacity
       await assertStudentCapacity(tx as any, tenantId, 1);
 
-      const year = new Date().getFullYear();
-      const progCode = (app.program?.code || 'STU').toUpperCase().replace(/[^A-Z0-9]/g, '');
-      const prefix = `${year}-${progCode}-`;
-
-      let rollNumber = (dto?.rollNumber || '').trim();
-      if (!rollNumber) {
-        const existingRolls = await tx.studentProfile.findMany({
-          where: { tenantId, rollNumber: { startsWith: prefix } },
-          select: { rollNumber: true },
-        });
-        rollNumber = this.nextNumberFromCodes(existingRolls.map(s => s.rollNumber), prefix, 1, 3);
-      } else {
-        const dupRoll = await tx.studentProfile.findFirst({ where: { tenantId, rollNumber } });
-        if (dupRoll) {
-          throw new ConflictException(`Roll Number "${rollNumber}" is already assigned to another student.`);
-        }
+      const rawRoll = normaliseRollNumber(dto?.rollNumber || '');
+      if (!rawRoll) {
+        throw new BadRequestException('Roll number is required.');
       }
+      const rollNumber = await assertRollNumberFree(tx, tenantId, rawRoll);
 
       const existingEmailUser = await tx.user.findFirst({
         where: { tenantId, OR: [{ email: { equals: studentEmail, mode: 'insensitive' } }, { rollNumber }] },
@@ -992,6 +1364,7 @@ export class AdmissionsService {
           photoUrl: (app as any).photoUrl || null,
           email: studentEmail,
           phone: app.phone,
+          apaarId: (app as any).apaarId || null,
           gender: dto?.gender ? String(dto.gender).trim() : null,
           dob: dto?.dob ? new Date(dto.dob) : null,
           parentName: parentName || null,
@@ -1265,9 +1638,24 @@ export class AdmissionsService {
   }
 
   // ================= DOCUMENT VERIFICATION =================
-  async getDocuments(tenantId: string, query?: { search?: string; status?: string }) {
+  async getDocuments(tenantId: string, query?: ListQuery) {
+    const where: any = { tenantId };
+    if (query?.programId && query.programId !== 'ALL') {
+      where.programId = query.programId;
+    }
+    const searchTerm = String(query?.search || '').trim();
+    if (searchTerm) {
+      where.OR = [
+        { applicationNumber: { contains: searchTerm, mode: 'insensitive' } },
+        { fullName: { contains: searchTerm, mode: 'insensitive' } },
+        { email: { contains: searchTerm, mode: 'insensitive' } },
+        { phone: { contains: searchTerm, mode: 'insensitive' } },
+        { programName: { contains: searchTerm, mode: 'insensitive' } },
+      ];
+    }
+
     const apps = await this.prisma.application.findMany({
-      where: { tenantId },
+      where,
       include: {
         program: true,
         documents: true,
@@ -1283,7 +1671,7 @@ export class AdmissionsService {
       'Aadhaar / National ID Proof',
     ];
 
-    return apps.map((app) => {
+    const mapped = apps.map((app) => {
       const allDocs = app.documents || [];
       const verifiedDocs = allDocs.filter((d) => d.status === 'Verified');
       const pendingDocs = standardDocTypes.filter(
@@ -1327,6 +1715,26 @@ export class AdmissionsService {
         documents: app.documents,
       };
     });
+
+    const counts: Record<string, number> = {};
+    for (const row of mapped) {
+      counts[row.status] = (counts[row.status] || 0) + 1;
+    }
+
+    const filtered = (query?.status && query.status !== 'ALL')
+      ? mapped.filter((r) => r.status === query.status)
+      : mapped;
+
+    if (!isPagedRequest(query)) return filtered;
+
+    const { page, pageSize, skip, take } = parsePaging(query, ['createdAt'], 'createdAt:desc');
+    return pagedResult(
+      filtered.slice(skip, skip + take),
+      filtered.length,
+      page,
+      pageSize,
+      query?.withCounts === 'status' ? { counts } : undefined,
+    );
   }
 
   async uploadDocument(
@@ -1443,11 +1851,23 @@ export class AdmissionsService {
       });
     }
 
+    let approvedNow = false;
+    let missingAfter: string[] = [];
     if (dto.status === 'Verified') {
-      await this.prisma.application.update({
-        where: { id: applicationId },
-        data: { status: 'Approved' },
+      const unverifiedCount = await this.prisma.admissionDocument.count({
+        where: { tenantId, applicationId, status: { not: 'Verified' } },
       });
+      // D3: auto-approve only when every mandatory document is in (and there is at least one document).
+      const docCount = await this.prisma.admissionDocument.count({ where: { tenantId, applicationId } });
+      const missingMandatory = await this.missingMandatoryDocuments(tenantId, applicationId);
+      if (unverifiedCount === 0 && docCount > 0 && missingMandatory.length === 0 && ['Submitted', 'submitted', 'Under Review'].includes(app.status)) {
+        await this.prisma.application.update({
+          where: { id: applicationId },
+          data: { status: 'Approved' },
+        });
+        approvedNow = true;
+      }
+      missingAfter = missingMandatory;
     }
 
     await this.auditService?.log({
@@ -1461,7 +1881,13 @@ export class AdmissionsService {
       newValue: dto.status,
     });
 
-    return { success: true, message: `Document verification updated to ${dto.status}` };
+    return {
+      success: true,
+      message: `Document verification updated to ${dto.status}`,
+      // D3: tells the screen whether the application is now approved, and what is still missing.
+      applicationApproved: approvedNow || ['Approved', 'Offer Issued', 'Accepted', 'Enrolled'].includes(app.status),
+      missingMandatoryDocuments: missingAfter,
+    };
   }
 
   // ================= ADMISSION QUOTAS & CATEGORIES =================
@@ -1506,7 +1932,7 @@ export class AdmissionsService {
     return categories.map((cat) => {
       const matchingCount = apps.filter(
         (a) => (a.admissionCategory || '').toLowerCase() === cat.code.toLowerCase() ||
-               (a.admissionCategory || '').toLowerCase() === cat.name.toLowerCase()
+          (a.admissionCategory || '').toLowerCase() === cat.name.toLowerCase()
       ).length;
 
       return {
@@ -1651,7 +2077,7 @@ export class AdmissionsService {
       subModule: 'Scholarships',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Scholarship: ${created.scholarshipName} for ${created.studentName} (₹${created.amount})`,
+      recordLabel: `Scholarship: ${created.scholarshipName} for ${created.studentName} (₹${Number(created.amount || 0).toLocaleString('en-IN')})`,
     });
     return created;
   }
@@ -1700,18 +2126,33 @@ export class AdmissionsService {
   }
 
   // ================= PAYMENTS =================
-  async getPayments(tenantId: string, query?: any) {
-    const payments = await this.prisma.admissionPayment.findMany({
-      where: { tenantId },
-      include: {
-        application: {
-          select: { applicationNumber: true, programName: true, program: true },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+  private buildPaymentWhere(tenantId: string, query?: ListQuery) {
+    const where: any = { tenantId };
+    if (query?.status && query.status !== 'ALL') {
+      where.status = { equals: query.status, mode: 'insensitive' };
+    }
+    if (query?.programId && query.programId !== 'ALL') {
+      where.application = { programId: query.programId };
+    }
+    const dateBounds = istDateRangeBounds(query?.from, query?.to);
+    if (dateBounds) {
+      where.createdAt = dateBounds;
+    }
+    const searchTerm = String(query?.search || '').trim();
+    if (searchTerm) {
+      where.OR = [
+        { receiptNumber: { contains: searchTerm, mode: 'insensitive' } },
+        { applicantName: { contains: searchTerm, mode: 'insensitive' } },
+        { gatewayReference: { contains: searchTerm, mode: 'insensitive' } },
+        { application: { applicationNumber: { contains: searchTerm, mode: 'insensitive' } } },
+      ];
+    }
+    return where;
+  }
 
-    return payments.map((p) => ({
+  async getPayments(tenantId: string, query?: ListQuery) {
+    const where = this.buildPaymentWhere(tenantId, query);
+    const mapPayment = (p: any) => ({
       id: p.id,
       receipt_number: p.receiptNumber,
       adm_number: p.application?.applicationNumber || 'APP-2026-DIRECT',
@@ -1723,7 +2164,71 @@ export class AdmissionsService {
       payment_status: p.status,
       created_at: p.createdAt.toLocaleString('en-GB'),
       remarks: p.remarks,
-    }));
+    });
+
+    if (!isPagedRequest(query)) {
+      const payments = await this.prisma.admissionPayment.findMany({
+        where,
+        include: {
+          application: {
+            select: { applicationNumber: true, programName: true, program: true },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      return payments.map(mapPayment);
+    }
+
+    const { page, pageSize, skip, take, orderBy } = parsePaging(
+      query,
+      ['createdAt', 'amount', 'status', 'receiptNumber'],
+      'createdAt:desc',
+    );
+    const wantCounts = query?.withCounts === 'status';
+    const countsWhere = { ...where };
+    delete countsWhere.status;
+
+    const [payments, total, statusGroups] = await Promise.all([
+      this.prisma.admissionPayment.findMany({
+        where,
+        skip,
+        take,
+        orderBy,
+        include: {
+          application: {
+            select: { applicationNumber: true, programName: true, program: true },
+          },
+        },
+      }),
+      this.prisma.admissionPayment.count({ where }),
+      wantCounts
+        ? this.prisma.admissionPayment.groupBy({ by: ['status'], where: countsWhere, _count: { _all: true } })
+        : Promise.resolve(null),
+    ]);
+
+    let counts: Record<string, number> | undefined;
+    if (statusGroups) {
+      counts = {};
+      for (const row of statusGroups as any[]) {
+        counts[String(row.status || 'completed')] = row._count?._all ?? 0;
+      }
+    }
+
+    return pagedResult(payments.map(mapPayment), total, page, pageSize, counts ? { counts } : undefined);
+  }
+
+  async exportPayments(tenantId: string, query?: ListQuery) {
+    const where = this.buildPaymentWhere(tenantId, query);
+    return this.prisma.admissionPayment.findMany({
+      where,
+      take: 50_001,
+      orderBy: { createdAt: 'desc' },
+      include: {
+        application: {
+          select: { applicationNumber: true, programName: true, program: { select: { name: true } } },
+        },
+      },
+    });
   }
 
   async createPayment(tenantId: string, dto: any) {
@@ -1793,7 +2298,7 @@ export class AdmissionsService {
       subModule: 'Admission Payments',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Payment ${created.receiptNumber}: ₹${created.amount} from ${created.applicantName} (${created.paymentMode})`,
+      recordLabel: `Payment ${created.receiptNumber}: ₹${Number(created.amount || 0).toLocaleString('en-IN')} from ${created.applicantName} (${created.paymentMode})`,
     });
     return created;
   }
@@ -1863,17 +2368,79 @@ export class AdmissionsService {
       orderBy: { updatedAt: 'desc' },
     });
 
-    return detained.map((s) => ({
+    const semOrdinal = (n: number) => {
+      const s = Number(n) || 1;
+      if (s % 100 >= 11 && s % 100 <= 13) return `${s}th`;
+      if (s % 10 === 1) return `${s}st`;
+      if (s % 10 === 2) return `${s}nd`;
+      if (s % 10 === 3) return `${s}rd`;
+      return `${s}th`;
+    };
+    return detained.map((s: any) => ({
       id: s.id,
       student_id: s.id,
       student_name: `${s.firstName} ${s.lastName || ''}`.trim(),
       roll_number: s.rollNumber,
-      program: `${s.program?.name || 'Degree'} (${s.currentSemester}th Sem)`,
-      date_detained: s.updatedAt.toISOString().split('T')[0],
-      category: 'Attendance Shortfall',
-      reason: s.address || 'Attendance fell below institutional minimum 75% threshold.',
-      status: 'active',
+      program: `${s.program?.name || 'Degree'} (${semOrdinal(s.currentSemester)} Sem)`,
+      date_detained: (s.detainedAt || s.updatedAt).toISOString().split('T')[0],
+      category: s.detentionCategory || 'Attendance Shortfall',
+      reason: s.detentionReason || 'Attendance fell below institutional minimum 75% threshold.',
+      status: String(s.status || '').toLowerCase() === 'active' ? 'resolved' : 'active',
     }));
+  }
+
+  async saveDetainedStudent(tenantId: string, dto: any) {
+    const studentId = dto.studentId || dto.student_id;
+    if (!studentId) {
+      throw new BadRequestException('studentId is required.');
+    }
+    const existing = await this.prisma.studentProfile.findFirst({
+      where: { id: studentId, tenantId },
+    });
+    if (!existing) {
+      throw new NotFoundException('Student not found.');
+    }
+    const cleanReason = String(dto.reason || '').trim();
+    if (!cleanReason) {
+      throw new BadRequestException('Detention reason is required.');
+    }
+    const nextStatus = String(dto.status || 'active').toLowerCase() === 'resolved' ? 'active' : 'Detained';
+    const detainedAt = dto.dateDetained || dto.date_detained ? new Date(dto.dateDetained || dto.date_detained) : new Date();
+
+    const updated = await this.prisma.studentProfile.update({
+      where: { id: existing.id },
+      data: {
+        status: nextStatus,
+        detentionCategory: String(dto.category || 'Attendance Shortfall').trim(),
+        detentionReason: cleanReason,
+        detainedAt,
+      } as any,
+      include: { program: true, cohort: true },
+    });
+
+    await this.auditService?.log({
+      tenantId,
+      module: 'Admissions',
+      subModule: 'Detained Students',
+      action: 'UPDATE',
+      recordId: updated.id,
+      recordLabel: `${updated.rollNumber} (${updated.firstName} ${updated.lastName || ''})`.trim(),
+      fieldChanged: 'status',
+      oldValue: existing.status,
+      newValue: `${nextStatus} (${cleanReason})`,
+    });
+
+    return {
+      id: updated.id,
+      student_id: updated.id,
+      student_name: `${updated.firstName} ${updated.lastName || ''}`.trim(),
+      roll_number: updated.rollNumber,
+      program: `${updated.program?.name || 'Degree'} (${updated.currentSemester}th Sem)`,
+      date_detained: ((updated as any).detainedAt || updated.updatedAt).toISOString().split('T')[0],
+      category: (updated as any).detentionCategory || 'Attendance Shortfall',
+      reason: (updated as any).detentionReason || cleanReason,
+      status: nextStatus === 'active' ? 'resolved' : 'active',
+    };
   }
 
   async readmitStudent(_tenantId: string, _studentId: string) {
@@ -1893,6 +2460,15 @@ export class AdmissionsService {
       this.prisma.admissionPayment.count({ where: { tenantId } }),
     ]);
 
+    const depositCount = paymentsCount || enrolledCount;
+    const baseCount = Math.max(leadsCount, appsCount, enrolledCount, 1);
+    const pctOf = (n: number) => Math.min(100, parseFloat(((n / baseCount) * 100).toFixed(1)));
+    const dropFrom = (prev: number, curr: number) => {
+      const drop = Math.max(0, prev - curr);
+      const pct = prev > 0 ? parseFloat(((drop / prev) * 100).toFixed(1)) : 0;
+      return { dropCount: drop, dropPct: pct };
+    };
+
     const stages = [
       {
         stage: 1,
@@ -1900,10 +2476,10 @@ export class AdmissionsService {
         code: 'STG-01',
         name: 'Inbound Leads & Enquiries',
         count: leadsCount,
-        pctOfTotal: 100,
+        pctOfTotal: pctOf(leadsCount),
         dropCount: 0,
         dropPct: 0,
-        velocity: '1.2 Days',
+        velocity: '—',
         accentColor: '#6366F1',
         gradient: 'linear-gradient(135deg, #4F46E5 0%, #6366F1 100%)',
         description: 'Inquiries captured via campus walk-ins, digital campaigns, portals & school seminars',
@@ -1914,10 +2490,9 @@ export class AdmissionsService {
         code: 'STG-02',
         name: 'Applications Submitted',
         count: appsCount,
-        pctOfTotal: leadsCount > 0 ? parseFloat(((appsCount / leadsCount) * 100).toFixed(1)) : 100,
-        dropCount: Math.max(0, leadsCount - appsCount),
-        dropPct: leadsCount > 0 ? parseFloat((((leadsCount - appsCount) / leadsCount) * 100).toFixed(1)) : 0,
-        velocity: '4.8 Days',
+        pctOfTotal: pctOf(appsCount),
+        ...dropFrom(leadsCount, appsCount),
+        velocity: '—',
         accentColor: '#3B82F6',
         gradient: 'linear-gradient(135deg, #2563EB 0%, #3B82F6 100%)',
         description: 'Fully completed online application dossiers submitted with 10+2 / diploma scorecards',
@@ -1928,10 +2503,9 @@ export class AdmissionsService {
         code: 'STG-03',
         name: 'Documents Verified & Eligible',
         count: verifiedCount,
-        pctOfTotal: appsCount > 0 ? parseFloat(((verifiedCount / appsCount) * 100).toFixed(1)) : 0,
-        dropCount: Math.max(0, appsCount - verifiedCount),
-        dropPct: 15.0,
-        velocity: '2.1 Days',
+        pctOfTotal: pctOf(verifiedCount),
+        ...dropFrom(appsCount, verifiedCount),
+        velocity: '—',
         accentColor: '#0EA5E9',
         gradient: 'linear-gradient(135deg, #0284C7 0%, #0EA5E9 100%)',
         description: 'Passed statutory minimum eligibility criteria, domicile checks & certificate authentication',
@@ -1942,10 +2516,9 @@ export class AdmissionsService {
         code: 'STG-04',
         name: 'Provisional Offers Extended',
         count: offersCount,
-        pctOfTotal: appsCount > 0 ? parseFloat(((offersCount / (appsCount || 1)) * 100).toFixed(1)) : 0,
-        dropCount: Math.max(0, verifiedCount - offersCount),
-        dropPct: 12.0,
-        velocity: '1.5 Days',
+        pctOfTotal: pctOf(offersCount),
+        ...dropFrom(verifiedCount, offersCount),
+        velocity: '—',
         accentColor: '#10B981',
         gradient: 'linear-gradient(135deg, #059669 0%, #10B981 100%)',
         description: 'Formal admission offer letters dispatched with assigned branch seat and fee payment window',
@@ -1955,11 +2528,10 @@ export class AdmissionsService {
         id: 'deposits',
         code: 'STG-05',
         name: 'Seat Confirmation Token Paid',
-        count: paymentsCount || enrolledCount,
-        pctOfTotal: offersCount > 0 ? parseFloat((((paymentsCount || enrolledCount) / (offersCount || 1)) * 100).toFixed(1)) : 0,
-        dropCount: Math.max(0, offersCount - (paymentsCount || enrolledCount)),
-        dropPct: 20.0,
-        velocity: '5.4 Days',
+        count: depositCount,
+        pctOfTotal: pctOf(depositCount),
+        ...dropFrom(offersCount, depositCount),
+        velocity: '—',
         accentColor: '#F59E0B',
         gradient: 'linear-gradient(135deg, #D97706 0%, #F59E0B 100%)',
         description: 'Committed applicants paid initial seat lock-in deposit',
@@ -1970,10 +2542,9 @@ export class AdmissionsService {
         code: 'STG-06',
         name: 'Roll Number & Section Allocated',
         count: enrolledCount,
-        pctOfTotal: (paymentsCount || enrolledCount) > 0 ? parseFloat(((enrolledCount / (paymentsCount || enrolledCount || 1)) * 100).toFixed(1)) : 0,
-        dropCount: 0,
-        dropPct: 0,
-        velocity: '1.8 Days',
+        pctOfTotal: pctOf(enrolledCount),
+        ...dropFrom(depositCount, enrolledCount),
+        velocity: '—',
         accentColor: '#8B5CF6',
         gradient: 'linear-gradient(135deg, #7C3AED 0%, #8B5CF6 100%)',
         description: 'Academic Section, Cohort Batch, Roll Number and Student ERP credentials generated',
@@ -1984,10 +2555,10 @@ export class AdmissionsService {
         code: 'STG-07',
         name: 'Formal Matriculation / Enrolled',
         count: enrolledCount,
-        pctOfTotal: (paymentsCount || enrolledCount) > 0 ? parseFloat(((enrolledCount / (paymentsCount || enrolledCount || 1)) * 100).toFixed(1)) : 0,
+        pctOfTotal: pctOf(enrolledCount),
         dropCount: 0,
         dropPct: 0,
-        velocity: '0.5 Days',
+        velocity: '—',
         accentColor: '#EC4899',
         gradient: 'linear-gradient(135deg, #DB2777 0%, #EC4899 100%)',
         description: 'Physical campus reporting completed and officially inducted into active academic classes',

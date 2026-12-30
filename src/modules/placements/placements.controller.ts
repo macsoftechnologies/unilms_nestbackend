@@ -9,6 +9,7 @@ import {
   Query,
   UnauthorizedException,
   ForbiddenException,
+  BadRequestException,
   Res,
 } from '@nestjs/common';
 import { Response } from 'express';
@@ -155,11 +156,25 @@ export class PlacementsController {
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Query('driveId') driveId?: string,
+    @Query() query?: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
     const isStudent = String(user?.baseRole || user?.role || '').toUpperCase() === 'STUDENT';
     const effectiveStudentId = isStudent ? (user.studentId || '00000000-0000-0000-0000-000000000000') : undefined;
-    return this.placementsService.findAllApplications(tenantId, driveId, effectiveStudentId);
+    return this.placementsService.findAllApplications(tenantId, driveId, effectiveStudentId, query);
+  }
+
+  @Get('applications/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Export candidate job applications as Excel/CSV' })
+  async exportApplications(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.placementsService.exportApplications(tenantId, query, res);
   }
 
   @Post('applications')
@@ -274,7 +289,10 @@ export class PlacementsController {
   async getInternships(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
     const tenantId = this.getTenantId(tenant, user);
     const isStudent = String(user?.role || '').toUpperCase() === 'STUDENT';
-    return this.placementsService.findAllInternships(tenantId, { onlyPublished: isStudent });
+    return this.placementsService.findAllInternships(tenantId, {
+      onlyPublished: isStudent,
+      studentId: isStudent ? user?.studentId : undefined,
+    });
   }
 
   @Get('internships/my-applications')
@@ -295,24 +313,14 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: { decision?: string; reason?: string; declineReason?: string; joiningLetterFileId?: string },
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
-    return this.placementsService.respondToInternship(
-      tenantId,
-      user.studentId,
-      id,
-      dto?.decision,
-      dto?.declineReason || dto?.reason,
-      dto?.joiningLetterFileId,
-    );
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Post('internships')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
   @ApiOperation({ summary: 'Create internship posting' })
   async createInternship(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.createInternship(tenantId, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Patch('internships/:id')
@@ -324,16 +332,14 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: any,
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.updateInternship(tenantId, id, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Delete('internships/:id')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
   @ApiOperation({ summary: 'Delete internship posting' })
   async deleteInternship(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.deleteInternship(tenantId, id);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   // --- INTERNSHIP WORKSPACE, MILESTONES, MENTORS & SUPERVISOR LINKS ---
@@ -359,10 +365,7 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: any,
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
-    const userId = user?.id || user?.userId || user?.sub;
-    return this.placementsService.applyForInternship(tenantId, id, user.studentId, userId, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Get('internships/mentors')
@@ -376,9 +379,26 @@ export class PlacementsController {
   @Get('internships/applications')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
   @ApiOperation({ summary: 'List internship applications (Faculty see only mentees; TPO/Admin see all)' })
-  async getInternshipApplications(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+  async getInternshipApplications(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query?: any,
+  ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.getInternshipApplications(tenantId, user);
+    return this.placementsService.getInternshipApplications(tenantId, user, query);
+  }
+
+  @Get('internships/applications/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Export internship applications as Excel/CSV' })
+  async exportInternshipApplications(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.placementsService.exportInternshipApplications(tenantId, user, query, res);
   }
 
   @Patch('internships/applications/:id')
@@ -390,8 +410,7 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: { status?: string; mentorStaffId?: string | null; remarks?: string },
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.updateInternshipApplication(tenantId, id, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Post('internships/:id/milestones')
@@ -403,8 +422,7 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: any,
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.createInternshipMilestone(tenantId, id, user, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Patch('internships/milestones/:milestoneId')
@@ -416,8 +434,7 @@ export class PlacementsController {
     @Param('milestoneId') milestoneId: string,
     @Body() dto: any,
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.updateInternshipMilestone(tenantId, milestoneId, user, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Delete('internships/milestones/:milestoneId')
@@ -428,8 +445,7 @@ export class PlacementsController {
     @CurrentUser() user: any,
     @Param('milestoneId') milestoneId: string,
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.deleteInternshipMilestone(tenantId, milestoneId, user);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Post('internships/milestones/:milestoneId/submit')
@@ -441,10 +457,7 @@ export class PlacementsController {
     @Param('milestoneId') milestoneId: string,
     @Body() dto: { fileId?: string; note?: string },
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
-    const userId = user?.id || user?.userId || user?.sub;
-    return this.placementsService.submitMilestone(tenantId, user.studentId, userId, milestoneId, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Patch('internships/submissions/:id/review')
@@ -456,8 +469,7 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: { score?: number; feedback?: string; decision?: string },
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.reviewMilestoneSubmission(tenantId, user, id, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Post('internships/applications/:id/weekly-log')
@@ -469,9 +481,7 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: { week?: number | string; hours?: number; summary: string; attendancePct?: number },
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
-    return this.placementsService.addInternshipWeeklyLog(tenantId, user.studentId, id, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Post('internships/applications/:id/final-report')
@@ -483,9 +493,7 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: { finalReportFileId?: string; finalReportNote?: string },
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
-    return this.placementsService.submitInternshipFinalReport(tenantId, user.studentId, id, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Patch('internships/applications/:id/final-grade')
@@ -497,8 +505,7 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: { reportScore?: number; vivaScore?: number; creditsEarned?: number },
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.gradeFinalInternship(tenantId, user, id, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Post('internships/applications/:id/complete')
@@ -510,8 +517,7 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: { creditsEarned?: number },
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.completeInternshipWithCertificate(tenantId, id, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Post('internships/applications/:id/supervisor-token')
@@ -523,8 +529,7 @@ export class PlacementsController {
     @Param('id') id: string,
     @Body() dto: { supervisorName?: string; supervisorEmail?: string; expiresInDays?: number },
   ) {
-    const tenantId = this.getTenantId(tenant, user);
-    return this.placementsService.createSupervisorToken(tenantId, id, dto);
+    throw new BadRequestException('Use the new internship v2 screens.');
   }
 
   @Patch('internships/supervisor-tokens/:tokenId/revoke')

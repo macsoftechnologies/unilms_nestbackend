@@ -18,6 +18,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Tenant } from '@prisma/client';
 import { RequiresModule } from '../../common/decorators/requires-module.decorator';
+import { RequiresLmsFeature } from '../../common/decorators/requires-lms-feature.decorator';
 
 @ApiTags('Phase 8: Student LMS & Creator Studio')
 @ApiHeader({ name: 'X-Tenant-Code', description: 'Institution Identifier (e.g. AIT, SXG, HAE)' })
@@ -43,6 +44,7 @@ export class LmsController {
   }
 
   @Get('courses')
+  @RequiresLmsFeature('masterclasses')
   @ApiOperation({ summary: 'Browse published or draft LMS online courses' })
   async findCourses(
     @CurrentTenant() tenant: Tenant,
@@ -58,6 +60,7 @@ export class LmsController {
   }
 
   @Get('courses/:id')
+  @RequiresLmsFeature('masterclasses')
   @ApiOperation({ summary: 'Get course curriculum structure with modules and lessons' })
   async getCourseById(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const isStudent = String(user?.role || '').toUpperCase() === 'STUDENT';
@@ -95,6 +98,7 @@ export class LmsController {
   }
 
   @Post('courses/:id/enroll')
+  @RequiresLmsFeature('masterclasses')
   @Roles('STUDENT', 'CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
   @ApiOperation({ summary: 'Enroll student into a course' })
   async enrollCourse(
@@ -120,6 +124,7 @@ export class LmsController {
   }
 
   @Get('my-courses')
+  @RequiresLmsFeature('masterclasses')
   @Roles('STUDENT')
   @ApiOperation({ summary: 'Get enrolled courses and server-computed progress for signed-in student' })
   async getMyCourses(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
@@ -128,12 +133,14 @@ export class LmsController {
   }
 
   @Patch('courses/:id/progress')
+  @RequiresLmsFeature('masterclasses')
   @ApiOperation({ summary: 'Blocked: course progress is computed on the server from completed lessons' })
   async updateProgress() {
     throw new ForbiddenException('Course progress cannot be set directly; it is calculated by the server from completed lessons.');
   }
 
   @Post('lessons/:lessonId/progress')
+  @RequiresLmsFeature('masterclasses')
   @Roles('STUDENT')
   @ApiOperation({ summary: 'Record video/lesson heartbeat progress (server caps watched time to real elapsed time)' })
   async recordLessonProgress(
@@ -147,6 +154,7 @@ export class LmsController {
   }
 
   @Post('courses/:id/license')
+  @RequiresLmsFeature('creatorContent')
   @Roles('SUPER_ADMIN')
   @ApiOperation({ summary: 'License a platform/creator course to a specific college tenant' })
   async licenseCourse(

@@ -120,7 +120,7 @@ export class TenantsController {
     ) {
       throw new ForbiddenException('Updating the college profile needs the "Update the college profile" permission.');
     }
-    return this.tenantsService.updateTenant(target, dto);
+    return this.tenantsService.updateTenant(target, dto, { isSuperAdmin: normRole(user) === 'SUPER_ADMIN' });
   }
 
   @Get('subscription')
@@ -133,8 +133,9 @@ export class TenantsController {
 
   @Get('master-data/:key')
   @ApiOperation({ summary: 'Read platform-wide master data published by the Super Admin (e.g. degree_streams)' })
-  async getMasterData(@Param('key') key: string) {
-    return this.tenantsService.getPlatformMasterData(key);
+  async getMasterData(@Param('key') key: string, @CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = tenant?.id || user?.tenantId;
+    return this.tenantsService.getPlatformMasterData(key, tenantId);
   }
 
   @Get('settings/:key')

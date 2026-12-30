@@ -3,6 +3,8 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
 import { assertSameTenant } from '../../common/tenant-scope';
+import { isPagedRequest, parsePaging, pagedResult } from '../../common/helpers/paging.helper';
+import { sendTabularExport, formatDateDDMMYYYY, istDateRangeBounds, EXPORT_ROW_CAP } from '../../common/helpers/export.helper';
 
 @Injectable()
 export class AccountsService {
@@ -480,7 +482,7 @@ export class AccountsService {
   async createBank(tenantId: string, dto: any) {
     const accountName = dto.accountName || dto.account_name;
     const accountType = dto.accountType || dto.type || 'Bank';
-    const accountNumber = dto.accountNumber || dto.account_no || `ACC-${Date.now().toString().slice(-6)}`;
+    const accountNumber = String(dto.accountNumber || dto.account_no || '').trim();
     const openingBalance = parseFloat(dto.openingBalance || dto.opening_balance || '0');
 
     if (!accountName) {
@@ -582,53 +584,8 @@ export class AccountsService {
     return { success: true, message: `Account ${bank.accountName} deleted successfully.` };
   }
 
-  // --- 4. FINANCIAL TRANSACTIONS / VOUCHERS ---
-  async findTransactions(tenantId: string, query: any = {}) {
-    await this.ensureSeedAccounts(tenantId);
-
-    const where: Prisma.FinancialTransactionWhereInput = { tenantId };
-
-    if (query.voucherType && query.voucherType !== 'All') {
-      where.voucherType = { equals: query.voucherType, mode: 'insensitive' };
-    }
-    if (query.transactionType && query.transactionType !== 'All') {
-      where.transactionType = { equals: query.transactionType, mode: 'insensitive' };
-    }
-    if (query.type && query.type !== 'All') {
-      if (query.type === 'Income') where.transactionType = 'Credit';
-      if (query.type === 'Expense') where.transactionType = 'Debit';
-    }
-    if (query.startDate && query.endDate) {
-      where.transactionDate = {
-        gte: new Date(query.startDate),
-        lte: new Date(query.endDate),
-      };
-    }
-    if (query.headId) {
-      where.headId = query.headId;
-    }
-    if (query.bankAccountId) {
-      where.bankAccountId = query.bankAccountId;
-    }
-    if (query.search) {
-      where.OR = [
-        { voucherNumber: { contains: query.search, mode: 'insensitive' } },
-        { partyName: { contains: query.search, mode: 'insensitive' } },
-        { referenceNo: { contains: query.search, mode: 'insensitive' } },
-        { description: { contains: query.search, mode: 'insensitive' } },
-      ];
-    }
-
-    const txs = await this.prisma.financialTransaction.findMany({
-      where,
-      include: {
-        accountHead: true,
-        bankAccount: true,
-      },
-      orderBy: { transactionDate: 'desc' },
-    });
-
-    return txs.map(t => ({
+  private mapTransaction(t: any) {
+    return {
       id: t.id,
       voucher_number: t.voucherNumber,
       voucherNumber: t.voucherNumber,
@@ -655,13 +612,134 @@ export class AccountsService {
       description: t.description,
       status: t.status,
       createdAt: t.createdAt,
-    }));
+    };
+  }
+
+  private buildTransactionWhere(tenantId: string, query: any = {}): Prisma.FinancialTransactionWhereInput {
+    const where: Prisma.FinancialTransactionWhereInput = { tenantId };
+    if (query.voucherType && query.voucherType !== 'All') {
+      where.voucherType = { equals: query.voucherType, mode: 'insensitive' };
+    }
+    if (query.transactionType && query.transactionType !== 'All') {
+      where.transactionType = { equals: query.transactionType, mode: 'insensitive' };
+    }
+    if (query.type && query.type !== 'All') {
+      if (query.type === 'Income') where.transactionType = 'Credit';
+      if (query.type === 'Expense') where.transactionType = 'Debit';
+    }
+    const dateBounds = istDateRangeBounds(query.from || query.startDate, query.to || query.endDate);
+    if (dateBounds) {
+      where.transactionDate = dateBounds;
+    }
+    if (query.headId) where.headId = query.headId;
+    if (query.bankAccountId) where.bankAccountId = query.bankAccountId;
+    if (query.search) {
+      where.OR = [
+        { voucherNumber: { contains: query.search, mode: 'insensitive' } },
+        { partyName: { contains: query.search, mode: 'insensitive' } },
+        { referenceNo: { contains: query.search, mode: 'insensitive' } },
+        { description: { contains: query.search, mode: 'insensitive' } },
+      ];
+    }
+    return where;
+  }
+
+  // --- 4. FINANCIAL TRANSACTIONS / VOUCHERS ---
+  async findTransactions(tenantId: string, query: any = {}) {
+    await this.ensureSeedAccounts(tenantId);
+    const where = this.buildTransactionWhere(tenantId, query);
+
+    if (!isPagedRequest(query)) {
+      const txs = await this.prisma.financialTransaction.findMany({
+        where,
+        include: { accountHead: true, bankAccount: true },
+        orderBy: { transactionDate: 'desc' },
+      });
+      return txs.map((t) => this.mapTransaction(t));
+    }
+
+    const { page, pageSize, skip, take, orderBy } = parsePaging(
+      query,
+      ['transactionDate', 'amount', 'voucherNumber', 'createdAt'],
+      'transactionDate:desc',
+    );
+
+    const [txs, total] = await Promise.all([
+      this.prisma.financialTransaction.findMany({
+        where,
+        include: { accountHead: true, bankAccount: true },
+        orderBy,
+        skip,
+        take,
+      }),
+      this.prisma.financialTransaction.count({ where }),
+    ]);
+
+    let counts: Record<string, number> | undefined;
+    if (String(query?.withCounts) === 'true' || String(query?.withCounts) === '1') {
+      const baseWhere = this.buildTransactionWhere(tenantId, {
+        voucherType: query.voucherType,
+        from: query.from || query.startDate,
+        to: query.to || query.endDate,
+        headId: query.headId,
+        bankAccountId: query.bankAccountId,
+        search: query.search,
+      });
+      const grouped = await this.prisma.financialTransaction.groupBy({
+        by: ['transactionType'],
+        where: baseWhere,
+        _count: { _all: true },
+      });
+      counts = { all: 0, Income: 0, Expense: 0 };
+      for (const g of grouped) {
+        counts.all += g._count._all;
+        if (g.transactionType === 'Credit') counts.Income += g._count._all;
+        else if (g.transactionType === 'Debit') counts.Expense += g._count._all;
+      }
+    }
+
+    return pagedResult(txs.map((t) => this.mapTransaction(t)), total, page, pageSize, { counts });
+  }
+
+  async exportTransactions(tenantId: string, query: any, res: any) {
+    await this.ensureSeedAccounts(tenantId);
+    const where = this.buildTransactionWhere(tenantId, query);
+    const txs = await this.prisma.financialTransaction.findMany({
+      where,
+      include: { accountHead: true, bankAccount: true },
+      orderBy: { transactionDate: 'desc' },
+      take: EXPORT_ROW_CAP + 1,
+    });
+
+    return sendTabularExport(res, {
+      format: query?.format === 'csv' ? 'csv' : 'xlsx',
+      filename: 'account-transactions',
+      sheetName: 'Transactions',
+      columns: [
+        { header: 'Voucher No', value: (t: any) => t.voucherNumber || '' },
+        { header: 'Date', value: (t: any) => formatDateDDMMYYYY(t.transactionDate) },
+        { header: 'Type', value: (t: any) => (t.transactionType === 'Credit' ? 'Income' : 'Expense') },
+        { header: 'Account Head', value: (t: any) => t.accountHead?.name || '' },
+        { header: 'Bank / Cash', value: (t: any) => t.bankAccount?.accountName || '' },
+        { header: 'Party Name', value: (t: any) => t.partyName || '' },
+        { header: 'Reference No', value: (t: any) => t.referenceNo || '' },
+        { header: 'Amount', value: (t: any) => Number(t.amount || 0) },
+        { header: 'Description', value: (t: any) => t.description || '' },
+      ],
+      rows: txs,
+    });
   }
 
   async createTransaction(tenantId: string, dto: any) {
-    const rawType = dto.type || dto.transaction_type || 'Expense';
-    const transactionType = (rawType.toLowerCase() === 'income' || rawType.toLowerCase() === 'credit') ? 'Credit' : 'Debit';
-    const voucherType = dto.voucherType || dto.voucher_type || (transactionType === 'Credit' ? 'Receipt' : 'Payment');
+    const rawType = String(dto.type || dto.transaction_type || 'Expense').trim();
+    const lowerType = rawType.toLowerCase();
+    const isContra = ['deposit', 'bank deposit', 'withdrawal', 'bank withdrawal', 'contra', 'transfer'].includes(lowerType);
+    const isCredit = ['income', 'credit'].includes(lowerType);
+    const transactionType = isCredit ? 'Credit' : 'Debit';
+    const voucherType =
+      dto.voucherType ||
+      dto.voucher_type ||
+      (isContra ? 'Contra' : transactionType === 'Credit' ? 'Receipt' : 'Payment');
     const amount = parseFloat(dto.amount);
 
     if (!amount || amount <= 0) {
@@ -672,6 +750,79 @@ export class AccountsService {
     const prefix = voucherType.toUpperCase().slice(0, 3);
     const voucherNumber = dto.voucherNumber || dto.voucher_number || `${prefix}-2026-${String(count + 101).padStart(3, '0')}`;
     const transactionDate = dto.transactionDate || dto.transaction_date ? new Date(dto.transactionDate || dto.transaction_date) : new Date();
+
+    if (isContra) {
+      const fromBankId = dto.fromBankAccountId || dto.from_bank_account_id || null;
+      const toBankId = dto.toBankAccountId || dto.to_bank_account_id || dto.bankAccountId || dto.bank_account_id || null;
+      if (!fromBankId || !toBankId) {
+        throw new BadRequestException('Both From Account and To Account are required for a Contra voucher.');
+      }
+      if (fromBankId === toBankId) {
+        throw new BadRequestException('From Account and To Account must be different.');
+      }
+      await assertSameTenant(this.prisma, tenantId, [
+        ['bankAccount', fromBankId, 'From account'],
+        ['bankAccount', toBankId, 'To account'],
+      ]);
+      const created = await this.prisma.$transaction(async (tx) => {
+        const debitLeg = await tx.financialTransaction.create({
+          data: {
+            tenantId,
+            voucherNumber,
+            transactionDate,
+            voucherType: 'Contra',
+            transactionType: 'Debit',
+            headId: null,
+            bankAccountId: fromBankId,
+            amount: new Prisma.Decimal(amount),
+            partyName: dto.partyName || dto.party_name || '',
+            referenceNo: dto.referenceNo || dto.reference_no || '',
+            description: dto.description || 'Contra transfer (out)',
+            status: 'POSTED',
+          },
+          include: { accountHead: true, bankAccount: true },
+        });
+        await tx.financialTransaction.create({
+          data: {
+            tenantId,
+            voucherNumber: `${voucherNumber}-CR`,
+            transactionDate,
+            voucherType: 'Contra',
+            transactionType: 'Credit',
+            headId: null,
+            bankAccountId: toBankId,
+            amount: new Prisma.Decimal(amount),
+            partyName: dto.partyName || dto.party_name || '',
+            referenceNo: dto.referenceNo || dto.reference_no || '',
+            description: dto.description || 'Contra transfer (in)',
+            status: 'POSTED',
+          },
+        });
+        await tx.bankAccount.update({
+          where: { id: fromBankId },
+          data: { currentBalance: { decrement: new Prisma.Decimal(amount) } },
+        });
+        await tx.bankAccount.update({
+          where: { id: toBankId },
+          data: { currentBalance: { increment: new Prisma.Decimal(amount) } },
+        });
+        return debitLeg;
+      });
+      await this.auditService?.log({
+        tenantId,
+        module: 'Accounts & Finance',
+        subModule: 'Vouchers',
+        action: 'CREATE',
+        recordId: created.id,
+        recordLabel: `Contra ${created.voucherNumber}: ₹${Number(amount || 0).toLocaleString('en-IN')}`,
+      });
+      return {
+        id: created.id,
+        voucher_number: created.voucherNumber,
+        voucherNumber: created.voucherNumber,
+        transaction_date: created.transactionDate.toISOString().split('T')[0],
+      };
+    }
 
     const headId = dto.headId || dto.head_id || null;
     const bankAccountId = dto.bankAccountId || dto.bank_account_id || null;
@@ -727,7 +878,7 @@ export class AccountsService {
       subModule: 'Vouchers',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Voucher ${created.voucherNumber}: ${created.voucherType} ₹${amount} (${created.accountHead?.name || 'General'})`,
+      recordLabel: `Voucher ${created.voucherNumber}: ${created.voucherType} ₹${Number(amount || 0).toLocaleString('en-IN')} (${created.accountHead?.name || 'General'})`,
     });
 
     return {
@@ -796,38 +947,104 @@ export class AccountsService {
     };
   }
 
-  async deleteTransaction(tenantId: string, id: string) {
+  async reverseTransaction(tenantId: string, id: string, reason?: string) {
+    const cleanReason = String(reason || '').trim();
+    if (!cleanReason) {
+      throw new BadRequestException('A reason is required to reverse a voucher.');
+    }
+
     const existing = await this.prisma.financialTransaction.findFirst({ where: { id, tenantId } });
     if (!existing) throw new NotFoundException('Transaction not found.');
+    if (existing.status === 'REVERSED') {
+      throw new BadRequestException('This voucher has already been reversed.');
+    }
 
-    await this.prisma.$transaction(async (tx) => {
-      // Revert bank balance adjustment
-      if (existing.bankAccountId) {
-        const revertChange = existing.transactionType === 'Credit' ? -Number(existing.amount) : Number(existing.amount);
-        await tx.bankAccount.update({
-          where: { id: existing.bankAccountId },
+    const isContraVoucher = String(existing.voucherType || '').toLowerCase() === 'contra' || String(existing.voucherType || '').toLowerCase() === 'transfer';
+    const baseVoucher = existing.voucherNumber.replace(/-CR$/, '');
+    const legsToReverse = isContraVoucher
+      ? await this.prisma.financialTransaction.findMany({
+          where: {
+            tenantId,
+            voucherNumber: { in: [baseVoucher, `${baseVoucher}-CR`] },
+            status: { not: 'REVERSED' },
+          },
+        })
+      : [existing];
+
+    const revVoucherNumber = `REV-${existing.voucherNumber}`;
+
+    const reversal = await this.prisma.$transaction(async (tx) => {
+      let primaryRev: any = null;
+      for (const leg of legsToReverse) {
+        const oppositeType = leg.transactionType === 'Credit' ? 'Debit' : 'Credit';
+        await tx.financialTransaction.update({
+          where: { id: leg.id },
+          data: { status: 'REVERSED' },
+        });
+
+        const revTx = await tx.financialTransaction.create({
           data: {
-            currentBalance: {
-              increment: new Prisma.Decimal(revertChange),
-            },
+            tenantId,
+            // N4-01: each leg of a contra gets its own reversal number (REV-CON-x and REV-CON-x-CR);
+            // the voucher number is unique per college, so one shared number gave 409.
+            voucherNumber: legsToReverse.length > 1 ? `REV-${leg.voucherNumber}` : revVoucherNumber,
+            transactionDate: new Date(),
+            voucherType: leg.voucherType,
+            transactionType: oppositeType,
+            headId: leg.headId,
+            bankAccountId: leg.bankAccountId,
+            amount: leg.amount,
+            partyName: leg.partyName || '',
+            referenceNo: leg.voucherNumber,
+            description: `Reversal of ${leg.voucherNumber}: ${cleanReason}`,
+            status: 'POSTED',
+          },
+          include: {
+            accountHead: true,
+            bankAccount: true,
           },
         });
+        if (!primaryRev || leg.id === existing.id) {
+          primaryRev = revTx;
+        }
+
+        if (leg.bankAccountId) {
+          const revertChange =
+            leg.transactionType === 'Credit' ? -Number(leg.amount) : Number(leg.amount);
+          await tx.bankAccount.update({
+            where: { id: leg.bankAccountId },
+            data: {
+              currentBalance: {
+                increment: new Prisma.Decimal(revertChange),
+              },
+            },
+          });
+        }
       }
 
-      await tx.financialTransaction.delete({ where: { id } });
+      return primaryRev;
     });
 
     await this.auditService?.log({
       tenantId,
       module: 'Accounts & Finance',
       subModule: 'Vouchers',
-      action: 'DELETE',
-      recordId: id,
-      recordLabel: `Voucher deleted: ${existing.voucherNumber} (₹${existing.amount})`,
+      action: 'REVERSE',
+      recordId: existing.id,
+      recordLabel: `Voucher reversed: ${existing.voucherNumber} -> ${reversal.voucherNumber} (₹${Number(existing.amount || 0).toLocaleString('en-IN')})`,
       oldValue: String(existing.amount),
+      newValue: `${reversal.voucherNumber} (${cleanReason})`,
     });
 
-    return { success: true, message: `Voucher ${existing.voucherNumber} deleted and balance reverted.` };
+    return {
+      success: true,
+      message: `Voucher ${existing.voucherNumber} reversed with ${reversal.voucherNumber}.`,
+      reversal,
+    };
+  }
+
+  async deleteTransaction(tenantId: string, id: string, reason?: string) {
+    return this.reverseTransaction(tenantId, id, reason || 'Voucher reversed');
   }
 
   // --- 5. DAYBOOK JOURNAL ---
@@ -878,7 +1095,7 @@ export class AccountsService {
       id: t.id,
       voucher_number: t.voucherNumber,
       voucherNumber: t.voucherNumber,
-      time: t.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      time: t.createdAt.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }),
       category: t.accountHead?.name || 'General Cash Book',
       entryType: t.transactionType === 'Credit' ? 'INFLOW' : 'OUTFLOW',
       transaction_type: t.transactionType,
@@ -922,9 +1139,23 @@ export class AccountsService {
     const expenseMap: Record<string, number> = {};
 
     txs.forEach(t => {
+      const vType = String(t.voucherType || '').toLowerCase();
+      if (vType === 'contra' || vType === 'transfer') return;
+
+      const headType = String(t.accountHead?.type || '').toLowerCase();
+      if (t.accountHead && headType !== 'income' && headType !== 'expense') {
+        return;
+      }
+
       const headName = t.accountHead?.name || 'General Ledger';
       const amt = Number(t.amount);
-      if (t.transactionType === 'Credit') {
+      if (headType === 'income') {
+        const delta = t.transactionType === 'Credit' ? amt : -amt;
+        incomeMap[headName] = (incomeMap[headName] || 0) + delta;
+      } else if (headType === 'expense') {
+        const delta = t.transactionType === 'Debit' ? amt : -amt;
+        expenseMap[headName] = (expenseMap[headName] || 0) + delta;
+      } else if (t.transactionType === 'Credit') {
         incomeMap[headName] = (incomeMap[headName] || 0) + amt;
       } else {
         expenseMap[headName] = (expenseMap[headName] || 0) + amt;

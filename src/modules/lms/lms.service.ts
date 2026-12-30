@@ -2,6 +2,7 @@ import { Injectable, NotFoundException, BadRequestException, ForbiddenException,
 import { PrismaService } from '../../prisma/prisma.service';
 import { RedisService } from '../../common/redis/redis.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { isLmsFeatureOn } from '../../common/constants/lms-features';
 
 @Injectable()
 export class LmsService {
@@ -13,22 +14,24 @@ export class LmsService {
 
   // 1. COURSES & CREATOR STUDIO
   async findCourses(tenantId: string, query?: { category?: string; isPublished?: boolean; search?: string }) {
-    const cacheKey = `lms:courses:${tenantId}:${JSON.stringify(query || {})}`;
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+      select: { lmsEnabled: true, lmsFeatures: true },
+    });
+    const includeCreatorCourses = isLmsFeatureOn(tenant, 'creatorContent');
+    const cacheKey = `lms:courses:${tenantId}:${includeCreatorCourses}:${JSON.stringify(query || {})}`;
     const cached = await this.redis.get<any>(cacheKey);
     if (cached) {
       return cached;
     }
 
-    // Own college's courses, plus platform courses licensed to the college (licensed ones only when published).
+    // Own college's courses, plus platform courses licensed to the college when creatorContent is on.
+    const scopeOr: any[] = [{ tenantId }];
+    if (includeCreatorCourses) {
+      scopeOr.push({ licenses: { some: { tenantId, status: 'Active' } }, status: 'Published' });
+    }
     const where: any = {
-      AND: [
-        {
-          OR: [
-            { tenantId },
-            { licenses: { some: { tenantId, status: 'Active' } }, status: 'Published' },
-          ],
-        },
-      ],
+      AND: [{ OR: scopeOr }],
     };
     if (query?.category && query.category !== 'all') where.category = query.category;
     if (query?.isPublished !== undefined) where.isPublished = query.isPublished;

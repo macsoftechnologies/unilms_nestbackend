@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
+import { buildReceiptNumber } from '../../common/helpers/receipt-prefix.helper';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { getStaffSectionScope } from '../../common/helpers/staff-section-scope.helper';
@@ -6,7 +7,7 @@ import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects.helper';
 import { computeStudentCgpaAndBacklogs } from '../../common/helpers/student-academics.helper';
-import { getAttendanceRules, getStudentAttendance, getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
+import { getAttendanceRules, getStudentAttendance, getActiveAcademicYear, eligibilityFromAttendance } from '../../common/helpers/attendance-calc.helper';
 import { canStudentViewQuizResults } from '../../common/helpers/assessment-quiz.helper';
 
 @Injectable()
@@ -133,6 +134,15 @@ export class ParentService {
           orderBy: { createdAt: 'desc' },
           take: 20,
         },
+        mentorAssignments: {
+          where: { toDate: null },
+          include: {
+            staff: {
+              select: { firstName: true, lastName: true, phone: true, designation: true },
+            },
+          },
+          take: 1,
+        },
       },
     });
 
@@ -153,6 +163,8 @@ export class ParentService {
       .filter((inv: any) => inv.status !== 'PAID')
       .reduce((sum: number, inv: any) => sum + (Number(inv.balanceAmount || inv.amountDue || 0)), 0);
 
+    const openMentor = student.mentorAssignments?.[0]?.staff || null;
+
     return {
       student: {
         id: student.id,
@@ -162,6 +174,13 @@ export class ParentService {
         cohort: student.cohort?.name || 'Not set',
         section: student.section?.name || 'Not set',
       },
+      mentor: openMentor
+        ? {
+            name: `${openMentor.firstName} ${openMentor.lastName || ''}`.trim(),
+            phone: openMentor.phone || null,
+            designation: openMentor.designation || 'Faculty Mentor',
+          }
+        : null,
       metrics: {
         attendancePct,
         attendanceThresholdPct,
@@ -180,6 +199,12 @@ export class ParentService {
         }))
         .slice(0, 10),
       recentMarks: student.examMarks,
+      internalMarks: await this.prisma.continuousAssessmentMark.findMany({
+        where: { tenantId, studentId, assessment: { resultsPublished: true } },
+        include: { assessment: { include: { subject: { select: { code: true, name: true } } } } },
+        orderBy: { createdAt: 'desc' },
+        take: 15,
+      }),
       feeInvoices: student.invoices,
       remarks: (student.parentRemarks || []).map((r: any) => ({
         id: r.id,
@@ -351,8 +376,10 @@ export class ParentService {
         onLeaveCount,
         attendanceThresholdPct: threshold,
         shortageStatus: totalSessions === 0 ? 'NO_DATA' : attSummary.overall.shortage ? 'SHORTAGE' : 'ELIGIBLE',
+        eligibility: eligibilityFromAttendance(attSummary),
         setupIssue: attSummary.setupIssue,
       },
+      eligibility: eligibilityFromAttendance(attSummary),
       setupIssue: attSummary.setupIssue,
       subjects: attSummary.subjects,
       rules: attSummary.rules,
@@ -394,7 +421,12 @@ export class ParentService {
       },
       paymentInstructions: {
         message: 'Pay at the accounts office or transfer to the institutional bank account below and collect your receipt from the accounts desk.',
-        bankAccounts,
+        bankAccounts: bankAccounts.filter(
+          (b) =>
+            Boolean(String(b.accountNumber || '').trim()) &&
+            Boolean(String(b.ifscCode || '').trim()) &&
+            String(b.ifscCode || '').trim() !== '-',
+        ),
       },
       invoices: await (async () => {
         const activeYear = await getActiveAcademicYear(this.prisma, tenantId, true);
@@ -427,7 +459,7 @@ export class ParentService {
 
     await this.verifyWardAccess(tenantId, studentId, effectiveUser);
 
-    const rcptNum = `RCP-PAR-${new Date().getFullYear()}-${randomBytes(3).toString('hex').toUpperCase()}`;
+    const rcptNum = await buildReceiptNumber(this.prisma, tenantId, 'RCP-PAR', randomBytes(3).toString('hex').toUpperCase());
     const txRef = dto.transactionRef || `UPI-PAR-${Date.now()}-${randomBytes(2).toString('hex').toUpperCase()}`;
 
     const { payment, updatedInv, oldStatus, paymentAmount } = await this.prisma.$transaction(async (tx) => {
@@ -449,7 +481,7 @@ export class ParentService {
         throw new BadRequestException('Payment amount must be a positive number.');
       }
       if (amount > currentBalance + 0.01) {
-        throw new BadRequestException(`Payment amount (₹${amount}) exceeds remaining balance (₹${currentBalance}).`);
+        throw new BadRequestException(`Payment amount (₹${Number(amount || 0).toLocaleString('en-IN')}) exceeds remaining balance (₹${Number(currentBalance || 0).toLocaleString('en-IN')}).`);
       }
 
       const newBalance = Math.max(0, currentBalance - amount);
@@ -487,7 +519,7 @@ export class ParentService {
       subModule: 'Parent Fee Payments',
       action: 'CREATE',
       recordId: payment.id,
-      recordLabel: `Parent Receipt ${rcptNum}: ₹${paymentAmount} for Inv ${updatedInv.invoiceNumber}`,
+      recordLabel: `Parent Receipt ${rcptNum}: ₹${Number(paymentAmount || 0).toLocaleString('en-IN')} for Inv ${updatedInv.invoiceNumber}`,
       fieldChanged: 'status',
       oldValue: oldStatus,
       newValue: updatedInv.status,
@@ -529,25 +561,82 @@ export class ParentService {
     if (!student) throw new NotFoundException('Student not found');
 
     // Use shared CGPA & backlog computation (published exams only, latest attempt per subject, real credits & grading scale)
-    const { cgpa, sgpaPending, totalCredits, activeBacklogs, setupIssues, latestResults } =
+    const { cgpa, sgpa, sgpaPending, totalCredits, earnedCredits, activeBacklogs, setupIssues, latestResults, semesters } =
       await computeStudentCgpaAndBacklogs(this.prisma, tenantId, studentId);
 
-    const examResults = latestResults.map((r) => ({
-      id: r.subjectId,
-      courseCode: r.subjectCode,
-      courseName: r.subjectName,
-      internalMarks: Math.round(r.marksObtained * 0.3),
-      maxInternal: 30,
-      externalMarks: Math.round(r.marksObtained * 0.7),
-      maxExternal: 70,
-      totalMarks: r.marksObtained,
-      maxMarks: r.maxMarks,
-      grade: r.grade,
-      gradePoint: r.gradePoint,
-      credits: r.credits,
-      status: !r.isAbsent && r.gradePoint > 0 ? 'PASSED' : r.isAbsent ? 'ABSENT' : 'FAILED',
-      examName: r.examName,
-    }));
+    // Check open and decided malpractice cases so withheld / cancelled subjects show clearly (scoped to exam)
+    const malpracticeCases = await this.prisma.malpracticeCase.findMany({
+      where: {
+        tenantId,
+        studentId,
+        OR: [
+          { status: { in: ['REPORTED', 'UNDER_REVIEW'] } },
+          { status: 'DECIDED', decision: { in: ['CANCEL_SUBJECT', 'CANCEL_ALL_SUBJECTS', 'DEBAR'] } },
+        ],
+      },
+      select: { scheduleId: true, status: true, decision: true },
+    });
+    const withheldScheduleIds = new Set(
+      malpracticeCases.filter((m) => m.status !== 'DECIDED').map((m) => m.scheduleId),
+    );
+    const cancelledScheduleIds = new Set(
+      malpracticeCases.filter((m) => m.status === 'DECIDED' && m.decision === 'CANCEL_SUBJECT').map((m) => m.scheduleId),
+    );
+    const examLevelCaseScheduleIds = malpracticeCases
+      .filter((m) => m.status === 'DECIDED' && (m.decision === 'CANCEL_ALL_SUBJECTS' || m.decision === 'DEBAR'))
+      .map((m) => m.scheduleId);
+    const examLevelSchedules = examLevelCaseScheduleIds.length > 0
+      ? await this.prisma.examSchedule.findMany({
+          where: { tenantId, id: { in: examLevelCaseScheduleIds } },
+          select: { examId: true },
+        })
+      : [];
+    const cancelledExamIds = new Set(examLevelSchedules.map((s) => s.examId).filter(Boolean));
+    const scheduleBySubject = new Map(
+      (student.examMarks || [])
+        .filter((m) => m.schedule)
+        .map((m) => [m.schedule.subjectId, { scheduleId: m.scheduleId, examId: m.schedule.examId, date: m.schedule.date }]),
+    );
+
+    // Internal + external as worked out by the batch's regulation (see result-calc.helper).
+    const examResults = latestResults.map((r) => {
+      const schInfo = scheduleBySubject.get(r.subjectId);
+      const schId = schInfo?.scheduleId;
+      const examId = schInfo?.examId;
+      const isCancelled = Boolean(
+        (schId && cancelledScheduleIds.has(schId)) ||
+        (examId && cancelledExamIds.has(examId)),
+      );
+      const isWithheld = !isCancelled && Boolean(schId && withheldScheduleIds.has(schId));
+      const hideMarks = isCancelled || isWithheld;
+      return {
+        id: r.subjectId,
+        courseCode: r.subjectCode,
+        courseName: r.subjectName,
+        semester: r.semester,
+        internalMarks: hideMarks ? null : r.internalMarks,
+        maxInternal: r.internalMax,
+        externalMarks: hideMarks ? null : r.externalMarks,
+        maxExternal: r.externalMax,
+        totalMarks: hideMarks ? null : r.totalMarks,
+        maxMarks: 100,
+        externalRawMarks: hideMarks ? null : r.marksObtained,
+        externalRawMax: r.maxMarks,
+        grade: isCancelled ? 'CANC' : isWithheld ? 'RW' : r.grade,
+        gradePoint: hideMarks ? null : r.gradePoint,
+        credits: r.credits,
+        status: isCancelled ? 'CANCELLED' : isWithheld ? 'RW' : r.isAbsent ? 'ABSENT' : r.passed ? 'PASSED' : 'FAILED',
+        failReason: isCancelled
+          ? 'Cancelled due to malpractice'
+          : isWithheld
+          ? 'Result withheld pending malpractice review'
+          : r.failReason,
+        isSupplementary: r.isSupplementary,
+        examName: r.examName,
+        // S3: the slot's exam date, so the grade card can show it.
+        examDate: schInfo?.date ? new Date(schInfo.date).toISOString().slice(0, 10) : null,
+      };
+    });
 
     return {
       student: {
@@ -556,9 +645,11 @@ export class ParentService {
         rollNumber: student.rollNumber,
       },
       cgpa: sgpaPending ? null : cgpa,
-      sgpa: sgpaPending ? null : cgpa,
+      sgpa: sgpaPending ? null : sgpa,
       sgpaPending,
-      totalCreditsEarned: totalCredits,
+      semesters,
+      totalCreditsEarned: earnedCredits,
+      totalCreditsRegistered: totalCredits,
       backlogsCount: activeBacklogs,
       setupIssues,
       examinationResults: examResults,
@@ -594,9 +685,10 @@ export class ParentService {
     if (student.sectionId) assignmentScope.push({ sectionId: student.sectionId });
     if (student.cohortId) assignmentScope.push({ sectionId: null, cohortId: student.cohortId });
 
-    const materialScope: any[] = [{ sectionId: null, cohortId: null }];
-    if (student.cohortId) materialScope.push({ sectionId: null, cohortId: student.cohortId });
+    const materialScope: any[] = [];
     if (student.sectionId) materialScope.push({ sectionId: student.sectionId });
+    if (student.cohortId) materialScope.push({ sectionId: null, cohortId: student.cohortId });
+    if (subjectIds.length > 0) materialScope.push({ sectionId: null, cohortId: null, subjectId: { in: subjectIds } });
 
     const [assessments, materials, marks, submissions] = await Promise.all([
       assignmentScope.length > 0
@@ -612,19 +704,21 @@ export class ParentService {
             orderBy: [{ dueAt: 'asc' }, { assessmentDate: 'desc' }],
           })
         : Promise.resolve([]),
-      this.prisma.studyMaterial.findMany({
-        where: {
-          tenantId,
-          status: { equals: 'active', mode: 'insensitive' },
-          subjectId: { in: subjectIds },
-          OR: materialScope,
-        },
-        include: {
-          subject: true,
-          file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-      }),
+      materialScope.length > 0 && subjectIds.length > 0
+        ? this.prisma.studyMaterial.findMany({
+            where: {
+              tenantId,
+              status: { equals: 'active', mode: 'insensitive' },
+              subjectId: { in: subjectIds },
+              OR: materialScope,
+            },
+            include: {
+              subject: true,
+              file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+            },
+            orderBy: { createdAt: 'desc' },
+          })
+        : Promise.resolve([]),
       this.prisma.continuousAssessmentMark.findMany({
         where: { tenantId, studentId },
       }),
@@ -703,6 +797,7 @@ export class ParentService {
     const slots = await this.prisma.timetableSlot.findMany({
       where: {
         tenantId,
+        archivedAt: null,
         ...(student?.sectionId ? { sectionId: student.sectionId } : {}),
       },
       include: {
@@ -748,6 +843,36 @@ export class ParentService {
       where: { tenantId },
       orderBy: { createdAt: 'desc' },
       take: 20,
+    });
+  }
+
+  async getStudentHostel(tenantId: string, studentId: string, currentUser?: any) {
+    await this.verifyWardAccess(tenantId, studentId, currentUser);
+    const [allocations, outings] = await Promise.all([
+      this.prisma.hostelAllocation.findMany({
+        where: { tenantId, studentId },
+        include: { room: { include: { hostel: true } } },
+        orderBy: { allocatedFrom: 'desc' },
+      }),
+      this.prisma.hostelOuting.findMany({
+        where: { tenantId, studentId },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
+    return { allocations, outings };
+  }
+
+  async decideOutingConsent(tenantId: string, studentId: string, outingId: string, approved: boolean, currentUser?: any) {
+    await this.verifyWardAccess(tenantId, studentId, currentUser);
+    const outing = await this.prisma.hostelOuting.findFirst({
+      where: { id: outingId, tenantId, studentId },
+    });
+    if (!outing) {
+      throw new NotFoundException('Outing request not found for this student.');
+    }
+    return this.prisma.hostelOuting.update({
+      where: { id: outingId },
+      data: { parentApproved: approved },
     });
   }
 }

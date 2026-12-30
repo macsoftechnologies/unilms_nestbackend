@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { assertLeaveAllowed } from '../../common/helpers/hr-policy.helper';
 
 @Injectable()
 export class LeavesService {
@@ -91,6 +92,10 @@ export class LeavesService {
     const end = new Date(endDateStr);
     const diffTime = Math.abs(end.getTime() - start.getTime());
     const days = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw new BadRequestException('Valid start and end dates are required.');
+    if (end < start) throw new BadRequestException('End date cannot be before start date.');
+    // Leave types and yearly quotas from HR → HR Settings (only when the college has set them up).
+    await assertLeaveAllowed(this.prisma, tenantId, resolvedStaffId, leaveType, start, days);
 
     const created = await this.prisma.leaveApplication.create({
       data: {
@@ -99,7 +104,7 @@ export class LeavesService {
         leaveType,
         startDate: start,
         endDate: end,
-        daysCount: dto.daysCount ? parseInt(dto.daysCount, 10) : days,
+        daysCount: days,
         reason: (dto.reason || 'Personal leave').trim(),
         status: isAdminOrApprover ? (dto.status || 'pending') : 'pending',
       },

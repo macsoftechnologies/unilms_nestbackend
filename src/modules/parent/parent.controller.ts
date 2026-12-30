@@ -177,4 +177,31 @@ export class ParentController {
     const targetId = this.resolveStudentId(user, id);
     return this.parentService.getCalendar(tenantId, targetId, user);
   }
+
+  @Get('student/:id/hostel')
+  @ApiOperation({ summary: 'Get hostel allotment and outing requests for student ward' })
+  async getStudentHostel(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const targetId = this.resolveStudentId(user, id);
+    return this.parentService.getStudentHostel(tenantId, targetId, user);
+  }
+
+  @Post('student/:id/outings/:outingId/consent')
+  @Roles('PARENT')
+  @ApiOperation({ summary: 'Grant or revoke parent consent on a hostel outing request' })
+  async decideOutingConsent(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Param('outingId') outingId: string,
+    @Body('approved') approved: boolean,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const targetId = this.resolveStudentId(user, id);
+    return this.parentService.decideOutingConsent(tenantId, targetId, outingId, approved !== false, user);
+  }
 }

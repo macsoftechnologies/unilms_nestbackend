@@ -110,7 +110,7 @@ export class StudioService {
     const tenantId = user?.tenantId;
     const userId = user?.userId || user?.id || user?.sub;
     if (!tenantId || !userId) throw new ForbiddenException('Sign in to use the course studio.');
-    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { lmsEnabled: true } });
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { lmsEnabled: true, lmsFeatures: true } });
     if (!tenant?.lmsEnabled) {
       throw new ForbiddenException({
         message: "The LMS module is not included in your institution's plan.",
@@ -892,7 +892,7 @@ export class StudioService {
     if (actor.kind !== 'superadmin') throw new ForbiddenException('Only the Super Admin manages licences.');
     return this.prisma.tenant.findMany({
       where: { deletedAt: null },
-      select: { id: true, name: true, code: true, lmsEnabled: true },
+      select: { id: true, name: true, code: true, lmsEnabled: true, lmsFeatures: true },
       orderBy: { name: 'asc' },
     });
   }

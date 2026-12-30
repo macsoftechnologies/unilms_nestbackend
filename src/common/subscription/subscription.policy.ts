@@ -147,6 +147,7 @@ export async function loadTenantForAccess(prisma: PrismaService, tenantId: strin
       lmsEnabled: true,
       cmsEnabled: true,
       obeEnabled: true,
+      lmsFeatures: true,
       planId: true,
     },
   });

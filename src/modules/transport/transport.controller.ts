@@ -10,8 +10,11 @@ import {
   Query,
   UnauthorizedException,
   ForbiddenException,
+  Res,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
+import { sendTabularExport } from '../../common/helpers/export.helper';
 import { TransportService } from './transport.service';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -140,11 +143,34 @@ export class TransportController {
   @Get('subscriptions')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STUDENT')
   @ApiOperation({ summary: 'List student bus passes & route subscriptions' })
-  async findSubscriptions(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query('routeId') routeId?: string) {
+  async findSubscriptions(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
     const tenantId = this.getTenantId(tenant, user);
     const role = (user?.role || '').toUpperCase();
-    const studentFilter = role === 'STUDENT' ? (user.studentId || user.id) : undefined;
-    return this.transportService.findSubscriptions(tenantId, routeId, studentFilter);
+    const studentFilter = role === 'STUDENT' ? (user.studentId || user.id) : query?.studentId;
+    return this.transportService.findSubscriptions(tenantId, { ...(query || {}), studentId: studentFilter });
+  }
+
+  @Get('subscriptions/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Export transport subscriptions as XLSX or CSV' })
+  async exportSubscriptions(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any, @Res() res: Response) {
+    const tenantId = this.getTenantId(tenant, user);
+    const rows = await this.transportService.exportSubscriptions(tenantId, query);
+    return sendTabularExport(res, {
+      filename: 'transport_subscriptions_export',
+      sheetName: 'Bus Subscriptions',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Pass No', value: (s) => s.passNumber },
+        { header: 'Roll Number', value: (s) => s.student?.rollNumber || '' },
+        { header: 'Student Name', value: (s) => s.student ? `${s.student.firstName} ${s.student.lastName || ''}`.trim() : '' },
+        { header: 'Route', value: (s) => s.route ? `${s.route.routeNumber} - ${s.route.routeName}` : '' },
+        { header: 'Stop', value: (s) => s.stop?.stopName || '' },
+        { header: 'Fee', value: (s) => Number(s.stop?.stopFee || 0) },
+        { header: 'Status', value: (s) => s.status },
+      ],
+    });
   }
 
   @Post('subscriptions')

@@ -4,6 +4,7 @@ import { assertSameTenant } from '../../common/tenant-scope';
 import { AuditService } from '../../common/audit/audit.service';
 import { getActiveAcademicYear } from '../../common/helpers/attendance-calc.helper';
 import { generateTenantInvoiceNumber } from '../../common/helpers/invoice-number.helper';
+import { ListQuery, parsePaging, isPagedRequest, pagedResult } from '../../common/helpers/paging.helper';
 
 @Injectable()
 export class TransportService {
@@ -27,11 +28,7 @@ export class TransportService {
   }
 
   async createVehicle(tenantId: string, dto: any) {
-    let gpsTrackingId = dto.gpsTrackingId || dto.gps_tracking_id;
-    if (!gpsTrackingId) {
-      const seqRows = await this.prisma.$queryRaw<Array<{ seq: bigint }>>`SELECT nextval('transport_gps_seq')::bigint AS seq`;
-      gpsTrackingId = `GPS-BUS-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
-    }
+    const gpsTrackingId = dto.gpsTrackingId || dto.gps_tracking_id || null;
     const created = await this.prisma.transportVehicle.create({
       data: {
         tenantId,
@@ -43,6 +40,8 @@ export class TransportService {
         driverName: dto.driverName || dto.driver_name || null,
         driverPhone: dto.driverPhone || dto.driver_phone || null,
         gpsTrackingId,
+        insuranceExpiry: dto.insuranceExpiry || dto.insurance_expiry ? new Date(dto.insuranceExpiry || dto.insurance_expiry) : null,
+        permitExpiry: dto.permitExpiry || dto.permit_expiry ? new Date(dto.permitExpiry || dto.permit_expiry) : null,
         status: dto.status || 'In Service',
       },
     });
@@ -71,7 +70,13 @@ export class TransportService {
         ...(dto.fuelType || dto.fuel_type ? { fuelType: dto.fuelType || dto.fuel_type } : {}),
         ...(dto.driverName !== undefined ? { driverName: dto.driverName } : {}),
         ...(dto.driverPhone !== undefined ? { driverPhone: dto.driverPhone } : {}),
-        ...(dto.gpsTrackingId !== undefined ? { gpsTrackingId: dto.gpsTrackingId } : {}),
+        ...(dto.gpsTrackingId !== undefined ? { gpsTrackingId: dto.gpsTrackingId || null } : {}),
+        ...(dto.insuranceExpiry !== undefined || dto.insurance_expiry !== undefined
+          ? { insuranceExpiry: dto.insuranceExpiry || dto.insurance_expiry ? new Date(dto.insuranceExpiry || dto.insurance_expiry) : null }
+          : {}),
+        ...(dto.permitExpiry !== undefined || dto.permit_expiry !== undefined
+          ? { permitExpiry: dto.permitExpiry || dto.permit_expiry ? new Date(dto.permitExpiry || dto.permit_expiry) : null }
+          : {}),
         ...(dto.status ? { status: dto.status } : {}),
       },
     });
@@ -166,7 +171,11 @@ await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleI
     const updated = await this.prisma.transportRoute.update({
       where: { id },
       data: {
-        ...(dto.vehicleId || dto.vehicle_id ? { vehicleId: dto.vehicleId || dto.vehicle_id } : {}),
+        ...(dto.vehicleId !== undefined
+          ? { vehicleId: dto.vehicleId || null }
+          : dto.vehicle_id !== undefined
+            ? { vehicleId: dto.vehicle_id || null }
+            : {}),
         ...(dto.routeNumber || dto.route_number || dto.id ? { routeNumber: dto.routeNumber || dto.route_number || dto.id } : {}),
         ...(dto.routeName || dto.name ? { routeName: dto.routeName || dto.name } : {}),
         ...(dto.startPoint || dto.start_point ? { startPoint: dto.startPoint || dto.start_point } : {}),
@@ -311,29 +320,77 @@ await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId ||
   // ==========================================
   // 4. STUDENT BUS SUBSCRIPTIONS / PASSES
   // ==========================================
-  async findSubscriptions(tenantId: string, routeId?: string, studentId?: string) {
-    return this.prisma.transportSubscription.findMany({
-      where: {
-        tenantId,
-        ...(routeId ? { routeId } : {}),
-        ...(studentId ? { studentId } : {}),
-      },
-      include: {
-        student: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            rollNumber: true,
-            phone: true,
-            email: true,
-            program: { select: { name: true } },
-          },
+  private buildSubscriptionWhere(tenantId: string, query?: ListQuery & { routeId?: string; studentId?: string }) {
+    const where: any = {
+      tenantId,
+      ...(query?.routeId && query.routeId !== 'ALL' ? { routeId: query.routeId } : {}),
+      ...(query?.studentId ? { studentId: query.studentId } : {}),
+      ...(query?.status && query.status !== 'ALL' ? { status: { equals: query.status, mode: 'insensitive' } } : {}),
+    };
+    const searchTerm = String(query?.search || '').trim();
+    if (searchTerm) {
+      where.OR = [
+        { passNumber: { contains: searchTerm, mode: 'insensitive' } },
+        { student: { rollNumber: { contains: searchTerm, mode: 'insensitive' } } },
+        { student: { firstName: { contains: searchTerm, mode: 'insensitive' } } },
+        { student: { lastName: { contains: searchTerm, mode: 'insensitive' } } },
+        { route: { routeNumber: { contains: searchTerm, mode: 'insensitive' } } },
+        { stop: { stopName: { contains: searchTerm, mode: 'insensitive' } } },
+      ];
+    }
+    return where;
+  }
+
+  async findSubscriptions(tenantId: string, routeIdOrQuery?: string | (ListQuery & { routeId?: string; studentId?: string }), studentId?: string) {
+    const query: ListQuery & { routeId?: string; studentId?: string } =
+      typeof routeIdOrQuery === 'object' ? routeIdOrQuery : { routeId: routeIdOrQuery, studentId };
+    const where = this.buildSubscriptionWhere(tenantId, query);
+    const include = {
+      student: {
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          rollNumber: true,
+          phone: true,
+          email: true,
+          program: { select: { name: true } },
         },
-        route: { select: { id: true, routeNumber: true, routeName: true } },
-        stop: { select: { id: true, stopName: true, pickupTime: true, dropTime: true, stopFee: true } },
       },
+      route: { select: { id: true, routeNumber: true, routeName: true } },
+      stop: { select: { id: true, stopName: true, pickupTime: true, dropTime: true, stopFee: true } },
+    };
+    if (!isPagedRequest(query)) {
+      return this.prisma.transportSubscription.findMany({ where, include, orderBy: { createdAt: 'desc' } });
+    }
+    const { page, pageSize, skip, take, orderBy } = parsePaging(query, ['createdAt', 'passNumber', 'status'], 'createdAt:desc');
+    const wantCounts = query?.withCounts === 'status';
+    const countsWhere = { ...where };
+    delete countsWhere.status;
+    const [items, total, groups] = await Promise.all([
+      this.prisma.transportSubscription.findMany({ where, skip, take, orderBy, include }),
+      this.prisma.transportSubscription.count({ where }),
+      wantCounts ? this.prisma.transportSubscription.groupBy({ by: ['status'], where: countsWhere, _count: { _all: true } }) : Promise.resolve(null),
+    ]);
+    let counts: Record<string, number> | undefined;
+    if (groups) {
+      counts = {};
+      for (const r of groups as any[]) counts[String(r.status || 'Active')] = r._count?._all ?? 0;
+    }
+    return pagedResult(items, total, page, pageSize, counts ? { counts } : undefined);
+  }
+
+  async exportSubscriptions(tenantId: string, query?: ListQuery & { routeId?: string; studentId?: string }) {
+    const where = this.buildSubscriptionWhere(tenantId, query);
+    return this.prisma.transportSubscription.findMany({
+      where,
+      take: 50_001,
       orderBy: { createdAt: 'desc' },
+      include: {
+        student: { select: { firstName: true, lastName: true, rollNumber: true, phone: true } },
+        route: { select: { routeNumber: true, routeName: true } },
+        stop: { select: { stopName: true, stopFee: true } },
+      },
     });
   }
 
@@ -345,7 +402,9 @@ await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId ||
       passNumber = `PASS-${new Date().getUTCFullYear()}-${String(Number(seqRows?.[0]?.seq || 1)).padStart(6, '0')}`;
     }
     const rfidCardNo = dto.rfidCardNo || dto.rfid_card_no || null;
-    const academicYear = dto.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
+    const activeAy = dto.academicYear ? null : await getActiveAcademicYear(this.prisma, tenantId);
+    const fallbackAy = `${new Date().getFullYear()}-${String(new Date().getFullYear() + 1).slice(-2)}`;
+    const academicYear = dto.academicYear || activeAy?.name || fallbackAy;
     const studentId = dto.studentId || dto.student_id;
     const routeId = dto.routeId || dto.route_id;
     const stopId = dto.stopId || dto.halt_id;
@@ -489,11 +548,25 @@ await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId ||
 
   async createLog(tenantId: string, dto: any) {
     // Linked records must belong to this institution.
-    await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleId || dto.vehicle_id, 'Vehicle']]);
+    const vehicleId = dto.vehicleId || dto.vehicle_id;
+    await assertSameTenant(this.prisma, tenantId, [['transportVehicle', vehicleId, 'Vehicle']]);
+    const odometerKm = Number(dto.odometerKm || dto.odometer_km || 0);
+    if (odometerKm > 0) {
+      const lastLog = await this.prisma.transportLog.findFirst({
+        where: { tenantId, vehicleId },
+        orderBy: [{ expenseDate: 'desc' }, { createdAt: 'desc' }],
+        select: { odometerKm: true },
+      });
+      if (lastLog && Number(lastLog.odometerKm || 0) > odometerKm) {
+        throw new BadRequestException(
+          `Odometer reading (${odometerKm} km) cannot be lower than the previous reading (${lastLog.odometerKm} km).`,
+        );
+      }
+    }
     const created = await this.prisma.transportLog.create({
       data: {
         tenantId,
-        vehicleId: dto.vehicleId || dto.vehicle_id,
+        vehicleId,
         expenseDate: dto.expenseDate || dto.expense_date ? new Date(dto.expenseDate || dto.expense_date) : new Date(),
         expenseHead: dto.expenseHead || dto.expense_head || 'Fuel',
         amount: Number(dto.amount || 0),
@@ -510,7 +583,7 @@ await assertSameTenant(this.prisma, tenantId, [['transportRoute', dto.routeId ||
       subModule: 'Logbook & Fuel',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Vehicle Log: ${created.vehicle?.vehicleNo || created.vehicleId} (${created.expenseHead}, ₹${created.amount})`,
+      recordLabel: `Vehicle Log: ${created.vehicle?.vehicleNo || created.vehicleId} (${created.expenseHead}, ₹${Number(created.amount || 0).toLocaleString('en-IN')})`,
     });
     return created;
   }
@@ -524,7 +597,11 @@ await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleI
     const updated = await this.prisma.transportLog.update({
       where: { id },
       data: {
-        ...(dto.vehicleId || dto.vehicle_id ? { vehicleId: dto.vehicleId || dto.vehicle_id } : {}),
+        ...(dto.vehicleId !== undefined
+          ? { vehicleId: dto.vehicleId || null }
+          : dto.vehicle_id !== undefined
+            ? { vehicleId: dto.vehicle_id || null }
+            : {}),
         ...(dto.expenseDate || dto.expense_date ? { expenseDate: new Date(dto.expenseDate || dto.expense_date) } : {}),
         ...(dto.expenseHead || dto.expense_head ? { expenseHead: dto.expenseHead || dto.expense_head } : {}),
         ...(dto.amount !== undefined ? { amount: Number(dto.amount) } : {}),
@@ -541,7 +618,7 @@ await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleI
       subModule: 'Logbook & Fuel',
       action: 'UPDATE',
       recordId: id,
-      recordLabel: `Vehicle Log: ${updated.expenseHead} (₹${updated.amount})`,
+      recordLabel: `Vehicle Log: ${updated.expenseHead} (₹${Number(updated.amount || 0).toLocaleString('en-IN')})`,
       before: existing,
       after: updated,
       fields: ['expenseHead', 'amount', 'odometerKm', 'description'],
@@ -559,7 +636,7 @@ await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleI
       subModule: 'Logbook & Fuel',
       action: 'DELETE',
       recordId: id,
-      recordLabel: `Vehicle Log deleted: ${existing.expenseHead} (₹${existing.amount})`,
+      recordLabel: `Vehicle Log deleted: ${existing.expenseHead} (₹${Number(existing.amount || 0).toLocaleString('en-IN')})`,
     });
     return deleted;
   }
@@ -621,7 +698,10 @@ await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleI
         studentId,
         routeId: route.id,
         stopId: dto?.stopId || null,
-        academicYear: dto?.academicYear ? String(dto.academicYear).trim() : (await getActiveAcademicYear(this.prisma, tenantId))!.name,
+        academicYear: dto?.academicYear
+          ? String(dto.academicYear).trim()
+          : (await getActiveAcademicYear(this.prisma, tenantId))?.name ||
+            `${new Date().getFullYear()}-${String(new Date().getFullYear() + 1).slice(-2)}`,
         reason: dto?.reason ? String(dto.reason).trim() : null,
         status: 'Pending',
       },
@@ -690,7 +770,18 @@ await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleI
       orderBy: { createdAt: 'asc' },
     });
 
-    return rows.sort((a, b) => {
+    const stopIds = Array.from(new Set(rows.map((r) => r.stopId).filter((id): id is string => Boolean(id))));
+    const stops = stopIds.length > 0
+      ? await this.prisma.transportStop.findMany({
+          where: { id: { in: stopIds } },
+          select: { id: true, stopName: true, stopFee: true },
+        })
+      : [];
+    const stopMap = new Map(stops.map((s) => [s.id, s]));
+
+    return rows
+      .map((r) => ({ ...r, stop: r.stopId ? stopMap.get(r.stopId) || null : null }))
+      .sort((a, b) => {
       const aPend = a.status === 'Pending' ? 0 : 1;
       const bPend = b.status === 'Pending' ? 0 : 1;
       if (aPend !== bPend) return aPend - bPend;
@@ -752,6 +843,15 @@ await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleI
 
       let passNumber: string | null = null;
       if (decision === 'Approved') {
+        const activeHostel = await tx.hostelAllocation.findFirst({
+          where: { tenantId, studentId: req.studentId, status: { in: ['ACTIVE', 'Active', 'active'] } },
+          select: { id: true },
+        });
+        if (activeHostel) {
+          throw new BadRequestException(
+            'Student has an active hostel allocation. Vacate hostel before approving transport.',
+          );
+        }
         const targetStopId = dto?.stopId || req.stopId;
         const stop = targetStopId
           ? await tx.transportStop.findFirst({ where: { id: targetStopId, routeId: req.routeId, tenantId } })
@@ -773,7 +873,9 @@ await assertSameTenant(this.prisma, tenantId, [['transportVehicle', dto.vehicleI
         const routeFee = Number(req.route?.annualFee ?? 0);
         const fee = routeFee > 0 ? routeFee : Number(stop.stopFee ?? 0);
 
-        const resolvedYear = req.academicYear || (await getActiveAcademicYear(this.prisma, tenantId))!.name;
+        const activeAy = req.academicYear ? null : await getActiveAcademicYear(this.prisma, tenantId);
+        const fallbackAy = `${new Date().getFullYear()}-${String(new Date().getFullYear() + 1).slice(-2)}`;
+        const resolvedYear = req.academicYear || activeAy?.name || fallbackAy;
         const sub = await tx.transportSubscription.create({
           data: {
             tenantId,

@@ -1,0 +1,16 @@
+{
+  "code": "NIRF",
+  "version": "2025",
+  "name": "NIRF India Rankings Data Capturing System (2025)",
+  "metrics": [
+    { "criterion": "TLR - Teaching, Learning & Resources", "code": "NIRF-SS", "title": "Student Strength & Sanctioned Intake Enrolment", "type": "QUANTITATIVE", "source": "AUTO:enrolment_vs_intake", "unit": "%", "order": 1 },
+    { "criterion": "TLR - Teaching, Learning & Resources", "code": "NIRF-FSR", "title": "Faculty-Student Ratio", "type": "QUANTITATIVE", "source": "AUTO:student_teacher_ratio", "unit": "Ratio", "order": 2 },
+    { "criterion": "TLR - Teaching, Learning & Resources", "code": "NIRF-FQE", "title": "Faculty with Ph.D. Qualification", "type": "QUANTITATIVE", "source": "AUTO:faculty_phd_count", "unit": "Faculty", "order": 3 },
+    { "criterion": "RP - Research and Professional Practice", "code": "NIRF-PU", "title": "Verified Publications, Patents and Sponsored Research", "type": "QUANTITATIVE", "source": "AUTO:research_counts", "unit": "Outputs", "order": 4 },
+    { "criterion": "GO - Graduation Outcomes", "code": "NIRF-GPH", "title": "Placement & Median Salary Outcomes", "type": "QUANTITATIVE", "source": "AUTO:placement_summary", "unit": "%", "order": 5 },
+    { "criterion": "GO - Graduation Outcomes", "code": "NIRF-GUE", "title": "University Examination Pass Percentage", "type": "QUANTITATIVE", "source": "AUTO:pass_percentage", "unit": "%", "order": 6 },
+    { "criterion": "GO - Graduation Outcomes", "code": "NIRF-GHE", "title": "Graduates Admitted to Higher Studies / Employed", "type": "QUANTITATIVE", "source": "AUTO:higher_ed_progression", "unit": "%", "order": 7 },
+    { "criterion": "OI - Outreach and Inclusivity", "code": "NIRF-ESCS", "title": "Economically and Socially Challenged Students", "type": "QUANTITATIVE", "source": "AUTO:reserved_category_admissions", "unit": "Students", "order": 8 },
+    { "criterion": "PR - Peer Perception", "code": "NIRF-PR", "title": "Academic Peers & Employers Perception Narrative", "type": "QUALITATIVE", "source": "MANUAL", "unit": "Narrative", "order": 9 }
+  ]
+}

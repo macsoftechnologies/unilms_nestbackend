@@ -1,8 +1,20 @@
+import { seedTeachingMethodsForTenant } from '../teaching-methods/teaching-methods.constants';
 import { Injectable, ConflictException, NotFoundException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Role, TenantStatus } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
+import { assertPasswordStrength } from '../auth/auth.service';
+import {
+  ACCREDITATION_TYPES,
+  BUILT_IN_OUTCOME_TEMPLATES,
+  OUTCOME_TEMPLATES_SETTING_KEY,
+  getSavedOutcomeTemplates,
+  normaliseAccreditationType,
+  guessAccreditationType,
+} from '../obe/obe.service';
+import { DEFAULT_DEGREE_CATALOG, DEGREE_CATALOG_SETTING_KEY, getDegreeCatalog, validateDegreeCatalog, getTenantDegreeOffer, normaliseDegreeOffer, offeredDegreesKey } from '../../common/constants/degree-catalog';
 import { seedStandardAccessGroups } from '../../common/constants/standard-access-groups';
+import { LMS_FEATURES, cleanLmsFeatures } from '../../common/constants/lms-features';
 import {
   DAY_MS,
   evaluateTenantAccess,
@@ -73,7 +85,17 @@ export class SuperAdminService {
       },
     });
 
+    // F01-01: plan and payment counts for the dashboard cards.
+    const [totalPlans, totalPayments, paymentsThisMonth] = await Promise.all([
+      this.prisma.subscriptionPlan.count(),
+      this.prisma.payment.count({ where: { status: 'completed' } }),
+      this.prisma.payment.count({ where: { status: 'completed', createdAt: { gte: startOfMonth } } }),
+    ]);
+
     return {
+      totalPlans,
+      totalPayments,
+      paymentsThisMonth,
       totalTenants,
       activeTenants,
       suspendedTenants,
@@ -162,6 +184,7 @@ export class SuperAdminService {
 
   async provisionTenant(dto: any) {
     const code = (dto.code || `ORG${Date.now()}`).toUpperCase().trim();
+    if (dto.adminPassword) assertPasswordStrength(String(dto.adminPassword).trim());
 
     // Check code collision
     const existing = await this.prisma.tenant.findUnique({
@@ -187,9 +210,23 @@ export class SuperAdminService {
       throw new NotFoundException(`Subscription plan ${planId} not found.`);
     }
 
+    // F01-07 / F01-10: the Super Admin may set the start and end dates; otherwise start today
+    // and end after the plan's duration.
     const durationMonths = plan.durationMonths || 1;
-    const subscriptionEndDate = new Date();
-    subscriptionEndDate.setMonth(subscriptionEndDate.getMonth() + durationMonths);
+    const parseDay = (v: any) => {
+      if (!v) return null;
+      const d = new Date(v);
+      return Number.isNaN(d.getTime()) ? null : d;
+    };
+    const subscriptionStartDate = parseDay(dto.subscriptionStartDate) || new Date();
+    let subscriptionEndDate = parseDay(dto.subscriptionEndDate);
+    if (!subscriptionEndDate) {
+      subscriptionEndDate = new Date(subscriptionStartDate);
+      subscriptionEndDate.setMonth(subscriptionEndDate.getMonth() + durationMonths);
+    }
+    if (subscriptionEndDate <= subscriptionStartDate) {
+      throw new BadRequestException('Subscription end date must be after the start date.');
+    }
 
     const tenant = await this.prisma.tenant.create({
       data: {
@@ -200,7 +237,11 @@ export class SuperAdminService {
         cmsEnabled: dto.cmsEnabled ?? dto.cms_enabled ?? true,
         lmsEnabled: dto.lmsEnabled ?? dto.lms_enabled ?? true,
         obeEnabled: dto.obeEnabled ?? dto.obe_enabled ?? false,
+        lmsFeatures: cleanLmsFeatures(dto.lmsFeatures ?? dto.lms_features),
         adminEmail: dto.adminEmail,
+        adminName: dto.adminName ? String(dto.adminName).trim().slice(0, 255) : null,
+        address: dto.address ? String(dto.address).trim() : null,
+        subscriptionStartDate,
         primaryColor: dto.primaryColor || '#7C3AED',
         logoUrl: dto.logoUrl || null,
         status: TenantStatus.ACTIVE,
@@ -211,14 +252,16 @@ export class SuperAdminService {
 
     // Auto-seed standard institutional access groups (Non-teaching & operational roles)
     await seedStandardAccessGroups(this.prisma, tenant.id);
+    // Default teaching methods (Lecture, Group learning, Peer teaching ...) for the new college.
+    await seedTeachingMethodsForTenant(this.prisma, tenant.id).catch(() => null);
 
     // Create Tenant Admin User if admin email & password provided
     if (dto.adminEmail && dto.adminPassword) {
-      const passwordHash = await bcrypt.hash(dto.adminPassword, 10);
+      const passwordHash = await bcrypt.hash(String(dto.adminPassword).trim(), 10);
       await this.prisma.user.create({
         data: {
           tenantId: tenant.id,
-          name: `${dto.name} Registrar`,
+          name: dto.adminName ? String(dto.adminName).trim() : `${dto.name} Registrar`,
           email: dto.adminEmail.toLowerCase().trim(),
           employeeCode: `ADM-${code}`,
           passwordHash,
@@ -261,6 +304,28 @@ export class SuperAdminService {
       throw new NotFoundException(`Tenant ${id} not found.`);
     }
 
+    // Optional: reset the college admin's password from Edit Organization.
+    if (dto.adminPassword && String(dto.adminPassword).trim()) {
+      const nextPwd = String(dto.adminPassword).trim();
+      assertPasswordStrength(nextPwd);
+      const adminUser = await this.prisma.user.findFirst({
+        where: {
+          tenantId: id,
+          role: Role.CAMPUS_ADMIN,
+          OR: [
+            ...(tenant.adminEmail ? [{ email: tenant.adminEmail.toLowerCase().trim() }] : []),
+            { employeeCode: `ADM-${tenant.code}` },
+          ],
+        },
+        orderBy: { createdAt: 'asc' },
+      });
+      if (!adminUser) throw new BadRequestException('The college admin login was not found, so the password was not changed.');
+      await this.prisma.user.update({
+        where: { id: adminUser.id },
+        data: { passwordHash: await bcrypt.hash(nextPwd, 10), mustChangePassword: true },
+      });
+    }
+
     const data: any = {};
     if (dto.name !== undefined) data.name = dto.name;
     if (dto.domain !== undefined) data.domain = dto.domain;
@@ -268,9 +333,30 @@ export class SuperAdminService {
     if (dto.primaryColor !== undefined) data.primaryColor = dto.primaryColor;
     if (dto.logoUrl !== undefined) data.logoUrl = dto.logoUrl;
     if (dto.planId !== undefined) data.planId = Number(dto.planId);
-    if (dto.cmsEnabled !== undefined) data.cmsEnabled = Boolean(dto.cmsEnabled);
-    if (dto.lmsEnabled !== undefined) data.lmsEnabled = Boolean(dto.lmsEnabled);
-    if (dto.obeEnabled !== undefined) data.obeEnabled = Boolean(dto.obeEnabled);
+    // The edit form sends snake_case; accept both so module switches are saved.
+    const cms = dto.cmsEnabled ?? dto.cms_enabled;
+    const lms = dto.lmsEnabled ?? dto.lms_enabled;
+    const obe = dto.obeEnabled ?? dto.obe_enabled;
+    if (cms !== undefined) data.cmsEnabled = Boolean(cms);
+    if (lms !== undefined) data.lmsEnabled = Boolean(lms);
+    if (obe !== undefined) data.obeEnabled = Boolean(obe);
+    if (dto.address !== undefined) data.address = dto.address ? String(dto.address).trim() : null;
+    if (dto.adminName !== undefined) data.adminName = dto.adminName ? String(dto.adminName).trim().slice(0, 255) : null;
+    const toDay = (v: any) => {
+      if (v === null || v === '') return null;
+      const d = new Date(v);
+      if (Number.isNaN(d.getTime())) throw new BadRequestException('Enter a valid subscription date.');
+      return d;
+    };
+    if (dto.subscriptionStartDate !== undefined) data.subscriptionStartDate = toDay(dto.subscriptionStartDate);
+    if (dto.subscriptionEndDate !== undefined && dto.subscriptionEndDate) data.subscriptionEndDate = toDay(dto.subscriptionEndDate);
+    const nextStart = data.subscriptionStartDate !== undefined ? data.subscriptionStartDate : (tenant as any).subscriptionStartDate;
+    const nextEnd = data.subscriptionEndDate !== undefined ? data.subscriptionEndDate : tenant.subscriptionEndDate;
+    if (nextStart && nextEnd && nextEnd <= nextStart) {
+      throw new BadRequestException('Subscription end date must be after the start date.');
+    }
+    const rawFeatures = dto.lmsFeatures ?? dto.lms_features;
+    if (rawFeatures !== undefined) data.lmsFeatures = cleanLmsFeatures(rawFeatures);
     if (dto.status !== undefined) {
       data.status =
         String(dto.status).toUpperCase() === 'ACTIVE'
@@ -284,6 +370,20 @@ export class SuperAdminService {
       include: { plan: true },
     });
     invalidateTenantAccessCache(id);
+
+    if (rawFeatures !== undefined) {
+      const cleaned = (updated as any).lmsFeatures || {};
+      const summary = LMS_FEATURES.map((f) => `${f.label} ${cleaned[f.key] === false ? 'off' : 'on'}`).join(', ');
+      await this.prisma.activityLog.create({
+        data: {
+          tenantId: updated.id,
+          user: 'Super Admin',
+          action: 'LMS Features Updated',
+          details: `LMS features updated for ${updated.name}: ${summary}`,
+          type: 'info',
+        },
+      });
+    }
 
     await this.prisma.activityLog.create({
       data: {
@@ -497,7 +597,7 @@ export class SuperAdminService {
         tenantId: tenant.id,
         user: 'Super Admin',
         action: 'Tenant Subscription Renewed',
-        details: `Tenant "${tenant.name}" (${tenant.code}) renewed under ${plan.name} plan until ${baseDate.toLocaleDateString()}. Payment receipt: ${invoiceId}.`,
+        details: `Tenant "${tenant.name}" (${tenant.code}) renewed under ${plan.name} plan until ${new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric' }).format(baseDate)}. Payment receipt: ${invoiceId}.`,
         type: 'success',
       },
     });
@@ -550,7 +650,7 @@ export class SuperAdminService {
       data: {
         user: 'Super Admin',
         action: 'Subscription Plan Created',
-        details: `New plan "${plan.name}" (₹${plan.price}) created.`,
+        details: `New plan "${plan.name}" (₹${Number(plan.price || 0).toLocaleString('en-IN')}) created.`,
         type: 'success',
       },
     });
@@ -688,7 +788,7 @@ export class SuperAdminService {
     return admin;
   }
 
-  async updateAdmin(id: string, dto: any) {
+  async updateAdmin(id: string, dto: any, actorId?: string) {
     const admin = await this.prisma.superAdmin.findUnique({ where: { id } });
     if (!admin) {
       throw new NotFoundException(`Admin ${id} not found.`);
@@ -697,8 +797,23 @@ export class SuperAdminService {
     const data: any = {};
     if (dto.name !== undefined) data.name = dto.name;
     if (dto.email !== undefined) data.email = dto.email.toLowerCase().trim();
-    if (dto.password && dto.password.trim()) {
-      data.passwordHash = await bcrypt.hash(dto.password.trim(), 10);
+    const isSelf = Boolean(actorId && actorId === id);
+    const passwordChanged = Boolean(dto.password && String(dto.password).trim());
+    // F01-11: changing your own password or sign-in email needs your current password.
+    const emailChanged = data.email !== undefined && data.email !== String(admin.email || '').toLowerCase().trim();
+    if (isSelf && (passwordChanged || emailChanged)) {
+      if (!dto.currentPassword) {
+        throw new BadRequestException('Enter your current password to change your email or password.');
+      }
+      const ok = await bcrypt.compare(String(dto.currentPassword), admin.passwordHash);
+      if (!ok) {
+        throw new BadRequestException('Current password is incorrect.');
+      }
+    }
+    if (passwordChanged) {
+      const nextPwd = String(dto.password).trim();
+      assertPasswordStrength(nextPwd);
+      data.passwordHash = await bcrypt.hash(nextPwd, 10);
     }
 
     const updated = await this.prisma.superAdmin.update({
@@ -717,8 +832,10 @@ export class SuperAdminService {
     await this.prisma.activityLog.create({
       data: {
         user: 'Super Admin',
-        action: 'Platform Admin Updated',
-        details: `Administrator "${updated.email}" credentials updated.`,
+        action: passwordChanged && !isSelf ? 'Platform Admin Password Reset' : 'Platform Admin Updated',
+        details: passwordChanged && !isSelf
+          ? `Administrator "${updated.email}" password changed by another Super Admin (${actorId || 'unknown'}).`
+          : `Administrator "${updated.email}" credentials updated.`,
         type: 'info',
       },
     });
@@ -963,5 +1080,206 @@ export class SuperAdminService {
     });
     if (key === 'general') invalidateGraceDaysCache();
     return upserted.value;
+  }
+
+  // ==========================================
+  // OUTCOME TEMPLATES (official PO wording per program type)
+  // ==========================================
+  async getOutcomeTemplates() {
+    const row = await this.prisma.platformSetting.findUnique({ where: { key: OUTCOME_TEMPLATES_SETTING_KEY } });
+    return {
+      types: ACCREDITATION_TYPES,
+      builtIn: BUILT_IN_OUTCOME_TEMPLATES,
+      saved: row?.value && typeof row.value === 'object' ? row.value : {},
+    };
+  }
+
+  async saveOutcomeTemplates(body: any) {
+    const input = body && typeof body === 'object' ? body : {};
+    const clean: Record<string, any[]> = {};
+    for (const t of ACCREDITATION_TYPES) {
+      const rows = Array.isArray(input[t]) ? input[t] : [];
+      const seen = new Set<string>();
+      const list: any[] = [];
+      rows.forEach((r: any, i: number) => {
+        const code = String(r?.code || '').trim().toUpperCase();
+        const title = String(r?.title || '').trim();
+        const description = String(r?.description || '').trim();
+        if (!code && !title && !description) return;
+        if (!/^PO\d{1,2}$/.test(code)) throw new BadRequestException(`${t}: row ${i + 1} code must be like PO1 (PSOs are added by each department).`);
+        if (!title) throw new BadRequestException(`${t}: ${code} needs a title.`);
+        if (!description) throw new BadRequestException(`${t}: ${code} needs the official description.`);
+        if (seen.has(code)) throw new BadRequestException(`${t}: ${code} is listed twice.`);
+        seen.add(code);
+        list.push({ code, title, description });
+      });
+      if (list.length) clean[t] = list;
+    }
+    await this.prisma.platformSetting.upsert({
+      where: { key: OUTCOME_TEMPLATES_SETTING_KEY },
+      create: { key: OUTCOME_TEMPLATES_SETTING_KEY, value: clean },
+      update: { value: clean },
+    });
+    return { saved: clean };
+  }
+
+  /**
+   * Push the saved official wording to programs that already exist. A PO is updated only when the
+   * college never edited it (its title and description still equal a built-in default), so text a
+   * college typed itself is never overwritten. Missing PO codes are added; extra old codes (e.g. PO12)
+   * are removed only when they have no CO–PO mappings.
+   */
+  async applyOutcomeTemplates(dryRun = false) {
+    const saved = await getSavedOutcomeTemplates(this.prisma);
+    const builtInTexts = new Set<string>();
+    for (const t of ACCREDITATION_TYPES) {
+      for (const r of BUILT_IN_OUTCOME_TEMPLATES[t]) builtInTexts.add(`${r.title}||${r.description}`);
+    }
+    const LEGACY_12 = 'PO12';
+    const programs = await this.prisma.program.findMany({
+      include: { department: true, programOutcomes: { include: { _count: { select: { mappings: true } } } } },
+    });
+    const report: any[] = [];
+    for (const prog of programs) {
+      const type = normaliseAccreditationType((prog as any).accreditationType) || guessAccreditationType(prog as any);
+      const template = saved[type];
+      if (!template?.length) continue;
+      const pos = prog.programOutcomes.filter((o) => !o.code.toUpperCase().startsWith('PSO'));
+      // Old 12-PO engineering set: the numbering moved (old PO7 Environment → new PO7 Ethics, …), so
+      // renaming would silently change what existing CO–PO mappings mean. Leave such programs alone.
+      if (type === 'ENGINEERING' && pos.some((o) => o.code.toUpperCase() === LEGACY_12) && pos.some((o) => o._count.mappings > 0)) {
+        report.push({
+          tenantId: prog.tenantId, program: prog.code, type, updated: 0, added: 0, removed: 0,
+          keptBecauseEditedByCollege: [], keptBecauseMapped: pos.filter((o) => o._count.mappings > 0).map((o) => o.code),
+          note: 'Old PO1–PO12 set with CO–PO mappings: re-map to the 2025 POs by hand.',
+        });
+        continue;
+      }
+      const byCode = new Map(pos.map((o) => [o.code.toUpperCase(), o]));
+      let updated = 0, added = 0, removed = 0;
+      const keptEdited: string[] = [], keptMapped: string[] = [];
+      for (const row of template) {
+        const cur = byCode.get(row.code);
+        if (!cur) {
+          added += 1;
+          if (!dryRun) await this.prisma.programOutcome.create({ data: { tenantId: prog.tenantId, programId: prog.id, ...row } });
+          continue;
+        }
+        if (cur.title === row.title && cur.description === row.description) continue;
+        const untouched = builtInTexts.has(`${cur.title}||${cur.description}`)
+          || (type === 'ENGINEERING' && pos.some((o) => o.code.toUpperCase() === LEGACY_12)); // still the old seeded set
+        if (!untouched) { keptEdited.push(row.code); continue; }
+        updated += 1;
+        if (!dryRun) await this.prisma.programOutcome.update({ where: { id: cur.id }, data: { title: row.title, description: row.description } });
+      }
+      const templateCodes = new Set(template.map((r) => r.code));
+      for (const o of pos) {
+        if (templateCodes.has(o.code.toUpperCase())) continue;
+        if (!builtInTexts.has(`${o.title}||${o.description}`) && o.code.toUpperCase() !== LEGACY_12) continue; // college's own extra PO
+        if (o._count.mappings > 0) { keptMapped.push(o.code); continue; }
+        removed += 1;
+        if (!dryRun) await this.prisma.programOutcome.delete({ where: { id: o.id } });
+      }
+      if (updated || added || removed || keptEdited.length || keptMapped.length) {
+        report.push({
+          tenantId: prog.tenantId, program: prog.code, type, updated, added, removed,
+          keptBecauseEditedByCollege: keptEdited, keptBecauseMapped: keptMapped,
+        });
+      }
+    }
+    return { dryRun, programs: report };
+  }
+
+  // ==========================================
+  // DEGREE CATALOGUE (programs are created from it)
+  // ==========================================
+  /** Degrees one college may offer, with the programs that already use each degree. */
+  async getOfferedDegrees(tenantId: string) {
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { id: true } });
+    if (!tenant) throw new NotFoundException('Organization not found.');
+    const [offer, catalog, programs] = await Promise.all([
+      getTenantDegreeOffer(this.prisma, tenantId),
+      getDegreeCatalog(this.prisma),
+      this.prisma.program.findMany({ where: { tenantId, degreeCode: { not: null } }, select: { degreeCode: true } }),
+    ]);
+    const used: Record<string, number> = {};
+    for (const p of programs) if (p.degreeCode) used[p.degreeCode] = (used[p.degreeCode] || 0) + 1;
+    return { ...offer, catalog, usedByPrograms: used };
+  }
+
+  async saveOfferedDegrees(tenantId: string, body: any) {
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { id: true, name: true } });
+    if (!tenant) throw new NotFoundException('Organization not found.');
+    const offer = normaliseDegreeOffer(body);
+    const catalog = await getDegreeCatalog(this.prisma);
+    const known = new Set(catalog.map((d) => d.code));
+    const unknown = offer.codes.filter((c) => !known.has(c));
+    if (unknown.length) throw new BadRequestException(`Not in the degree catalogue: ${unknown.join(', ')}.`);
+    if (offer.mode === 'SELECTED') {
+      if (offer.codes.length === 0 && !offer.allowOther) {
+        throw new BadRequestException('Choose at least one degree (or allow programs outside the list).');
+      }
+      // A degree that this college's programs already use cannot be taken away.
+      const programs = await this.prisma.program.findMany({ where: { tenantId, degreeCode: { not: null } }, select: { code: true, degreeCode: true } });
+      const blocked = programs.filter((p) => p.degreeCode && !offer.codes.includes(p.degreeCode));
+      if (blocked.length) {
+        throw new BadRequestException(
+          `These degrees are used by the college's programs and must stay enabled: ${Array.from(new Set(blocked.map((p) => p.degreeCode))).join(', ')} (programs ${blocked.map((p) => p.code).join(', ')}).`,
+        );
+      }
+    }
+    const value = { mode: offer.mode, codes: offer.mode === 'SELECTED' ? offer.codes : [], allowOther: offer.allowOther };
+    await this.prisma.platformSetting.upsert({
+      where: { key: offeredDegreesKey(tenantId) },
+      update: { value: value as any },
+      create: { key: offeredDegreesKey(tenantId), value: value as any },
+    });
+    return value;
+  }
+
+  async getDegreeCatalogAdmin() {
+    const row = await this.prisma.platformSetting.findUnique({ where: { key: DEGREE_CATALOG_SETTING_KEY } });
+    const catalog = await getDegreeCatalog(this.prisma);
+    const usage = await this.prisma.program.groupBy({
+      by: ['degreeCode'],
+      where: { degreeCode: { not: null } },
+      _count: { _all: true },
+    });
+    return {
+      catalog,
+      usingDefaults: !row,
+      defaults: DEFAULT_DEGREE_CATALOG,
+      usage: Object.fromEntries(usage.map((u) => [u.degreeCode, u._count._all])),
+    };
+  }
+
+  async saveDegreeCatalog(body: any) {
+    let clean;
+    try {
+      clean = validateDegreeCatalog(Array.isArray(body) ? body : body?.catalog, true);
+    } catch (e: any) {
+      throw new BadRequestException(e?.message || 'Invalid degree catalogue.');
+    }
+    if (clean.length === 0) throw new BadRequestException('The catalogue needs at least one degree.');
+    const before = await getDegreeCatalog(this.prisma);
+    const removed = before.map((d) => d.code).filter((c) => !clean.some((d) => d.code === c));
+    if (removed.length) {
+      const inUse = await this.prisma.program.findMany({
+        where: { degreeCode: { in: removed } },
+        select: { degreeCode: true },
+        distinct: ['degreeCode'],
+      });
+      if (inUse.length) {
+        throw new BadRequestException(
+          `These degrees are used by programs and cannot be removed (mark them inactive instead): ${inUse.map((p) => p.degreeCode).join(', ')}.`,
+        );
+      }
+    }
+    await this.prisma.platformSetting.upsert({
+      where: { key: DEGREE_CATALOG_SETTING_KEY },
+      create: { key: DEGREE_CATALOG_SETTING_KEY, value: clean as any },
+      update: { value: clean as any },
+    });
+    return { catalog: clean };
   }
 }

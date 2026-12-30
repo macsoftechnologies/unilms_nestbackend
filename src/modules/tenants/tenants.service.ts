@@ -1,7 +1,8 @@
-import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RedisService } from '../../common/redis/redis.service';
 import { AuditService } from '../../common/audit/audit.service';
+import { getTenantDegreeCatalog, getTenantDegreeOffer } from '../../common/constants/degree-catalog';
 
 @Injectable()
 export class TenantsService {
@@ -70,6 +71,7 @@ export class TenantsService {
         lmsEnabled: true,
         cmsEnabled: true,
         obeEnabled: true,
+        lmsFeatures: true,
       },
       take: 20,
     });
@@ -104,6 +106,7 @@ export class TenantsService {
         cmsEnabled: true,
         lmsEnabled: true,
         obeEnabled: true,
+        lmsFeatures: true,
         adminEmail: true,
       },
     });
@@ -117,6 +120,7 @@ export class TenantsService {
     const result = {
       ...tenant,
       affiliation: collegeDetails?.affiliation || '',
+      aisheCode: collegeDetails?.aishe_code || collegeDetails?.aisheCode || '',
       naacGrade: collegeDetails?.naac_grade || collegeDetails?.naacGrade || '',
       contactEmail: collegeDetails?.contact_email || tenant.adminEmail || '',
       contactPhone: collegeDetails?.contact_phone || '',
@@ -135,18 +139,19 @@ export class TenantsService {
     }
   }
 
-  async updateTenant(tenantId: string, dto: any) {
+  async updateTenant(tenantId: string, dto: any, opts: { isSuperAdmin?: boolean } = {}) {
     const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId } });
     if (!tenant) throw new NotFoundException(`Tenant "${tenantId}" not found.`);
+    const previous: any = (await this.getTenantSetting(tenant.id, 'org_college_details')) || {};
 
     const updateData: any = {};
-    if (dto.name) updateData.name = dto.name;
+    // The legal name is managed by the platform Super Admin (Organizations → Edit).
+    if (dto.name && opts.isSuperAdmin) updateData.name = dto.name;
     // Institution code and domain identify the tenant for logins and routing; only the
     // platform Super Admin may change them (Super Admin → Organizations → Edit).
     if (dto.logo_url || dto.logoUrl) updateData.logoUrl = dto.logo_url || dto.logoUrl;
-    if (dto.contact_email || dto.contactEmail || dto.adminEmail) {
-      updateData.adminEmail = dto.contact_email || dto.contactEmail || dto.adminEmail;
-    }
+    // The college's contact email is NOT the main administrator's login email (tenant.adminEmail):
+    // that one decides who the primary admin is and is changed only by the Super Admin.
 
     const updated = Object.keys(updateData).length > 0
       ? await this.prisma.tenant.update({
@@ -156,10 +161,11 @@ export class TenantsService {
       : tenant;
 
     const collegeDetails = {
-      name: dto.name || tenant.name,
+      name: updated.name,
       affiliation: dto.affiliation || '',
+      aishe_code: dto.aishe_code || dto.aisheCode || '',
       naac_grade: dto.naac_grade || dto.naacGrade || '',
-      contact_email: dto.contact_email || dto.contactEmail || dto.adminEmail || tenant.adminEmail || '',
+      contact_email: dto.contact_email || dto.contactEmail || previous.contact_email || tenant.adminEmail || '',
       contact_phone: dto.contact_phone || dto.contactPhone || '',
       address: dto.address || '',
       logo_url: dto.logo_url || dto.logoUrl || tenant.logoUrl || '',
@@ -201,6 +207,7 @@ export class TenantsService {
         lmsEnabled: true,
         cmsEnabled: true,
         obeEnabled: true,
+        lmsFeatures: true,
         plan: { select: { name: true, maxStudents: true, durationMonths: true } },
         _count: { select: { studentProfiles: true } },
       },
@@ -218,14 +225,24 @@ export class TenantsService {
       inGracePeriod: Boolean(access?.inGracePeriod),
       graceEndsAt: access?.graceEndsAt ?? null,
       modules: { lms: tenant.lmsEnabled, cms: tenant.cmsEnabled, obe: tenant.obeEnabled },
+      lmsFeatures: tenant.lmsFeatures ?? {},
     };
   }
 
   /** Platform-wide master data (Super Admin → Settings → Master Data). Read-only for institutions. */
-  async getPlatformMasterData(key: string) {
-    const allowed = ['degree_streams'];
+  async getPlatformMasterData(key: string, tenantId?: string) {
+    const allowed = ['degree_streams', 'degree_catalog', 'degree_offer'];
     if (!allowed.includes(key)) {
       throw new NotFoundException(`Master data "${key}" is not available.`);
+    }
+    if (key === 'degree_catalog') {
+      // Saved catalogue (or the defaults), limited to the degrees the Super Admin enabled for this college.
+      if (!tenantId) return [];
+      return getTenantDegreeCatalog(this.prisma, tenantId);
+    }
+    if (key === 'degree_offer') {
+      if (!tenantId) return { mode: 'ALL', codes: [], allowOther: true };
+      return getTenantDegreeOffer(this.prisma, tenantId);
     }
     const record = await this.prisma.platformSetting.findUnique({ where: { key } });
     return record?.value ?? [];
@@ -238,6 +255,34 @@ export class TenantsService {
   }
 
   async saveTenantSetting(tenantId: string, key: string, value: any) {
+    if (key === 'acad_rules' && value && typeof value === 'object') {
+      const minPct = Number(value.attendanceThresholdPct ?? 75);
+      const condPct = Number(value.condonationMinPct ?? 65);
+      if (Number.isFinite(minPct) && Number.isFinite(condPct) && condPct >= minPct) {
+        throw new BadRequestException('Condonation minimum must be lower than the minimum attendance threshold.');
+      }
+    }
+    if (key === 'obe_attainment_targets' && value && typeof value === 'object') {
+      const targetVal = value.value ?? value;
+      if (targetVal?.weights) {
+        const dWeight = Number(targetVal.weights.direct_weight ?? 80);
+        const iWeight = Number(targetVal.weights.indirect_weight ?? 20);
+        if (Number.isFinite(dWeight) && Number.isFinite(iWeight) && dWeight + iWeight !== 100) {
+          throw new BadRequestException('Direct and Indirect weights must total 100.');
+        }
+        const cWeight = Number(targetVal.weights.cie_weight ?? 40);
+        const sWeight = Number(targetVal.weights.see_weight ?? 60);
+        if (!Number.isFinite(cWeight) || !Number.isFinite(sWeight) || cWeight < 0 || sWeight < 0 || cWeight + sWeight !== 100) {
+          throw new BadRequestException('Internal (CIE) and University exam (SEE) weights must total 100.');
+        }
+      }
+      if (targetVal?.levels) {
+        for (const k of ['co_target', 'po_target']) {
+          const v = Number(targetVal.levels[k] ?? 2);
+          if (!Number.isFinite(v) || v < 0 || v > 3) throw new BadRequestException('Target levels must be between 0 and 3.');
+        }
+      }
+    }
     const tenantKey = `${tenantId}:${key}`;
     const upserted = await this.prisma.platformSetting.upsert({
       where: { key: tenantKey },

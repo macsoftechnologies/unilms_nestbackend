@@ -1,0 +1,18 @@
+export const DEFAULT_DESIGNATIONS = [
+  'Professor',
+  'Associate Professor',
+  'Assistant Professor',
+  'Lecturer',
+  'Lab Assistant',
+  'Lab Superintendent',
+  'Training & Placement Officer',
+  'Librarian',
+  'Store Keeper',
+  'Exam Cell Officer',
+  'Administrative Staff',
+  'Accountant',
+  'Office Assistant',
+  'Driver',
+  'Warden',
+  'Other',
+];

@@ -10,8 +10,11 @@ import {
   Query,
   UnauthorizedException,
   ForbiddenException,
+  Res,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
+import { sendTabularExport } from '../../common/helpers/export.helper';
 import { FacultyService } from './faculty.service';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -224,6 +227,63 @@ export class FacultyController {
     return this.facultyService.createSession(tenantId, dto, user);
   }
 
+  @Delete('sessions/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Delete a class session (requires reason if attendance is marked; audited)' })
+  async deleteSession(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() body?: { reason?: string },
+    @Query('reason') queryReason?: string,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.facultyService.deleteSession(tenantId, id, user, body?.reason ?? queryReason);
+  }
+
+  @Get('attendance/report')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Students x Sessions attendance grid report for a subject and section' })
+  async getAttendanceReport(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.facultyService.getAttendanceReport(tenantId, query, user);
+  }
+
+  @Get('attendance/report/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Export students x sessions attendance grid as XLSX or CSV' })
+  async exportAttendanceReport(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const report = await this.facultyService.getAttendanceReport(tenantId, query, user);
+    const columns = [
+      { header: 'Roll Number', value: (r: any) => r.rollNumber },
+      { header: 'Student Name', value: (r: any) => r.name },
+      ...report.sessions.map((s) => ({
+        header: `${s.dateLabel} P${s.periodNumber}`,
+        value: (r: any) => r.statuses[s.id] || '-',
+      })),
+      { header: 'Attended', value: (r: any) => r.presentCount },
+      { header: 'Conducted', value: (r: any) => r.totalCount },
+      { header: 'Session %', value: (r: any) => (r.percentage !== null ? `${r.percentage}%` : '—') },
+    ];
+    return sendTabularExport(res, {
+      filename: `attendance_report_${report.subject.code}_${report.section.name}`,
+      sheetName: 'Attendance Report',
+      format: query?.format,
+      columns,
+      rows: report.students,
+    });
+  }
+
   // --- 4. Continuous Assessments & Marks ---
   @Get('assessments')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
@@ -234,9 +294,10 @@ export class FacultyController {
     @Query('subjectId') subjectId?: string,
     @Query('cohortName') cohortName?: string,
     @Query('sectionId') sectionId?: string,
+    @Query('scope') scope?: string,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.facultyService.findAssessments(tenantId, { subjectId, cohortName, sectionId }, user);
+    return this.facultyService.findAssessments(tenantId, { subjectId, cohortName, sectionId, scope }, user);
   }
 
   @Post('assessments')
@@ -269,6 +330,19 @@ export class FacultyController {
   ) {
     const tenantId = this.getTenantId(tenant, user);
     return this.facultyService.saveAssessmentMarks(tenantId, id, body.marks || [], user);
+  }
+
+  @Patch('assessments/:id/lock')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Lock or unlock assessment marks with audit trail' })
+  async lockAssessment(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() body: { locked?: boolean; reason?: string },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.facultyService.lockAssessment(tenantId, id, Boolean(body?.locked), body?.reason, user);
   }
 
   @Delete('assessments/:id')
@@ -416,6 +490,16 @@ export class FacultyController {
     return this.facultyService.findLeaves(tenantId, { ...filter, status });
   }
 
+  @Get('leaves/balance')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'My leave types and balance for the year (from HR Settings leave policies)' })
+  async getMyLeaveBalance(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query('year') year?: string) {
+    const tenantId = this.getTenantId(tenant, user);
+    const actor = await this.facultyService.getActorScope(tenantId, user);
+    if (!actor.staffId) throw new ForbiddenException('A linked staff profile is required.');
+    return this.facultyService.getMyLeaveBalance(tenantId, actor.staffId, year ? parseInt(year, 10) : undefined);
+  }
+
   @Post('leaves')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
   @ApiOperation({ summary: 'Submit new leave application' })
@@ -528,6 +612,14 @@ export class FacultyController {
   ) {
     const tenantId = this.getTenantId(tenant, user);
     return this.facultyService.updateProfile(tenantId, id, dto);
+  }
+
+  @Get('feedback-summary')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Aggregated anonymous student feedback summary for the logged-in faculty' })
+  async getFeedbackSummary(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.facultyService.getFeedbackSummary(tenantId, user);
   }
 
   @Delete('profiles/:id')

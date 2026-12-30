@@ -7,6 +7,8 @@ export interface AttendanceRulesConfig {
   condonationMinPct: number;
   onDutyCapPct: number;
   hallTicketOnShortage: 'BLOCK' | 'PROVISIONAL';
+  /** Where the numbers come from: "College rule" or "Regulation <code>". */
+  source?: string;
 }
 
 export interface SubjectAttendanceSummary {
@@ -56,7 +58,46 @@ export interface AttendanceQueryOptions {
   allowNoActiveYear?: boolean;
 }
 
+/**
+ * Attendance rules for a student's regulation: the college rule (Campus Settings → acad_rules)
+ * with the regulation's own minimum / condonation / on-duty cap where it sets them (MP1),
+ * e.g. 80% for a B.Pharm regulation while B.Tech keeps the college 75%.
+ */
 export async function getAttendanceRules(
+  prisma: PrismaService,
+  tenantId: string,
+  regulationId?: string | null,
+): Promise<AttendanceRulesConfig> {
+  const base = await getCollegeAttendanceRules(prisma, tenantId);
+  if (!regulationId) return base;
+  const reg = await prisma.regulation
+    .findFirst({
+      where: { id: regulationId, tenantId },
+      select: { code: true, attendanceThresholdPct: true, condonationMinPct: true, onDutyCapPct: true },
+    })
+    .catch(() => null);
+  return applyRegulationRules(base, reg);
+}
+
+function applyRegulationRules(base: AttendanceRulesConfig, reg: any): AttendanceRulesConfig {
+  if (!reg) return base;
+  const pick = (v: any, fallback: number) => {
+    const n = v === null || v === undefined ? NaN : Number(v);
+    return Number.isFinite(n) && n >= 0 && n <= 100 ? n : fallback;
+  };
+  const hasOwn = [reg.attendanceThresholdPct, reg.condonationMinPct, reg.onDutyCapPct].some((v) => v !== null && v !== undefined);
+  if (!hasOwn) return base;
+  return {
+    ...base,
+    attendanceThresholdPct: pick(reg.attendanceThresholdPct, base.attendanceThresholdPct),
+    condonationMinPct: pick(reg.condonationMinPct, base.condonationMinPct),
+    onDutyCapPct: pick(reg.onDutyCapPct, base.onDutyCapPct),
+    source: `Regulation ${reg.code}`,
+  };
+}
+
+/** The college-wide rule (setting `acad_rules`). */
+export async function getCollegeAttendanceRules(
   prisma: PrismaService,
   tenantId: string,
 ): Promise<AttendanceRulesConfig> {
@@ -74,6 +115,7 @@ export async function getAttendanceRules(
     condonationMinPct: num(saved.condonationMinPct, 65, 0, 100),
     onDutyCapPct: num(saved.onDutyCapPct, 10, 0, 100),
     hallTicketOnShortage: saved.hallTicketOnShortage === 'PROVISIONAL' ? 'PROVISIONAL' : 'BLOCK',
+    source: 'College rule',
   };
 }
 
@@ -168,12 +210,12 @@ export async function getAttendanceForStudents(
 
   const { subjectId, from, to, allowNoActiveYear = false } = options || {};
 
-  const [rules, activeYear, studentRows] = await Promise.all([
-    getAttendanceRules(prisma, tenantId),
+  const [collegeRules, activeYear, studentRows] = await Promise.all([
+    getCollegeAttendanceRules(prisma, tenantId),
     getActiveAcademicYear(prisma, tenantId, allowNoActiveYear),
     prisma.studentProfile.findMany({
       where: { tenantId, id: { in: uniqueIds } },
-      select: { id: true, currentSemester: true },
+      select: { id: true, currentSemester: true, cohort: { select: { regulationId: true } } },
     }),
   ]);
 
@@ -182,11 +224,27 @@ export async function getAttendanceForStudents(
     semesterByStudent.set(s.id, String(s.currentSemester || 1));
   }
 
+  // Each student's rules come from their batch's regulation (falls back to the college rule).
+  const regulationIds = Array.from(new Set(studentRows.map((s) => s.cohort?.regulationId).filter(Boolean) as string[]));
+  const regulations = regulationIds.length
+    ? await prisma.regulation.findMany({
+        where: { tenantId, id: { in: regulationIds } },
+        select: { id: true, code: true, attendanceThresholdPct: true, condonationMinPct: true, onDutyCapPct: true },
+      })
+    : [];
+  const rulesByRegulation = new Map(regulations.map((r) => [r.id, applyRegulationRules(collegeRules, r)]));
+  const rulesByStudent = new Map<string, AttendanceRulesConfig>();
+  for (const s of studentRows) {
+    const rid = s.cohort?.regulationId;
+    rulesByStudent.set(s.id, (rid && rulesByRegulation.get(rid)) || collegeRules);
+  }
+  const rulesFor = (sid: string) => rulesByStudent.get(sid) || collegeRules;
+
   if (!activeYear) {
     for (const sid of uniqueIds) {
       result.set(
         sid,
-        emptyStudentSummary(sid, null, semesterByStudent.get(sid) || '1', rules, 'NO_ACTIVE_ACADEMIC_YEAR'),
+        emptyStudentSummary(sid, null, semesterByStudent.get(sid) || '1', rulesFor(sid), 'NO_ACTIVE_ACADEMIC_YEAR'),
       );
     }
     return result;
@@ -322,6 +380,7 @@ export async function getAttendanceForStudents(
   }
 
   for (const sid of uniqueIds) {
+    const rules = rulesFor(sid);
     const sem = semesterByStudent.get(sid) || '1';
     const stuMap = bucketsByStudent.get(sid);
     if (!stuMap || stuMap.size === 0) {
@@ -404,6 +463,54 @@ export async function getAttendanceForStudents(
  * Single source of truth for student attendance percentages, shortage, OD cap,
  * and condonation status — computed exclusively from ClassSession + PeriodAttendance.
  */
+export function eligibilityFromAttendance(att: StudentAttendanceSummary): {
+  status: 'ELIGIBLE' | 'CONDONATION_POSSIBLE' | 'DETAINED' | 'NO_DATA';
+  reason: string;
+  shortSubjects: { code: string; pct: number }[];
+} {
+  if (!att || !att.overall || att.overall.classesHeld === 0) {
+    return { status: 'NO_DATA', reason: 'No sessions conducted yet', shortSubjects: [] };
+  }
+  const shortSubjects = (att.subjects || [])
+    .filter((s) => s.shortage)
+    .map((s) => ({ code: s.subjectCode, pct: s.percentage }));
+
+  if (!att.overall.shortage) {
+    const hasCondoned = att.overall.condoned || (att.subjects || []).some((s) => s.condoned);
+    return {
+      status: 'ELIGIBLE',
+      reason: hasCondoned ? 'Eligible (Condonation granted)' : 'Hall Ticket & Exams Cleared',
+      shortSubjects: [],
+    };
+  }
+
+  const minCondonation = Number(att.rules?.condonationMinPct ?? 65);
+  const isOverall = att.rules?.attendanceBasis === 'OVERALL';
+  const condonable = isOverall
+    ? att.overall.condonable || att.overall.percentage >= minCondonation
+    : shortSubjects.length > 0 && shortSubjects.every((s) => s.pct >= minCondonation);
+
+  if (condonable) {
+    const detail = isOverall
+      ? `${att.overall.percentage}%`
+      : shortSubjects.map((s) => `${s.code} ${s.pct}%`).join(', ');
+    return {
+      status: 'CONDONATION_POSSIBLE',
+      reason: `Condonation possible — ${detail}`,
+      shortSubjects,
+    };
+  }
+
+  const detail = isOverall
+    ? `${att.overall.percentage}% (overall)`
+    : `${shortSubjects.map((s) => `${s.code} ${s.pct}%`).join(', ')} (subject-wise)`;
+  return {
+    status: 'DETAINED',
+    reason: `Detained — ${detail}`,
+    shortSubjects,
+  };
+}
+
 export async function getStudentAttendance(
   prisma: PrismaService,
   tenantId: string,
@@ -413,6 +520,9 @@ export async function getStudentAttendance(
   const map = await getAttendanceForStudents(prisma, tenantId, [studentId], options);
   const entry = map.get(studentId);
   if (entry) return entry;
-  const rules = await getAttendanceRules(prisma, tenantId);
+  const stu = await prisma.studentProfile
+    .findFirst({ where: { id: studentId, tenantId }, select: { cohort: { select: { regulationId: true } } } })
+    .catch(() => null);
+  const rules = await getAttendanceRules(prisma, tenantId, stu?.cohort?.regulationId || null);
   return emptyStudentSummary(studentId, null, '1', rules, options?.allowNoActiveYear ? 'NO_ACTIVE_ACADEMIC_YEAR' : null);
 }

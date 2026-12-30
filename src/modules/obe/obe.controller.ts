@@ -75,14 +75,14 @@ export class ObeController {
   }
 
   @Post('pos')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
   @ApiOperation({ summary: 'Define new Program Outcome' })
   async createPo(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     return this.obeService.createPo(this.getTenantId(tenant, user), dto, user);
   }
 
   @Put('pos/:id')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
   @ApiOperation({ summary: 'Update Program Outcome' })
   async updatePo(
     @CurrentTenant() tenant: Tenant,
@@ -94,7 +94,7 @@ export class ObeController {
   }
 
   @Delete('pos/:id')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
   @ApiOperation({ summary: 'Delete Program Outcome' })
   async deletePo(
     @CurrentTenant() tenant: Tenant,
@@ -105,7 +105,7 @@ export class ObeController {
   }
 
   @Post('pos/seed/:programId')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
   @ApiOperation({ summary: 'Auto-seed standard NBA/NAAC Program Outcomes into database' })
   async seedPos(
     @CurrentTenant() tenant: Tenant,
@@ -167,5 +167,40 @@ export class ObeController {
       academicYear,
       user,
     );
+  }
+
+  @Post('exit-survey')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Create (or return) the course exit survey of a subject for an academic year' })
+  async createExitSurvey(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    return this.obeService.createExitSurvey(this.getTenantId(tenant, user), String(dto?.subjectId || ''), dto?.academicYear, user);
+  }
+
+  @Post('attainment/freeze')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Save the CO attainment of a subject for an academic year (admin or HOD)' })
+  async freezeAttainment(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    return this.obeService.freezeSubjectAttainment(this.getTenantId(tenant, user), String(dto?.subjectId || ''), dto?.academicYear, user);
+  }
+
+  @Post('po-attainment/freeze')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Save the PO attainment of a program for an academic year (admin or HOD)' })
+  async freezePoAttainment(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    return this.obeService.freezeProgramAttainment(this.getTenantId(tenant, user), String(dto?.programId || ''), dto?.academicYear, user);
+  }
+
+  @Post('import/cos')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Bulk upload course outcomes (preview first; preview=false applies)' })
+  async importCos(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    return this.obeService.importCourseOutcomes(this.getTenantId(tenant, user), dto, user);
+  }
+
+  @Post('import/mappings')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Bulk upload CO–PO mapping (preview first; preview=false applies)' })
+  async importMappings(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    return this.obeService.importCoPoMappings(this.getTenantId(tenant, user), dto, user);
   }
 }

@@ -10,8 +10,11 @@ import {
   Query,
   UnauthorizedException,
   ForbiddenException,
+  Res,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
+import { sendTabularExport } from '../../common/helpers/export.helper';
 import { HostelService } from './hostel.service';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -98,11 +101,34 @@ export class HostelController {
   @Get('allocations')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STUDENT')
   @ApiOperation({ summary: 'List active student hostel allocations' })
-  async findAllocations(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query('roomId') roomId?: string) {
+  async findAllocations(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
     const tenantId = this.getTenantId(tenant, user);
     const role = (user?.role || '').toUpperCase();
-    const studentFilter = role === 'STUDENT' ? user.studentId : undefined;
-    return this.hostelService.findAllocations(tenantId, roomId, studentFilter);
+    const studentFilter = role === 'STUDENT' ? user.studentId : query?.studentId;
+    return this.hostelService.findAllocations(tenantId, { ...(query || {}), studentId: studentFilter });
+  }
+
+  @Get('allocations/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Export hostel allocations as XLSX or CSV' })
+  async exportAllocations(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any, @Res() res: Response) {
+    const tenantId = this.getTenantId(tenant, user);
+    const rows = await this.hostelService.exportAllocations(tenantId, query);
+    return sendTabularExport(res, {
+      filename: 'hostel_allocations_export',
+      sheetName: 'Hostel Allocations',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Roll Number', value: (a) => a.student?.rollNumber || '' },
+        { header: 'Student Name', value: (a) => a.student ? `${a.student.firstName} ${a.student.lastName || ''}`.trim() : '' },
+        { header: 'Hostel Block', value: (a) => a.room?.hostel?.name || '' },
+        { header: 'Room No', value: (a) => a.room?.roomNumber || '' },
+        { header: 'Bed No', value: (a) => a.bedNumber || '' },
+        { header: 'Status', value: (a) => a.status },
+        { header: 'Allocated On', value: (a) => a.createdAt },
+      ],
+    });
   }
 
   @Post('allocations')
@@ -123,23 +149,57 @@ export class HostelController {
 
   // --- OUTINGS & GATEPASSES ---
   @Get('outings')
+  @Roles('STUDENT', 'CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
   @ApiOperation({ summary: 'List student outing & gate pass requests' })
-  async findOutings(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query('status') status?: string) {
+  async findOutings(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
     const tenantId = this.getTenantId(tenant, user);
-    const role = (user?.role || '').toUpperCase();
-    const studentFilter = role === 'STUDENT' ? user.studentId : undefined;
-    return this.hostelService.findOutings(tenantId, status, studentFilter);
+    const role = (user?.role || '').toUpperCase().replace(/-/g, '_');
+    if (role === 'STUDENT') {
+      if (!user?.studentId) {
+        throw new ForbiddenException('Student profile not linked to your account.');
+      }
+      return this.hostelService.findOutings(tenantId, { ...(query || {}), studentId: user.studentId });
+    }
+    return this.hostelService.findOutings(tenantId, { ...(query || {}), studentId: query?.studentId });
+  }
+
+  @Get('outings/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Export hostel outings as XLSX or CSV' })
+  async exportOutings(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any, @Res() res: Response) {
+    const tenantId = this.getTenantId(tenant, user);
+    const rows = await this.hostelService.exportOutings(tenantId, query);
+    return sendTabularExport(res, {
+      filename: 'hostel_outings_export',
+      sheetName: 'Hostel Outings',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Roll Number', value: (o) => o.student?.rollNumber || '' },
+        { header: 'Student Name', value: (o) => o.student ? `${o.student.firstName} ${o.student.lastName || ''}`.trim() : '' },
+        { header: 'Purpose', value: (o) => o.purpose || '' },
+        { header: 'Out Time', value: (o) => o.outTime },
+        { header: 'Status', value: (o) => o.status },
+      ],
+    });
   }
 
   @Post('outings')
+  @Roles('STUDENT', 'CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
   @ApiOperation({ summary: 'Submit new student outing request' })
   async createOuting(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant, user);
-    const role = (user?.role || '').toUpperCase();
+    const role = (user?.role || '').toUpperCase().replace(/-/g, '_');
+    const safeDto = { ...(dto || {}) };
     if (role === 'STUDENT') {
-      dto.studentId = user.studentId;
+      if (!user?.studentId) {
+        throw new ForbiddenException('Student profile not linked to your account.');
+      }
+      safeDto.studentId = user.studentId;
+      safeDto.status = 'PENDING';
+      safeDto.parentApproved = false;
     }
-    return this.hostelService.createOuting(tenantId, dto);
+    return this.hostelService.createOuting(tenantId, safeDto);
   }
 
   @Put('outings/:id/status')
@@ -171,6 +231,15 @@ export class HostelController {
     const tenantId = this.getTenantId(tenant, user);
     if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
     return this.hostelService.getMyRequests(tenantId, user.studentId);
+  }
+
+  @Get('room-options')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Room types, fees and free beds the signed-in student can apply for (D5)' })
+  async getRoomOptions(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    const tenantId = this.getTenantId(tenant, user);
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked to user account.');
+    return this.hostelService.getRoomOptionsForStudent(tenantId, user.studentId);
   }
 
   @Post('requests')

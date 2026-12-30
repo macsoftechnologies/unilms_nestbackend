@@ -105,7 +105,7 @@ export class AccessService implements OnModuleInit {
 
     const adminEmail = String(user.tenant?.adminEmail || '').trim().toLowerCase();
     const isPrimaryAdmin =
-      Boolean(adminEmail) && String(user.email || '').trim().toLowerCase() === adminEmail && user.role === 'CAMPUS_ADMIN';
+      user.role === 'CAMPUS_ADMIN' && (!adminEmail || String(user.email || '').trim().toLowerCase() === adminEmail);
     const groups = user.accessGroups.map((m) => m.group);
     const isOrgAdmin = isPrimaryAdmin || groups.some((g) => g.isAdminGroup);
     // Teaching groups (Faculty, Class Teacher, HOD) describe a person's teaching role; their work runs

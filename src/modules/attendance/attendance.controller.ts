@@ -7,8 +7,11 @@ import {
   Body,
   Query,
   UnauthorizedException,
+  Res,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
+import { sendTabularExport } from '../../common/helpers/export.helper';
 import { AttendanceService } from './attendance.service';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -39,7 +42,38 @@ export class AttendanceController {
     if (role === 'STUDENT') {
       query = { ...(query || {}), studentId: user.studentId };
     }
-    return this.attendanceService.findAll(tenantId, query);
+    return this.attendanceService.findAll(tenantId, query, user);
+  }
+
+  @Get('records/export')
+  @ApiOperation({ summary: 'Export attendance logs as XLSX or CSV' })
+  async exportRecords(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const role = (user?.role || '').toUpperCase();
+    if (role === 'STUDENT') {
+      query = { ...(query || {}), studentId: user.studentId };
+    }
+    const rows = await this.attendanceService.exportRecords(tenantId, query);
+    return sendTabularExport(res, {
+      filename: 'attendance_records_export',
+      sheetName: 'Attendance',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Date', value: (r) => r.date },
+        { header: 'Type', value: (r) => r.entityType },
+        { header: 'Code / Roll No', value: (r) => r.student?.rollNumber || r.staff?.employeeCode || '' },
+        { header: 'Name', value: (r) => r.student ? `${r.student.firstName} ${r.student.lastName || ''}`.trim() : (r.staff ? `${r.staff.firstName} ${r.staff.lastName || ''}`.trim() : '') },
+        { header: 'Section', value: (r) => r.section?.name || '' },
+        { header: 'Subject', value: (r) => r.subject?.code || r.subject?.name || '' },
+        { header: 'Status', value: (r) => r.status },
+      ],
+    });
   }
 
   @Get('periods')
@@ -93,6 +127,37 @@ export class AttendanceController {
   ) {
     const tenantId = this.getTenantId(tenant, user);
     return this.attendanceService.getShortageReport(tenantId, { sectionId, subjectId });
+  }
+
+  @Post('condonation-recommendations')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
+  @ApiOperation({ summary: 'F08-10: class teacher / HOD recommends attendance condonation for a student' })
+  async recommendCondonation(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    return this.attendanceService.recommendCondonation(this.getTenantId(tenant, user), dto, user);
+  }
+
+  @Get('condonation-recommendations')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
+  @ApiOperation({ summary: 'List condonation recommendations' })
+  async listCondonationRecommendations(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('status') status?: string,
+    @Query('studentId') studentId?: string,
+  ) {
+    return this.attendanceService.listCondonationRecommendations(this.getTenantId(tenant, user), { status, studentId }, user);
+  }
+
+  @Patch('condonation-recommendations/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Approve or reject a condonation recommendation' })
+  async decideCondonationRecommendation(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: any,
+  ) {
+    return this.attendanceService.decideCondonationRecommendation(this.getTenantId(tenant, user), id, dto?.status, user);
   }
 
   @Post('condonations')

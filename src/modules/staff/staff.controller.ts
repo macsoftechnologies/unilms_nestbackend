@@ -8,10 +8,14 @@ import {
   Body,
   Param,
   Query,
+  Res,
   UnauthorizedException,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
+import { maskPii } from '../dpdp/dpdp.service';
 import { StaffService } from './staff.service';
+import { AccessService } from '../../common/access/access.service';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -21,12 +25,45 @@ import { Tenant } from '@prisma/client';
 @ApiHeader({ name: 'X-Tenant-Code', description: 'Institution Identifier' })
 @Controller('staff')
 export class StaffController {
-  constructor(private readonly staffService: StaffService) {}
+  constructor(
+    private readonly staffService: StaffService,
+    private readonly accessService: AccessService,
+  ) {}
 
   private getTenantId(tenant?: Tenant, user?: any): string {
     const id = tenant?.id || user?.tenantId;
     if (!id) throw new UnauthorizedException('Tenant context required for staff operations.');
     return id;
+  }
+
+  private async canSeeSalary(tenantId: string, user: any): Promise<boolean> {
+    const role = String(user?.baseRole || user?.role || '').toUpperCase();
+    if (role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || user?.isOrgAdmin) {
+      return true;
+    }
+    const userId = user?.id || user?.userId || user?.sub;
+    if (!userId) return false;
+    return this.accessService.hasAnyPermission(tenantId, userId, ['hr_employees', 'hr_payroll', 'staff_manage']);
+  }
+
+  private hasPiiView(user: any): boolean {
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    return role === 'SUPER_ADMIN' || (Array.isArray(user?.permissions) && user.permissions.includes('pii_view'));
+  }
+
+  private maskStaffPii(row: any) {
+    if (!row || typeof row !== 'object') return row;
+    return {
+      ...row,
+      ...(row.panNumber ? { panNumber: maskPii(row.panNumber) } : {}),
+      ...(row.bankAccount ? { bankAccount: maskPii(row.bankAccount) } : {}),
+    };
+  }
+
+  private stripSensitiveStaff(row: any) {
+    if (!row || typeof row !== 'object') return row;
+    const { panNumber, bankAccount, bankIfsc, basicSalary, payslips, ...rest } = row;
+    return rest;
   }
 
   // ==========================================
@@ -38,17 +75,37 @@ export class StaffController {
   async getStaff(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
     const tenantId = this.getTenantId(tenant, user);
     const result: any = await this.staffService.findAll(tenantId, query);
-    const role = String(user?.baseRole || user?.role || '').toUpperCase();
-    if (role !== 'FACULTY' || user?.actingAsAdmin || user?.isOrgAdmin) return result;
-    // Teachers (e.g. an HOD picking staff) see the directory, not salary, PAN or bank details.
-    const strip = (row: any) => {
-      if (!row || typeof row !== 'object') return row;
-      const { panNumber, bankAccount, bankIfsc, basicSalary, ...rest } = row;
-      return rest;
-    };
-    if (Array.isArray(result)) return result.map(strip);
-    if (result && Array.isArray(result.data)) return { ...result, data: result.data.map(strip) };
+    if (await this.canSeeSalary(tenantId, user)) {
+      if (this.hasPiiView(user)) return result;
+      if (Array.isArray(result)) return result.map((r) => this.maskStaffPii(r));
+      if (result && Array.isArray(result.items)) {
+        return { ...result, items: result.items.map((r: any) => this.maskStaffPii(r)) };
+      }
+      return result;
+    }
+    // Non-HR/non-admin users see the directory, not salary, PAN or bank details.
+    if (Array.isArray(result)) return result.map((r) => this.stripSensitiveStaff(r));
+    if (result && Array.isArray(result.items)) {
+      return { ...result, items: result.items.map((r: any) => this.stripSensitiveStaff(r)) };
+    }
+    if (result && Array.isArray(result.data)) {
+      return { ...result, data: result.data.map((r: any) => this.stripSensitiveStaff(r)) };
+    }
     return result;
+  }
+
+  @Get('export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
+  @ApiOperation({ summary: 'Export staff directory as Excel/CSV' })
+  async exportStaff(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const stripSensitive = !(await this.canSeeSalary(tenantId, user));
+    return this.staffService.exportStaff(tenantId, query, res, stripSensitive);
   }
 
   @Post()
@@ -200,7 +257,11 @@ export class StaffController {
   @ApiOperation({ summary: 'Get staff 360 profile with leave and payroll summary' })
   async getStaffById(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.staffService.findById(tenantId, id);
+    const staff = await this.staffService.findById(tenantId, id);
+    if (await this.canSeeSalary(tenantId, user)) {
+      return this.hasPiiView(user) ? staff : this.maskStaffPii(staff);
+    }
+    return this.stripSensitiveStaff(staff);
   }
 
   @Put(':id')

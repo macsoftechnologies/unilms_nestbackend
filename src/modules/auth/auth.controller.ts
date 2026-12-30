@@ -11,8 +11,11 @@ import {
   HttpStatus,
   UnauthorizedException,
   UseGuards,
+  Res,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
+import { sendTabularExport } from '../../common/helpers/export.helper';
 import { AuthService } from './auth.service';
 import { LoginDto, SuperAdminLoginDto, RefreshTokenDto } from './dto/login.dto';
 import { Public } from '../../common/decorators/public.decorator';
@@ -48,7 +51,9 @@ export class AuthController {
   @Public()
   @Post('login')
   @UseGuards(RateLimitGuard)
-  @RateLimit({ name: 'login', windowSeconds: 900, perIdentifier: 10, perAddress: 100 })
+  // M1: a campus behind one internet connection can exceed 100 logins in 15 minutes; the
+  // 10-per-account limit already stops password guessing.
+  @RateLimit({ name: 'login', windowSeconds: 900, perIdentifier: 10, perAddress: 1000 })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Multi-Tenant Campus Login (Student, Faculty, Staff, Parent)' })
   @ApiResponse({ status: 200, description: 'User authenticated successfully' })
@@ -90,10 +95,36 @@ export class AuthController {
   @Get('users')
   @Roles('SUPER_ADMIN', 'CAMPUS_ADMIN')
   @ApiOperation({ summary: 'List all institutional users for tenant' })
-  async getUsers(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+  async getUsers(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
     const tenantId = this.getTenantId(tenant, user);
     await this.authService.assertCanManageUsers(tenantId, user);
-    return this.authService.getUsers(tenantId);
+    return this.authService.getUsers(tenantId, query);
+  }
+
+  @Get('users/export')
+  @Roles('SUPER_ADMIN', 'CAMPUS_ADMIN')
+  @ApiOperation({ summary: 'Export institutional users as XLSX or CSV' })
+  async exportUsers(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any, @Res() res: Response) {
+    const tenantId = this.getTenantId(tenant, user);
+    await this.authService.assertCanManageUsers(tenantId, user);
+    const rows = await this.authService.exportUsers(tenantId, query);
+    return sendTabularExport(res, {
+      filename: 'users_export',
+      sheetName: 'Users',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Code / Roll No', value: (u) => u.employee_code || '' },
+        { header: 'Full Name', value: (u) => u.full_name },
+        { header: 'Email', value: (u) => u.email || '' },
+        { header: 'Phone', value: (u) => u.phone || '' },
+        { header: 'Role', value: (u) => u.role },
+        { header: 'Department', value: (u) => u.department || '' },
+        { header: 'Designation', value: (u) => u.designation || '' },
+        { header: 'Status', value: (u) => u.status },
+        { header: 'Created', value: (u) => u.created_at },
+      ],
+    });
   }
 
   @Post('users')
@@ -162,7 +193,7 @@ export class AuthController {
 
   @Post('change-password')
   @UseGuards(RateLimitGuard)
-  @RateLimit({ name: 'change-password', windowSeconds: 900, perIdentifier: 10, perAddress: 50 })
+  @RateLimit({ name: 'change-password', windowSeconds: 900, perIdentifier: 10, perAddress: 500 })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Change your own password' })
   async changePassword(@CurrentUser() user: any, @Body() body: any) {
@@ -191,5 +222,18 @@ export class AuthController {
     const tenantId = this.getTenantId(tenant, user);
     await this.auditService.assertCanViewAuditLogs(tenantId, user);
     return this.auditService.queryLogs(tenantId, query);
+  }
+
+  @Get('audit-logs/export')
+  @ApiOperation({ summary: 'Export security audit trail logs as Excel/CSV' })
+  async exportAuditLogs(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    await this.auditService.assertCanViewAuditLogs(tenantId, user);
+    return this.auditService.exportLogs(tenantId, query, res);
   }
 }

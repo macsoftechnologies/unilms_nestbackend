@@ -1,0 +1,18 @@
+{
+  "code": "NBA",
+  "version": "2024",
+  "name": "NBA Self-Assessment Report (SAR 2024)",
+  "metrics": [
+    { "criterion": "Criterion 1 - Vision, Mission and PEOs", "code": "NBA-1.1", "title": "State the Vision and Mission of the Department and Institute", "type": "QUALITATIVE", "source": "MANUAL", "unit": "Narrative", "order": 1 },
+    { "criterion": "Criterion 2 - Program Curriculum and Teaching-Learning", "code": "NBA-2.1", "title": "Curriculum compliance and stakeholder feedback action-taken", "type": "QUANTITATIVE", "source": "AUTO:feedback_summary", "unit": "Surveys", "order": 2 },
+    { "criterion": "Criterion 3 - Course Outcomes and Program Outcomes", "code": "NBA-3.2", "title": "Attainment of Course Outcomes (COs) and Program Outcomes (POs)", "type": "QUANTITATIVE", "source": "AUTO:co_po_attainment", "unit": "%", "order": 3 },
+    { "criterion": "Criterion 4 - Students' Performance", "code": "NBA-4.1", "title": "Enrolment ratio against sanctioned intake", "type": "QUANTITATIVE", "source": "AUTO:enrolment_vs_intake", "unit": "%", "order": 4 },
+    { "criterion": "Criterion 4 - Students' Performance", "code": "NBA-4.2", "title": "Success rate / pass percentage in university examinations", "type": "QUANTITATIVE", "source": "AUTO:pass_percentage", "unit": "%", "order": 5 },
+    { "criterion": "Criterion 4 - Students' Performance", "code": "NBA-4.5", "title": "Placement, higher studies and entrepreneurship progression", "type": "QUANTITATIVE", "source": "AUTO:higher_ed_progression", "unit": "%", "order": 6 },
+    { "criterion": "Criterion 5 - Faculty Information and Contributions", "code": "NBA-5.1", "title": "Student-Faculty Ratio (SFR)", "type": "QUANTITATIVE", "source": "AUTO:student_teacher_ratio", "unit": "Ratio", "order": 7 },
+    { "criterion": "Criterion 5 - Faculty Information and Contributions", "code": "NBA-5.3", "title": "Faculty qualification (Ph.D. holders)", "type": "QUANTITATIVE", "source": "AUTO:faculty_phd_count", "unit": "Faculty", "order": 8 },
+    { "criterion": "Criterion 5 - Faculty Information and Contributions", "code": "NBA-5.5", "title": "Faculty research publications, patents and funded projects", "type": "QUANTITATIVE", "source": "AUTO:research_counts", "unit": "Outputs", "order": 9 },
+    { "criterion": "Criterion 6 - Facilities and Technical Support", "code": "NBA-6.1", "title": "Adequacy of classrooms, laboratories and library resources", "type": "QUANTITATIVE", "source": "AUTO:library_usage", "unit": "Issues", "order": 10 },
+    { "criterion": "Criterion 7 - Continuous Improvement", "code": "NBA-7.1", "title": "Actions taken based on results of evaluation of each of the POs & PSOs", "type": "QUALITATIVE", "source": "MANUAL", "unit": "Narrative", "order": 11 }
+  ]
+}

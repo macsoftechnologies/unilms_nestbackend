@@ -4,7 +4,7 @@ import { ValidationPipe } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
-import { json, urlencoded } from 'express';
+import { json, text, urlencoded } from 'express';
 import { securityHeaders } from './common/security/security-headers';
 import { checkProductionEnv } from './common/security/env-check';
 
@@ -30,6 +30,9 @@ async function bootstrap() {
 
   // Request body limit (base64 logos and institutional assets fit well within this).
   const bodyLimit = process.env.BODY_LIMIT || '10mb';
+  // ADMS biometric devices (eSSL / ZKTeco) POST plain-text ATTLOG payloads.
+  app.use('/api/v1/hr/attendance/iclock', text({ type: '*/*', limit: bodyLimit }));
+  app.use('/iclock', text({ type: '*/*', limit: bodyLimit }));
   app.use(json({ limit: bodyLimit }));
   app.use(urlencoded({ extended: true, limit: bodyLimit }));
 
@@ -75,10 +78,13 @@ async function bootstrap() {
       'x-tenant-domain',
       'X-API-Key',
       'x-api-key',
+      'X-Supervisor-Token',
+      'x-supervisor-token',
       'Accept',
       'Origin',
       'X-Requested-With',
     ],
+    exposedHeaders: ['X-Skipped-No-Uan'],
   });
 
   // Global prefix for all API endpoints

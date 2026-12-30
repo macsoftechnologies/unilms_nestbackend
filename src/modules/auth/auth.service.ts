@@ -11,6 +11,12 @@ import { seedStandardAccessGroups, CLASS_TEACHER_GROUP_NAME } from '../../common
 import { AuditService } from '../../common/audit/audit.service';
 import { AccessService } from '../../common/access/access.service';
 import { PERMISSION_CATALOG, sanitizePermissions } from '../../common/access/permission-catalog';
+import {
+  ListQuery,
+  parsePaging,
+  isPagedRequest,
+  pagedResult,
+} from '../../common/helpers/paging.helper';
 
 /**
  * The institution's primary administrator is the account created for it at provisioning:
@@ -69,14 +75,18 @@ export class AuthService {
   }
 
   private signTokens(payload: Record<string, any>, passwordHash?: string | null) {
-    const accessToken = this.jwtService.sign(payload, {
-      secret: this.configService.get('JWT_SECRET'),
-      expiresIn: this.configService.get('JWT_EXPIRES_IN', '15m'),
-    });
+    const pv = this.passwordVersion(passwordHash);
+    const accessToken = this.jwtService.sign(
+      { ...payload, pv },
+      {
+        secret: this.configService.get('JWT_SECRET'),
+        expiresIn: this.configService.get('JWT_EXPIRES_IN', '15m'),
+      },
+    );
     // The refresh token carries the password fingerprint, so a password change or an
     // admin reset ends every existing session at its next refresh.
     const refreshToken = this.jwtService.sign(
-      { ...payload, pv: this.passwordVersion(passwordHash) },
+      { ...payload, pv },
       {
         secret: this.configService.get('JWT_REFRESH_SECRET'),
         expiresIn: this.configService.get('JWT_REFRESH_EXPIRES_IN', '7d'),
@@ -120,9 +130,10 @@ export class AuthService {
       where: {
         tenantId: tenant.id,
         OR: [
-          { rollNumber: identifier },
-          { employeeCode: identifier },
-          { email: identifier.toLowerCase() },
+          { rollNumber: { equals: identifier, mode: 'insensitive' } },
+          { studentProfile: { is: { rollNumber: { equals: identifier, mode: 'insensitive' } } } },
+          { employeeCode: { equals: identifier, mode: 'insensitive' } },
+          { email: { equals: identifier, mode: 'insensitive' } },
           { phone: identifier },
         ],
       },
@@ -245,6 +256,7 @@ export class AuthService {
       role: 'super_admin',
       name: superAdmin.name,
       email: superAdmin.email,
+      pv: this.passwordVersion(superAdmin.passwordHash),
     };
 
     const accessToken = this.jwtService.sign(payload, {
@@ -471,12 +483,16 @@ export class AuthService {
       }
     }
 
-    // Persist Class Teacher assigned cohorts/sections when access groups are saved
+    // Persist Class Teacher assigned sections in section_class_teachers (and sync legacy setting)
     if (Array.isArray(groupNames)) {
       const hasCT = groupNames.some(
         (g: any) => String(g || '').trim().toLowerCase() === CLASS_TEACHER_GROUP_NAME.toLowerCase(),
       );
       const ctKey = `${tenantId}:user_class_teacher:${user.id}`;
+      const staffRow = await this.prisma.staffProfile
+        .findFirst({ where: { tenantId, userId: user.id }, select: { id: true } })
+        .catch(() => null);
+
       if (hasCT) {
         const rawSections = Array.isArray(data.class_teacher_sections)
           ? data.class_teacher_sections
@@ -490,14 +506,52 @@ export class AuthService {
             update: { value: cleaned },
             create: { key: ctKey, value: cleaned },
           });
+          if (staffRow) {
+            const allSections = await this.prisma.section.findMany({
+              where: { tenantId },
+              include: { cohort: { select: { name: true } } },
+            });
+            const matchedIds = new Set<string>();
+            for (const sec of allSections) {
+              const fullLabel = `${String(sec.cohort?.name || '').trim()} • ${String(sec.name || '').trim()}`.toLowerCase();
+              if (cleaned.some((l) => l.toLowerCase() === fullLabel || l === sec.id)) {
+                matchedIds.add(sec.id);
+              }
+            }
+            // Close sections no longer assigned to this teacher
+            const existingOpen = await this.prisma.sectionClassTeacher.findMany({
+              where: { tenantId, staffId: staffRow.id, toDate: null },
+            });
+            for (const row of existingOpen) {
+              if (!matchedIds.has(row.sectionId)) {
+                await this.prisma.sectionClassTeacher.update({
+                  where: { id: row.id },
+                  data: { toDate: new Date() },
+                });
+              }
+            }
+            // Open/replace newly assigned sections
+            for (const secId of matchedIds) {
+              const already = existingOpen.find((r) => r.sectionId === secId);
+              if (already) continue;
+              await this.prisma.$transaction(async (tx) => {
+                await tx.sectionClassTeacher.updateMany({
+                  where: { tenantId, sectionId: secId, toDate: null },
+                  data: { toDate: new Date() },
+                });
+                await tx.sectionClassTeacher.create({
+                  data: { tenantId, sectionId: secId, staffId: staffRow.id, assignedBy: 'users-group-save' },
+                });
+              });
+            }
+          }
         }
       } else {
         await this.prisma.platformSetting.deleteMany({ where: { key: ctKey } }).catch(() => {});
-        // Also clear allocation-level Class Teacher flag if admin unchecked Class Teacher role
-        const staffRow = await this.prisma.staffProfile
-          .findFirst({ where: { tenantId, userId: user.id }, select: { id: true } })
-          .catch(() => null);
         if (staffRow) {
+          await this.prisma.sectionClassTeacher
+            .updateMany({ where: { tenantId, staffId: staffRow.id, toDate: null }, data: { toDate: new Date() } })
+            .catch(() => {});
           await this.prisma.facultySubjectAllocation
             .updateMany({
               where: { tenantId, staffId: staffRow.id, isClassTeacher: true },
@@ -512,7 +566,35 @@ export class AuthService {
 
   // ------------------------------------------------------------------ users
 
-  async getUsers(tenantId: string) {
+  private buildUserWhere(tenantId: string, query?: ListQuery) {
+    const where: any = { tenantId };
+    if (query?.status && query.status !== 'ALL') {
+      where.status = { equals: query.status, mode: 'insensitive' };
+    }
+    if (query?.role && query.role !== 'ALL') {
+      const r = String(query.role).toUpperCase().replace(/-/g, '_');
+      if (r === 'STAFF_FACULTY') {
+        where.role = { in: [Role.CAMPUS_ADMIN, Role.FACULTY, Role.STAFF] };
+      } else if (r === 'ADMIN' || r === 'ORG_ADMIN' || r === 'CAMPUS_ADMIN') {
+        where.role = Role.CAMPUS_ADMIN;
+      } else if (Object.values(Role).includes(r as Role)) {
+        where.role = r as Role;
+      }
+    }
+    const searchTerm = String(query?.search || '').trim();
+    if (searchTerm) {
+      where.OR = [
+        { name: { contains: searchTerm, mode: 'insensitive' } },
+        { email: { contains: searchTerm, mode: 'insensitive' } },
+        { employeeCode: { contains: searchTerm, mode: 'insensitive' } },
+        { rollNumber: { contains: searchTerm, mode: 'insensitive' } },
+        { phone: { contains: searchTerm, mode: 'insensitive' } },
+      ];
+    }
+    return where;
+  }
+
+  async getUsers(tenantId: string, query?: ListQuery) {
     const tenantRecord = await this.prisma.tenant.findUnique({
       where: { id: tenantId },
       select: { adminEmail: true },
@@ -561,9 +643,20 @@ export class AuthService {
       // A failed link is retried on the next load.
     }
 
-    const [users, groupsByUser, ctSettings] = await Promise.all([
+    const where = this.buildUserWhere(tenantId, query);
+    const paged = isPagedRequest(query);
+    const paging = paged
+      ? parsePaging(query, ['createdAt', 'name', 'email', 'role', 'status'], 'createdAt:desc')
+      : null;
+    const wantCounts = paged && query?.withCounts === 'status';
+    const countsWhere = { ...where };
+    delete countsWhere.status;
+
+    const [users, total, statusGroups, groupsByUser, ctSettings, adminGroupRows] = await Promise.all([
       this.prisma.user.findMany({
-        where: { tenantId },
+        where,
+        ...(paging ? { skip: paging.skip, take: paging.take } : {}),
+        orderBy: paging ? paging.orderBy : { createdAt: 'desc' },
         include: {
           studentProfile: { select: { rollNumber: true, program: { select: { name: true } } } },
           staffProfile: {
@@ -577,19 +670,25 @@ export class AuthService {
                 where: { isClassTeacher: true },
                 select: { cohortName: true, sectionId: true },
               },
+              sectionClassTeachers: {
+                where: { toDate: null },
+                include: { section: { include: { cohort: { select: { name: true } } } } },
+              },
             },
           },
         },
-        orderBy: { createdAt: 'desc' },
       }),
+      paged ? this.prisma.user.count({ where }) : Promise.resolve(0),
+      wantCounts
+        ? this.prisma.user.groupBy({ by: ['status'], where: countsWhere, _count: { _all: true } })
+        : Promise.resolve(null),
       this.access.getGroupNamesByUser(tenantId),
       this.prisma.platformSetting.findMany({
         where: { key: { startsWith: `${tenantId}:user_class_teacher:` } },
       }),
+      this.prisma.accessGroup.findMany({ where: { tenantId, isAdminGroup: true }, select: { id: true } }),
     ]);
-    const adminGroupIds = new Set(
-      (await this.prisma.accessGroup.findMany({ where: { tenantId, isAdminGroup: true }, select: { id: true } })).map((g) => g.id),
-    );
+    const adminGroupIds = new Set(adminGroupRows.map((g) => g.id));
 
     const ctMap = new Map<string, string[]>();
     for (const s of ctSettings) {
@@ -597,27 +696,38 @@ export class AuthService {
       if (Array.isArray(s.value)) ctMap.set(userId, s.value as string[]);
     }
 
-    return users.map((u) => {
+    const mappedUsers = users.map((u) => {
       const groups = groupsByUser.get(u.id) || [];
       const isPrimaryAdmin = isPrimaryInstitutionAdmin(u, tenantRecord);
       const isFullAdmin = isPrimaryAdmin || groups.some((g) => adminGroupIds.has(g.id));
       const computedRole = this.portalRole(u.role, isFullAdmin);
       const code = u.employeeCode || u.staffProfile?.employeeCode || u.rollNumber || u.studentProfile?.rollNumber || null;
 
+      const openCtSections = ((u.staffProfile as any)?.sectionClassTeachers || [])
+        .map((r: any) =>
+          r.section?.cohort?.name && r.section?.name
+            ? `${r.section.cohort.name} • ${r.section.name}`
+            : r.section?.name || null,
+        )
+        .filter(Boolean) as string[];
       const settingClassSections = ctMap.get(u.id) || [];
       const allocClassSections = (u.staffProfile?.facultySubjectAllocations || [])
         .map((a) => a.cohortName || a.sectionId)
         .filter(Boolean) as string[];
+      const resolvedCtSections = openCtSections.length > 0
+        ? Array.from(new Set(openCtSections))
+        : Array.from(new Set([...settingClassSections, ...allocClassSections]));
 
       return {
         id: u.id,
+        staffId: u.staffProfile?.id || null,
         employee_code: code,
         full_name: u.name,
         email: u.email || null,
         phone: u.phone || null,
         department_id: u.staffProfile?.departmentId || null,
         department: u.staffProfile?.department?.name || u.department || null,
-        class_teacher_sections: Array.from(new Set([...settingClassSections, ...allocClassSections])),
+        class_teacher_sections: resolvedCtSections,
         designation:
           u.designation ||
           u.staffProfile?.designation ||
@@ -636,6 +746,22 @@ export class AuthService {
         created_at: u.createdAt,
       };
     });
+
+    if (!paged || !paging) return mappedUsers;
+
+    let counts: Record<string, number> | undefined;
+    if (statusGroups) {
+      counts = {};
+      for (const row of statusGroups as any[]) {
+        counts[String(row.status || 'active')] = row._count?._all ?? 0;
+      }
+    }
+    return pagedResult(mappedUsers, total, paging.page, paging.pageSize, counts ? { counts } : undefined);
+  }
+
+  async exportUsers(tenantId: string, query?: ListQuery): Promise<any[]> {
+    const res = await this.getUsers(tenantId, { ...(query || {}), page: undefined, pageSize: undefined });
+    return (Array.isArray(res) ? res : (res as any).items || []).slice(0, 50_000);
   }
 
   private async assertUniqueIdentity(tenantId: string, data: { email?: string | null; employeeCode?: string | null }, exceptUserId?: string) {
@@ -736,6 +862,17 @@ export class AuthService {
     const prevGroups = await this.access.getUserGroups(tenantId, id);
 
     const updateData: any = {};
+    // Name, email and employee code of staff and students are managed in their HR / student
+    // profile, not on Systems → Users (the edit form shows them read-only).
+    const managedElsewhere = Boolean(
+      (await this.prisma.staffProfile.findFirst({ where: { tenantId, userId: id }, select: { id: true } })) ||
+      (await this.prisma.studentProfile.findFirst({ where: { tenantId, userId: id }, select: { id: true } })),
+    );
+    if (managedElsewhere) {
+      delete data.full_name;
+      delete data.email;
+      delete data.employee_code;
+    }
     if (data.full_name) updateData.name = String(data.full_name).trim();
     if (data.email !== undefined && data.email !== null && String(data.email).trim()) {
       const email = String(data.email).trim().toLowerCase();

@@ -22,6 +22,8 @@ export interface StudentSubjectsResult {
     departmentId: string | null;
     programId: string | null;
     regulationId: string | null;
+    category?: string;
+    credits?: number;
   }>;
   regulationId: string | null;
   setupIssue: string | null;
@@ -110,27 +112,68 @@ export async function getStudentCurrentSubjects(
     }
   }
 
-  const subjects = await prisma.subject.findMany({
-    where: {
-      tenantId,
-      programId: student.programId,
-      regulationId,
-      semester: student.currentSemester || 1,
-      status: { equals: 'active', mode: 'insensitive' },
-    },
-    select: {
-      id: true,
-      code: true,
-      name: true,
-      shortName: true,
-      type: true,
-      semester: true,
-      departmentId: true,
-      programId: true,
-      regulationId: true,
-    },
-    orderBy: { code: 'asc' },
-  });
+  const semester = student.currentSemester || 1;
+  const [coreSubjects, approvedRegs] = await Promise.all([
+    prisma.subject.findMany({
+      where: {
+        tenantId,
+        programId: student.programId,
+        regulationId,
+        semester,
+        category: 'CORE',
+        status: { equals: 'active', mode: 'insensitive' },
+      },
+      select: {
+        id: true,
+        code: true,
+        name: true,
+        shortName: true,
+        type: true,
+        semester: true,
+        departmentId: true,
+        programId: true,
+        regulationId: true,
+        category: true,
+        credits: true,
+      },
+      orderBy: { code: 'asc' },
+    }),
+    (prisma as any).studentSubjectRegistration?.findMany
+      ? (prisma as any).studentSubjectRegistration.findMany({
+          where: { tenantId, studentId, semester, status: 'APPROVED' },
+          include: {
+            subject: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                shortName: true,
+                type: true,
+                semester: true,
+                departmentId: true,
+                programId: true,
+                regulationId: true,
+                category: true,
+                credits: true,
+                status: true,
+              },
+            },
+          },
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const byId = new Map<string, any>();
+  for (const s of coreSubjects) {
+    byId.set(s.id, { ...s, credits: Number(s.credits || 0) });
+  }
+  for (const r of approvedRegs || []) {
+    const s = r?.subject;
+    if (s && String(s.status || 'active').toLowerCase() === 'active' && !byId.has(s.id)) {
+      byId.set(s.id, { ...s, credits: Number(s.credits || 0) });
+    }
+  }
+  const subjects = Array.from(byId.values()).sort((a, b) => String(a.code).localeCompare(String(b.code)));
 
   let filteredSubjects = subjects;
   const exemptionSetting = await (prisma as any).platformSetting?.findUnique({

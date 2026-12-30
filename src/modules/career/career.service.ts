@@ -9,6 +9,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { FilesService } from '../files/files.service';
 import { computeStudentCgpaAndBacklogs } from '../../common/helpers/student-academics.helper';
 import { generateResumePdfBuffer } from '../../common/helpers/simple-pdf.helper';
+import { isLmsFeatureOn } from '../../common/constants/lms-features';
 
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_ARRAY_ITEMS = 50;
@@ -174,7 +175,13 @@ export class CareerService {
   }
 
   async togglePortfolioSharing(tenantId: string, studentId: string, isPublic: boolean) {
-    const slug = isPublic ? crypto.randomBytes(12).toString('hex') : null;
+    // Keep the same link every time sharing is turned back on, so links already sent to recruiters keep working.
+    // Turning sharing off only hides the page (the public endpoint checks isPortfolioPublic).
+    const existing = await this.prisma.studentCareerProfile.findFirst({
+      where: { tenantId, studentId },
+      select: { portfolioSlug: true },
+    });
+    const slug = existing?.portfolioSlug || crypto.randomBytes(12).toString('hex');
 
     const updated = await this.prisma.studentCareerProfile.upsert({
       where: { studentId },
@@ -220,7 +227,7 @@ export class CareerService {
             // Explicitly omit email and phone for privacy!
           },
         },
-        tenant: { select: { name: true, status: true, lmsEnabled: true } },
+        tenant: { select: { name: true, status: true, lmsEnabled: true, lmsFeatures: true } },
       },
     });
 
@@ -230,11 +237,8 @@ export class CareerService {
     if (!profile.tenant || profile.tenant.status !== 'ACTIVE') {
       throw new ForbiddenException('This institution is currently unavailable.');
     }
-    if (profile.tenant.lmsEnabled !== true) {
-      throw new ForbiddenException({
-        message: 'LMS module is not included in this institution plan.',
-        error: 'MODULE_NOT_IN_PLAN',
-      });
+    if (!isLmsFeatureOn(profile.tenant, 'portfolio')) {
+      throw new NotFoundException('This portfolio is not available.');
     }
 
     const acad = await computeStudentCgpaAndBacklogs(this.prisma, profile.tenantId, profile.studentId);

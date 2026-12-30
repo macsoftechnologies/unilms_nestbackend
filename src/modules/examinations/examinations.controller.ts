@@ -1,6 +1,10 @@
-import { Controller, Get, Post, Patch, Delete, Body, Param, Query, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Body, Param, Query, NotFoundException, ForbiddenException, Res } from '@nestjs/common';
+import { docQr } from '../../common/helpers/qr.helper';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
+import { sendTabularExport } from '../../common/helpers/export.helper';
 import { ExaminationsService } from './examinations.service';
+import { ParentService } from '../parent/parent.service';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -15,6 +19,7 @@ export class ExaminationsController {
   constructor(
     private readonly examsService: ExaminationsService,
     private readonly prisma: PrismaService,
+    private readonly parentService: ParentService,
   ) {}
 
   private ensureTenant(tenant: Tenant): string {
@@ -76,6 +81,66 @@ export class ExaminationsController {
     return this.examsService.deleteExam(this.ensureTenant(tenant), id);
   }
 
+  @Get('results/nad-export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Export exam results in official NAD CSV format (or list students missing APAAR ID)' })
+  async exportNadResults(
+    @CurrentTenant() tenant: Tenant,
+    @Query('examId') examId: string,
+    @Query('mode') mode: string,
+    @Res() res: Response,
+  ) {
+    return this.examsService.exportNadResults(this.ensureTenant(tenant), examId, mode, res);
+  }
+
+  // --- REVALUATION / RECOUNTING ---
+  @Get('revaluations/my-options')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Published results the student can apply to revalue / recount' })
+  async myRevaluationOptions(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    return this.examsService.getMyRevaluationOptions(this.ensureTenant(tenant), user?.studentId);
+  }
+
+  @Get('revaluations/my')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: "Student's revaluation / recounting requests" })
+  async myRevaluations(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    return this.examsService.listMyRevaluations(this.ensureTenant(tenant), user?.studentId);
+  }
+
+  @Post('revaluations')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Apply for revaluation or recounting of one subject' })
+  async applyRevaluation(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: { examMarkId: string; type?: string; reason?: string }) {
+    return this.examsService.applyRevaluation(this.ensureTenant(tenant), user?.studentId, dto);
+  }
+
+  @Patch('revaluations/:id/cancel')
+  @Roles('STUDENT')
+  @ApiOperation({ summary: 'Cancel a waiting revaluation request' })
+  async cancelRevaluation(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
+    return this.examsService.cancelMyRevaluation(this.ensureTenant(tenant), user?.studentId, id);
+  }
+
+  @Get('revaluations')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Revaluation / recounting requests (exam cell)' })
+  async listRevaluations(@CurrentTenant() tenant: Tenant, @Query('status') status: string, @Query('examId') examId: string) {
+    return this.examsService.listRevaluations(this.ensureTenant(tenant), { status, examId });
+  }
+
+  @Patch('revaluations/:id/decide')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Complete (with re-checked marks) or reject a revaluation request' })
+  async decideRevaluation(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { action: string; newMarks?: any; remarks?: string },
+  ) {
+    return this.examsService.decideRevaluation(this.ensureTenant(tenant), id, dto, user);
+  }
+
   // --- EXAM SCHEDULES ---
   @Get('schedules')
   @Roles('CAMPUS_ADMIN', 'FACULTY', 'STUDENT', 'SUPER_ADMIN')
@@ -114,14 +179,14 @@ export class ExaminationsController {
 
   // --- MARKS ENTRY ---
   @Get('schedules/:id/marks')
-  @Roles('CAMPUS_ADMIN', 'FACULTY', 'SUPER_ADMIN')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
   @ApiOperation({ summary: 'Get marks entered for an examination slot' })
   async findMarks(@CurrentTenant() tenant: Tenant, @Param('id') scheduleId: string) {
     return this.examsService.findMarks(this.ensureTenant(tenant), scheduleId);
   }
 
   @Post('schedules/:id/marks')
-  @Roles('CAMPUS_ADMIN', 'FACULTY', 'SUPER_ADMIN')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
   @ApiOperation({ summary: 'Batch save student examination marks' })
   async recordMarks(
     @CurrentTenant() tenant: Tenant,
@@ -129,6 +194,18 @@ export class ExaminationsController {
     @Body() dto: { marks: any[] },
   ) {
     return this.examsService.recordMarksBatch(this.ensureTenant(tenant), scheduleId, dto.marks || []);
+  }
+
+  @Post('schedules/:id/lock')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Lock or unlock external marks for an examination schedule' })
+  async lockScheduleMarks(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') scheduleId: string,
+    @Body() dto: { locked: boolean; reason?: string },
+  ) {
+    return this.examsService.setScheduleMarksLock(this.ensureTenant(tenant), scheduleId, Boolean(dto?.locked), dto?.reason, user);
   }
 
   // --- HALL TICKET WITH FEE CLEARANCE GATE ---
@@ -149,7 +226,11 @@ export class ExaminationsController {
       }
       effectiveStudentId = user.studentId;
     }
-    return this.examsService.generateHallTicket(this.ensureTenant(tenant), effectiveStudentId, examId);
+    const ticket: any = await this.examsService.generateHallTicket(this.ensureTenant(tenant), effectiveStudentId, examId);
+    if (ticket && effectiveStudentId && examId) {
+      ticket.qr = await docQr('ht', [effectiveStudentId, examId]);
+    }
+    return ticket;
   }
 
   @Get('hall-tickets/attendance-summary')
@@ -161,13 +242,24 @@ export class ExaminationsController {
 
   // --- REPORTS & GAZETTE ---
   @Get('reports')
-  @Roles('CAMPUS_ADMIN', 'FACULTY', 'SUPER_ADMIN')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
   @ApiOperation({ summary: 'Get examination result reports, gazette summary, and fee defaulters' })
   async getReports(
     @CurrentTenant() tenant: Tenant,
     @Query('examId') examId?: string,
   ) {
     return this.examsService.getReports(this.ensureTenant(tenant), examId);
+  }
+
+  @Get('student-grade-card/:studentId')
+  @Roles('CAMPUS_ADMIN', 'STAFF', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Exam cell view of a student grade card' })
+  async getStudentGradeCard(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('studentId') studentId: string,
+  ) {
+    return this.parentService.getMarks(this.ensureTenant(tenant), studentId, undefined, { ...user, role: 'CAMPUS_ADMIN', isOrgAdmin: true });
   }
 
   // --- ARREARS & BACKLOGS ---
@@ -177,13 +269,42 @@ export class ExaminationsController {
   async findBacklogs(
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
-    @Query('studentId') queryStudentId?: string,
+    @Query() query: any,
   ) {
     const tenantId = this.ensureTenant(tenant);
     const filterStudentId = (user?.role || '').toUpperCase() === 'STUDENT'
       ? (user.studentId || user.id)
-      : queryStudentId;
-    return this.examsService.findAllBacklogs(tenantId, filterStudentId);
+      : query?.studentId;
+    return this.examsService.findAllBacklogs(tenantId, { ...(query || {}), studentId: filterStudentId });
+  }
+
+  @Get('backlogs/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY')
+  @ApiOperation({ summary: 'Export filtered academic backlogs as XLSX or CSV' })
+  async exportBacklogs(
+    @CurrentTenant() tenant: Tenant,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.ensureTenant(tenant);
+    const rows = await this.examsService.exportBacklogs(tenantId, query);
+    return sendTabularExport(res, {
+      filename: 'exam_backlogs_export',
+      sheetName: 'Backlogs',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Roll Number', value: (b) => b.student?.rollNumber || '' },
+        { header: 'Student Name', value: (b) => b.student ? `${b.student.firstName} ${b.student.lastName || ''}`.trim() : '' },
+        { header: 'Program', value: (b) => b.student?.program?.name || '' },
+        { header: 'Batch', value: (b) => b.student?.cohort?.name || '' },
+        { header: 'Subject Code', value: (b) => b.subject?.code || '' },
+        { header: 'Subject Name', value: (b) => b.subject?.name || '' },
+        { header: 'Semester', value: (b) => b.semester },
+        { header: 'Attempt', value: (b) => b.attempt },
+        { header: 'Status', value: (b) => b.status },
+      ],
+    });
   }
 
   @Post('backlogs')
@@ -220,18 +341,56 @@ export class ExaminationsController {
   @ApiOperation({ summary: 'List student exam registration applications for Examinations desk' })
   async getApplications(
     @CurrentTenant() tenant: Tenant,
-    @Query('programId') programId?: string,
-    @Query('cohortId') cohortId?: string,
-    @Query('sectionId') sectionId?: string,
-    @Query('examId') examId?: string,
-    @Query('status') status?: string,
+    @Query() query: any,
   ) {
     const tenantId = this.ensureTenant(tenant);
-    return this.examsService.getApplications(tenantId, { programId, cohortId, sectionId, examId, status });
+    return this.examsService.getApplications(tenantId, query);
+  }
+
+  @Get('applications/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Export exam registration applications as XLSX or CSV' })
+  async exportApplications(
+    @CurrentTenant() tenant: Tenant,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.ensureTenant(tenant);
+    const rows = await this.examsService.exportApplications(tenantId, query);
+    return sendTabularExport(res, {
+      filename: 'exam_applications_export',
+      sheetName: 'Exam Applications',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Roll Number', value: (r) => r.student?.rollNumber || '' },
+        { header: 'Student Name', value: (r) => `${r.student?.firstName || ''} ${r.student?.lastName || ''}`.trim() },
+        { header: 'Program', value: (r) => r.student?.program?.name || '' },
+        { header: 'Batch', value: (r) => r.student?.cohort?.name || '' },
+        { header: 'Section', value: (r) => r.student?.section?.name || '' },
+        { header: 'Hall Ticket No', value: (r) => r.hallTicketNumber || '' },
+        { header: 'Status', value: (r) => r.status },
+        { header: 'Applied At', value: (r) => r.createdAt },
+      ],
+    });
+  }
+
+  @Post('applications')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Register a student exam candidature' })
+  async createApplication(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    return this.examsService.createApplication(this.ensureTenant(tenant), user, dto);
+  }
+
+  @Patch('applications/:id/fee')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Toggle or update exam application fee clearance' })
+  async toggleApplicationFee(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
+    return this.examsService.toggleApplicationFee(this.ensureTenant(tenant), id, dto);
   }
 
   @Patch('applications/:id/decide')
-  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
   @ApiOperation({ summary: 'Approve or reject a student exam application (issues hall ticket number on approval)' })
   async decideApplication(
     @CurrentTenant() tenant: Tenant,
@@ -246,8 +405,8 @@ export class ExaminationsController {
   @Get('invigilation')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
   @ApiOperation({ summary: 'List examination invigilation duties' })
-  async getInvigilation(@CurrentTenant() tenant: Tenant) {
-    return this.examsService.getInvigilationDuties(this.ensureTenant(tenant));
+  async getInvigilation(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    return this.examsService.getInvigilationDuties(this.ensureTenant(tenant), user);
   }
 
   @Post('invigilation')

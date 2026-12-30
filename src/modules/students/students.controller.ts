@@ -1,5 +1,9 @@
-import { Controller, UnauthorizedException, Get, Post, Put, Patch, Delete, Body, Param, Query, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Controller, UnauthorizedException, Get, Post, Put, Patch, Delete, Body, Param, Query, NotFoundException, ForbiddenException, Res } from '@nestjs/common';
+import { AccessService } from '../../common/access/access.service';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
+import { sendTabularExport } from '../../common/helpers/export.helper';
+import { maskPii } from '../dpdp/dpdp.service';
 import { StudentsService } from './students.service';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -14,6 +18,7 @@ export class StudentsController {
   constructor(
     private readonly studentsService: StudentsService,
     private readonly prisma: PrismaService,
+    private readonly accessService: AccessService,
   ) { }
 
   private getTenantId(tenant?: Tenant, user?: any): string {
@@ -76,6 +81,30 @@ export class StudentsController {
     return this.studentsService.getSelfServiceSummary(tenantId, effectiveStudentId);
   }
 
+  @Get('apaar-status')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Batch-wise APAAR / ABC ID coverage and missing student list' })
+  async getApaarStatus(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('cohortId') cohortId?: string,
+    @Query('search') search?: string,
+  ) {
+    return this.studentsService.getApaarStatusReport(this.getTenantId(tenant, user), { cohortId, search });
+  }
+
+  @Get('apaar-status/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Export students missing APAAR / ABC ID as Excel/CSV' })
+  async exportApaarMissing(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    return this.studentsService.exportApaarMissing(this.getTenantId(tenant, user), query, res);
+  }
+
   @Get('promotion-preview')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
   @ApiOperation({ summary: 'Preview semester promotion eligibility, attendance, condonations and backlogs' })
@@ -116,6 +145,7 @@ export class StudentsController {
     @Query('cohortId') cohortId?: string,
     @Query('sectionId') sectionId?: string,
     @Query('status') status?: string,
+    @Query() query?: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
     const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
@@ -127,11 +157,25 @@ export class StudentsController {
       throw new ForbiddenException('This register belongs to the student services desk.');
     }
     return this.studentsService.getCertificateRequests(tenantId, studentId, {
+      ...(query || {}),
       programId,
       cohortId,
       sectionId,
       status,
     });
+  }
+
+  @Get('portal/certificate-requests/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Export student official certificate requests as Excel/CSV' })
+  async exportCertificateRequests(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.studentsService.exportCertificateRequests(tenantId, query, res);
   }
 
   @Post('portal/certificate-requests')
@@ -333,7 +377,65 @@ export class StudentsController {
     @Query() query: any,
   ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.studentsService.findAll(tenantId, query, user);
+    const res: any = await this.studentsService.findAll(tenantId, query, user);
+    const hasPii = String(user?.role || '').toUpperCase() === 'SUPER_ADMIN' || (Array.isArray(user?.permissions) && user.permissions.includes('pii_view'));
+    if (hasPii) return res;
+    const maskRow = (r: any) => (r && r.aadharNumber ? { ...r, aadharNumber: maskPii(r.aadharNumber) } : r);
+    if (Array.isArray(res)) return res.map(maskRow);
+    if (res && Array.isArray(res.items)) return { ...res, items: res.items.map(maskRow) };
+    return res;
+  }
+
+  @Get('lookup')
+  @Roles('CAMPUS_ADMIN', 'FACULTY', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Lightweight student typeahead lookup (max 100 rows)' })
+  async lookupStudents(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    // S13: parent contact fields only for the Add Parent screen, and only for users who manage students.
+    let withParent = false;
+    if (String(query?.withParent || '') === 'true') {
+      const role = String(user?.baseRole || user?.role || '').toUpperCase();
+      const userId = user?.id || user?.userId || user?.sub;
+      withParent = role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin)
+        || (userId ? await this.accessService.hasAnyPermission(tenantId, userId, ['stu_manage']) : false);
+    }
+    return this.studentsService.lookup(tenantId, query, user, withParent);
+  }
+
+  @Get('export')
+  @Roles('CAMPUS_ADMIN', 'FACULTY', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Export filtered student directory as XLSX or CSV (max 50,000 rows)' })
+  async exportStudents(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    const rows = await this.studentsService.exportList(tenantId, query, user);
+    return sendTabularExport(res, {
+      filename: 'students_export',
+      sheetName: 'Students',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Roll Number', value: (s) => s.rollNumber },
+        { header: 'University Reg No', value: (s) => s.universityRegNo || '' },
+        { header: 'First Name', value: (s) => s.firstName },
+        { header: 'Last Name', value: (s) => s.lastName || '' },
+        { header: 'Email', value: (s) => s.email || '' },
+        { header: 'Phone', value: (s) => s.phone || '' },
+        { header: 'Program', value: (s) => s.program?.name || '' },
+        { header: 'Batch', value: (s) => s.cohort?.name || '' },
+        { header: 'Section', value: (s) => s.section?.name || '' },
+        { header: 'Semester', value: (s) => s.currentSemester ?? '' },
+        { header: 'Status', value: (s) => s.status },
+      ],
+    });
   }
 
   @Post()
@@ -355,8 +457,21 @@ export class StudentsController {
     @CurrentTenant() tenant: Tenant,
     @CurrentUser() user: any,
     @Query('studentId') studentId?: string,
+    @Query() query?: any,
   ) {
-    return this.studentsService.listParents(this.getTenantId(tenant, user), studentId, user);
+    return this.studentsService.listParents(this.getTenantId(tenant, user), studentId, user, query);
+  }
+
+  @Get('parents/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'FACULTY')
+  @ApiOperation({ summary: 'Export registered parent/guardian accounts as Excel/CSV' })
+  async exportParents(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    return this.studentsService.exportParents(this.getTenantId(tenant, user), user, query, res);
   }
 
   @Get(':id/parents')
@@ -404,6 +519,18 @@ export class StudentsController {
     return this.studentsService.resetParentPassword(this.getTenantId(tenant, user), parentId);
   }
 
+  @Get('roll-number-available')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Check if a roll number is available within the institution' })
+  async rollNumberAvailable(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query('value') value: string,
+    @Query('exceptId') exceptId?: string,
+  ) {
+    return this.studentsService.checkRollNumberAvailable(this.getTenantId(tenant, user), value, exceptId);
+  }
+
   @Get(':id')
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF', 'STUDENT', 'PARENT')
   @ApiOperation({ summary: 'Get full 360-degree student profile' })
@@ -421,7 +548,35 @@ export class StudentsController {
       // Throws unless this student is linked to the parent account.
       await this.resolveStudentId(tenantId, user, id);
     }
-    return this.studentsService.findById(tenantId, id);
+    const student: any = await this.studentsService.findById(tenantId, id);
+    const hasPii =
+      role === 'SUPER_ADMIN' ||
+      role === 'STUDENT' ||
+      (Array.isArray(user?.permissions) && user.permissions.includes('pii_view'));
+    if (!hasPii && student) {
+      if (student.aadharNumber) student.aadharNumber = maskPii(student.aadharNumber);
+      if (student.aadhar_number) student.aadhar_number = maskPii(student.aadhar_number);
+    }
+    return student;
+  }
+
+  @Get(':id/attendance')
+  @Roles('CAMPUS_ADMIN', 'FACULTY', 'SUPER_ADMIN', 'STAFF', 'STUDENT', 'PARENT')
+  @ApiOperation({ summary: 'Get student subject-wise attendance, date-wise history, and condonation status' })
+  async getStudentAttendanceDetails(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+  ) {
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const tenantId = this.getTenantId(tenant, user);
+    if (role === 'STUDENT' && user?.studentId !== id) {
+      throw new ForbiddenException('Access denied: students may only view their own attendance.');
+    }
+    if (role === 'PARENT') {
+      await this.resolveStudentId(tenantId, user, id);
+    }
+    return this.studentsService.getStudentAttendanceDetails(tenantId, id, user);
   }
 
   @Put(':id')

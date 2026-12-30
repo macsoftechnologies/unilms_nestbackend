@@ -20,6 +20,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
     let message: string | string[] = 'Internal server error';
     let error = 'Internal Server Error';
+    let details: Record<string, any> | undefined;
 
     if (exception instanceof HttpException) {
       status = exception.getStatus();
@@ -31,6 +32,10 @@ export class HttpExceptionFilter implements ExceptionFilter {
         const resObj = res as Record<string, any>;
         message = resObj.message || exception.message;
         error = resObj.error || error;
+        // D3: extra fields a service adds on purpose (e.g. which documents are missing) reach the screen.
+        if (resObj.missingDocuments !== undefined || resObj.canOverride !== undefined) {
+          details = { missingDocuments: resObj.missingDocuments, canOverride: resObj.canOverride };
+        }
       }
     } else if (exception instanceof Error) {
       const known = mapDatabaseError(exception);
@@ -53,6 +58,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       statusCode: status,
       message: formattedMessage,
       error,
+      ...(details ? { details } : {}),
       timestamp: new Date().toISOString(),
       path: request.url,
     });
@@ -69,6 +75,7 @@ function mapDatabaseError(e: Error): { status: number; message: string; error: s
   }
   if (code === 'P2025') return { status: HttpStatus.NOT_FOUND, message: 'The record was not found.', error: 'Not Found' };
   if (code === 'P2002') return { status: HttpStatus.CONFLICT, message: 'A record with these details already exists.', error: 'Conflict' };
+  if (code === 'P2000') return { status: HttpStatus.BAD_REQUEST, message: 'One of the values is too long for its field.', error: 'Bad Request' }; // M6
   if (code === 'P2003') return { status: HttpStatus.BAD_REQUEST, message: 'A linked record does not exist or is still in use.', error: 'Bad Request' };
   return null;
 }

@@ -90,6 +90,42 @@ export class AcademicsController {
     return this.academicsService.updateProgram(tenantId, id, dto);
   }
 
+  @Get('setup-status')
+  @ApiOperation({ summary: 'College setup checklist (what is set up and what is missing)' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  async getSetupStatus(@CurrentTenant() tenant: Tenant) {
+    return this.academicsService.getSetupStatus(this.getTenantId(tenant));
+  }
+
+  @Get('rollover')
+  @ApiOperation({ summary: 'Year-end rollover checklist' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  async getRollover(@CurrentTenant() tenant: Tenant, @Query('from') from: string, @Query('to') to: string) {
+    return this.academicsService.getRolloverStatus(this.getTenantId(tenant), from, to);
+  }
+
+  @Post('rollover/copy-fees')
+  @ApiOperation({ summary: 'Copy last intake fee structures to the new intake batch' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  async rolloverCopyFees(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
+    return this.academicsService.rolloverCopyFees(this.getTenantId(tenant), dto);
+  }
+
+  @Post('rollover/activate')
+  @ApiOperation({ summary: 'Make the new academic year active and default' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  async rolloverActivate(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
+    return this.academicsService.rolloverActivate(this.getTenantId(tenant), String(dto?.to || ''));
+  }
+
+  @Put('programs/:id/intakes')
+  @ApiOperation({ summary: 'Save sanctioned intake per academic year' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  async saveProgramIntakes(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant);
+    return this.academicsService.saveProgramIntakes(tenantId, id, dto);
+  }
+
   @Delete('programs/:id')
   @ApiOperation({ summary: 'Delete academic program' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
@@ -178,6 +214,14 @@ export class AcademicsController {
     return this.academicsService.createCohort(tenantId, dto);
   }
 
+  @Post('cohorts/clone-from-previous')
+  @ApiOperation({ summary: 'Create a batch from a previous batch (sections, fees, allocations, timetable draft)' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  async cloneCohortFromPrevious(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant);
+    return this.academicsService.cloneCohortFromPrevious(tenantId, dto, user);
+  }
+
   @Put('cohorts/:id')
   @ApiOperation({ summary: 'Update cohort' })
   @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
@@ -224,6 +268,38 @@ export class AcademicsController {
   async deleteSection(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
     const tenantId = this.getTenantId(tenant);
     return this.academicsService.deleteSection(tenantId, id);
+  }
+
+  @Get('sections/:id/class-teacher')
+  @ApiOperation({ summary: 'Get active class teacher for a section' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'FACULTY', 'STAFF')
+  async getSectionClassTeacher(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
+    return this.academicsService.getSectionClassTeacher(this.getTenantId(tenant), id);
+  }
+
+  @Put('sections/:id/class-teacher')
+  @ApiOperation({ summary: 'Assign or replace class teacher for a section (409 on conflict unless replace=true)' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  async setSectionClassTeacher(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { staffId: string; replace?: boolean },
+  ) {
+    return this.academicsService.setSectionClassTeacher(
+      this.getTenantId(tenant, user),
+      id,
+      dto?.staffId,
+      Boolean(dto?.replace),
+      user?.email || user?.name,
+    );
+  }
+
+  @Delete('sections/:id/class-teacher')
+  @ApiOperation({ summary: 'Remove active class teacher from a section' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  async removeSectionClassTeacher(@CurrentTenant() tenant: Tenant, @Param('id') id: string) {
+    return this.academicsService.removeSectionClassTeacher(this.getTenantId(tenant), id);
   }
 
   // --- SUBJECTS ---
@@ -309,6 +385,14 @@ export class AcademicsController {
   async createRegulation(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
     const tenantId = this.getTenantId(tenant);
     return this.academicsService.createRegulation(tenantId, dto);
+  }
+
+  @Post('regulations/:id/clone')
+  @ApiOperation({ summary: 'New regulation copied from an existing one (rules, subjects, COs, CO-PO mapping)' })
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  async cloneRegulation(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
+    const tenantId = this.getTenantId(tenant);
+    return this.academicsService.cloneRegulation(tenantId, id, dto);
   }
 
   @Put('regulations/:id')

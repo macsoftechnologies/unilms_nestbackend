@@ -1,3 +1,4 @@
+import { checkEmail, checkPhone, optionalText, requireText, requireTextIfPresent } from '../../common/helpers/input-validation.helper';
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import * as bcrypt from 'bcryptjs';
@@ -6,6 +7,8 @@ import { Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
 import { AccessService, defaultGroupForDesignation } from '../../common/access/access.service';
 import { assertPasswordStrength } from '../auth/auth.service';
+import { isPagedRequest, parsePaging, pagedResult } from '../../common/helpers/paging.helper';
+import { sendTabularExport, formatDateDDMMYYYY, parseImportDateDDMMYYYY, EXPORT_ROW_CAP } from '../../common/helpers/export.helper';
 
 @Injectable()
 export class StaffService {
@@ -25,16 +28,16 @@ export class StaffService {
     return trimmed;
   }
 
-  async findAll(tenantId: string, query?: { search?: string; departmentId?: string; staffType?: string; status?: string }) {
+  private buildStaffWhere(tenantId: string, query?: { search?: string; departmentId?: string; staffType?: string; status?: string }) {
     const where: any = { tenantId };
 
-    if (query?.departmentId && query.departmentId !== 'ALL') {
+    if (query?.departmentId && query.departmentId !== 'ALL' && query.departmentId !== 'All') {
       where.departmentId = query.departmentId;
     }
-    if (query?.staffType && query.staffType !== 'ALL') {
-      where.staffType = query.staffType;
+    if (query?.staffType && query.staffType !== 'ALL' && query.staffType !== 'All') {
+      where.staffType = { equals: query.staffType, mode: 'insensitive' };
     }
-    if (query?.status && query.status !== 'ALL') {
+    if (query?.status && query.status !== 'ALL' && query.status !== 'All') {
       where.status = { equals: query.status, mode: 'insensitive' };
     }
 
@@ -48,13 +51,94 @@ export class StaffService {
         { designation: { contains: query.search, mode: 'insensitive' } },
       ];
     }
+    return where;
+  }
 
-    return this.prisma.staffProfile.findMany({
+  async findAll(tenantId: string, query?: any) {
+    const where = this.buildStaffWhere(tenantId, query);
+
+    if (!isPagedRequest(query)) {
+      return this.prisma.staffProfile.findMany({
+        where,
+        orderBy: { employeeCode: 'asc' },
+        include: {
+          department: { select: { id: true, name: true, code: true } },
+        },
+      });
+    }
+
+    const { page, pageSize, skip, take, orderBy } = parsePaging(
+      query,
+      ['employeeCode', 'firstName', 'createdAt', 'joiningDate', 'status'],
+      'employeeCode:asc',
+    );
+
+    const [items, total] = await Promise.all([
+      this.prisma.staffProfile.findMany({
+        where,
+        orderBy,
+        skip,
+        take,
+        include: {
+          department: { select: { id: true, name: true, code: true } },
+        },
+      }),
+      this.prisma.staffProfile.count({ where }),
+    ]);
+
+    let counts: Record<string, number> | undefined;
+    if (String(query?.withCounts) === 'true' || String(query?.withCounts) === '1') {
+      const baseWhere = this.buildStaffWhere(tenantId, {
+        search: query?.search,
+        departmentId: query?.departmentId,
+        staffType: query?.staffType,
+      });
+      const grouped = await this.prisma.staffProfile.groupBy({
+        by: ['status'],
+        where: baseWhere,
+        _count: { _all: true },
+      });
+      counts = { all: 0, ACTIVE: 0, INACTIVE: 0 };
+      for (const g of grouped) {
+        const key = String(g.status || 'ACTIVE').toUpperCase();
+        counts.all += g._count._all;
+        counts[key] = (counts[key] || 0) + g._count._all;
+      }
+    }
+
+    return pagedResult(items, total, page, pageSize, { counts });
+  }
+
+  async exportStaff(tenantId: string, query: any, res: any, stripSensitive = false) {
+    const where = this.buildStaffWhere(tenantId, query);
+    const rows = await this.prisma.staffProfile.findMany({
       where,
       orderBy: { employeeCode: 'asc' },
-      include: {
-        department: { select: { id: true, name: true, code: true } },
-      },
+      include: { department: { select: { name: true, code: true } } },
+      take: EXPORT_ROW_CAP + 1,
+    });
+
+    const columns: any[] = [
+      { header: 'Employee Code', value: (s: any) => s.employeeCode || '' },
+      { header: 'Name', value: (s: any) => `${s.firstName || ''} ${s.lastName || ''}`.trim() },
+      { header: 'Email', value: (s: any) => s.email || '' },
+      { header: 'Phone', value: (s: any) => s.phone || '' },
+      { header: 'Department', value: (s: any) => s.department?.name || '' },
+      { header: 'Staff Type', value: (s: any) => s.staffType || '' },
+      { header: 'Designation', value: (s: any) => s.designation || '' },
+      { header: 'Joining Date', value: (s: any) => formatDateDDMMYYYY(s.joiningDate) },
+      { header: 'Status', value: (s: any) => s.status || 'Active' },
+    ];
+    if (!stripSensitive) {
+      columns.push({ header: 'Base Salary', value: (s: any) => (s.basicSalary != null ? Number(s.basicSalary) : '') });
+    }
+
+    return sendTabularExport(res, {
+      format: query?.format === 'csv' ? 'csv' : 'xlsx',
+      filename: 'staff-directory',
+      sheetName: 'Staff Directory',
+      columns,
+      rows,
     });
   }
 
@@ -124,6 +208,12 @@ export class StaffService {
     if (!employeeCode || !firstName || !email) {
       throw new BadRequestException('Employee code, first name, and email are required.');
     }
+    // M6: length, email and phone checks on the server.
+    requireText(employeeCode, 'Employee code', 50);
+    requireText(firstName, 'First name', 100);
+    optionalText(lastName, 'Last name', 100);
+    checkEmail(email, 'Official email', true);
+    checkPhone(dto.phone, 'Phone number');
     if (dto.createAuthAccount && dto.password) {
       assertPasswordStrength(dto.password);
     }
@@ -241,12 +331,15 @@ export class StaffService {
         phone: normalizedPhone,
         designation,
         staffType: dto.staffType || dto.staff_type || 'Teaching',
+        employmentType: String(dto.employmentType ?? dto.employment_type ?? '').trim() || null,
         joiningDate: dto.joiningDate || dto.joining_date ? new Date(dto.joiningDate || dto.joining_date) : null,
         qualification: dto.qualification || null,
         specialization: dto.specialization || null,
         photoUrl: dto.photoUrl || dto.photo_url || null,
         experienceYears: dto.experienceYears ? parseInt(dto.experienceYears, 10) : 0,
         panNumber: dto.panNumber || dto.pan_number || null,
+        uan: dto.uan || null,
+        esiNumber: dto.esiNumber || dto.esi_no || null,
         bankAccount: dto.bankAccount || dto.bank_account || null,
         bankIfsc: dto.bankIfsc || dto.bank_ifsc || null,
         basicSalary: dto.basicSalary || dto.basic_salary ? parseFloat(dto.basicSalary || dto.basic_salary) : 45000,
@@ -404,8 +497,26 @@ export class StaffService {
       const designation = (item.designation || item.role || item['designation / role'] || 'Staff Member').toString().trim();
       const staffType = (item.staffType || item.staff_type || item['staff type'] || (designation.toLowerCase().includes('prof') || designation.toLowerCase().includes('faculty') || designation.toLowerCase().includes('lectur') ? 'Teaching' : 'Non-Teaching')).toString().trim();
       const rawDept = (item.department || item.department_name || item['department'] || '').toString().trim();
-      const basicSalary = parseFloat(item.basicSalary || item.basic_salary || item['basic salary'] || item.salary || 45000);
-      const joiningDate = item.joiningDate || item.joining_date || item['joining date'] || new Date().toISOString().split('T')[0];
+      const rawSalary = item.basicSalary ?? item.basic_salary ?? item['basic salary'] ?? item.salary;
+      const basicSalary = rawSalary !== undefined && rawSalary !== null && String(rawSalary).trim() !== ''
+        ? (parseFloat(rawSalary) || 0)
+        : 0;
+      const rawJoiningDate = item.joiningDate ?? item.joining_date ?? item['joining date'];
+      let joiningDate: string | null = null;
+      try {
+        joiningDate = parseImportDateDDMMYYYY(rawJoiningDate, rowNum, 'Joining Date') || null;
+      } catch (dateErr: any) {
+        errors.push({
+          row: rowNum,
+          code: employeeCode || 'N/A',
+          email: email || 'N/A',
+          reason: dateErr.message,
+        });
+        continue;
+      }
+      const panNumber = (item.panNumber || item.pan || '').toString().trim() || null;
+      const bankAccount = (item.bankAccount || item.bank_account || '').toString().trim() || null;
+      const bankIfsc = (item.bankIfsc || item.ifsc || '').toString().trim() || null;
 
       if (!employeeCode || !firstName || !email) {
         errors.push({
@@ -492,6 +603,11 @@ export class StaffService {
           departmentName: rawDept,
           basicSalary,
           joiningDate,
+          panNumber,
+          uan: item.uan || null,
+          esiNumber: item.esiNumber || item.esi_no || null,
+          bankAccount,
+          bankIfsc,
           _bulkImport: true,
         });
         results.push(created);
@@ -535,6 +651,12 @@ export class StaffService {
       throw new NotFoundException(`Staff member #${id} not found.`);
     }
 
+    // M6: same checks as create, for the fields being changed.
+    requireTextIfPresent(dto.firstName ?? dto.first_name, 'First name', 100);
+    if ((dto.lastName ?? dto.last_name) !== undefined) optionalText(dto.lastName ?? dto.last_name, 'Last name', 100);
+    if (dto.email !== undefined) checkEmail(dto.email, 'Official email', true);
+    if (dto.phone !== undefined) checkPhone(dto.phone, 'Phone number');
+
     if (dto.email && dto.email.toLowerCase() !== existing.email.toLowerCase()) {
       const emailConflict = await this.prisma.staffProfile.findFirst({
         where: {
@@ -563,6 +685,9 @@ export class StaffService {
         departmentId: nextDepartmentId,
         designation: dto.designation ?? existing.designation,
         staffType: dto.staffType ?? dto.staff_type ?? existing.staffType,
+        employmentType: dto.employmentType !== undefined || dto.employment_type !== undefined
+          ? (String(dto.employmentType ?? dto.employment_type ?? '').trim() || null)
+          : (existing as any).employmentType,
         joiningDate: dto.joiningDate !== undefined ? (dto.joiningDate ? new Date(dto.joiningDate) : null) : existing.joiningDate,
         qualification: dto.qualification ?? existing.qualification,
         specialization: dto.specialization !== undefined ? (dto.specialization || null) : (existing as any).specialization,
@@ -599,7 +724,7 @@ export class StaffService {
       recordLabel: `Staff: ${updated.firstName} ${updated.lastName || ''} (${updated.employeeCode})`.trim(),
       before: existing,
       after: updated,
-      fields: ['firstName', 'lastName', 'email', 'phone', 'departmentId', 'designation', 'staffType', 'basicSalary', 'status'],
+      fields: ['firstName', 'lastName', 'email', 'phone', 'departmentId', 'designation', 'staffType', 'employmentType', 'basicSalary', 'status'],
     });
     return updated;
   }

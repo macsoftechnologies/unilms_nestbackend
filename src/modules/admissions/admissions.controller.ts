@@ -1,6 +1,9 @@
-import { Controller, Get, Post, Patch, Delete, Body, Param, Query, UnauthorizedException } from '@nestjs/common';
+import { Controller, Get, Post, Put, Patch, Delete, Body, Param, Query, UnauthorizedException, Res } from '@nestjs/common';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
+import { sendTabularExport } from '../../common/helpers/export.helper';
 import { AdmissionsService } from './admissions.service';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { Tenant } from '@prisma/client';
@@ -32,6 +35,28 @@ export class AdmissionsController {
     return this.admissionsService.findAllLeads(this.ensureTenant(tenant), query);
   }
 
+  @Get('leads/export')
+  @ApiOperation({ summary: 'Export filtered admissions leads as XLSX or CSV' })
+  async exportLeads(@CurrentTenant() tenant: Tenant, @Query() query: any, @Res() res: Response) {
+    const rows = await this.admissionsService.exportLeads(this.ensureTenant(tenant), query);
+    return sendTabularExport(res, {
+      filename: 'admissions_leads_export',
+      sheetName: 'Leads',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Full Name', value: (l) => l.fullName },
+        { header: 'Phone', value: (l) => l.phone },
+        { header: 'Email', value: (l) => l.email || '' },
+        { header: 'City', value: (l) => l.city || '' },
+        { header: 'Program', value: (l) => l.program?.name || l.programName || '' },
+        { header: 'Source', value: (l) => l.source || '' },
+        { header: 'Status', value: (l) => l.status },
+        { header: 'Created', value: (l) => l.createdAt },
+      ],
+    });
+  }
+
   @Post('leads')
   @ApiOperation({ summary: 'Create new admissions lead' })
   async createLead(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
@@ -40,8 +65,9 @@ export class AdmissionsController {
 
   @Patch('leads/:id')
   @ApiOperation({ summary: 'Update admissions lead details or status' })
-  async updateLead(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
-    return this.admissionsService.updateLead(this.ensureTenant(tenant), id, dto);
+  async updateLead(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any, @CurrentUser() user: any) {
+    // F06-02: the stage history records who moved the lead.
+    return this.admissionsService.updateLead(this.ensureTenant(tenant), id, { ...dto, changedBy: user?.name || user?.email || undefined });
   }
 
   @Post('leads/:id/convert')
@@ -63,6 +89,31 @@ export class AdmissionsController {
     return this.admissionsService.findAllApplications(this.ensureTenant(tenant), query);
   }
 
+  @Get('applications/export')
+  @ApiOperation({ summary: 'Export filtered admission applications as XLSX or CSV' })
+  async exportApplications(@CurrentTenant() tenant: Tenant, @Query() query: any, @Res() res: Response) {
+    const rows = await this.admissionsService.exportApplications(this.ensureTenant(tenant), query);
+    return sendTabularExport(res, {
+      filename: 'admissions_applications_export',
+      sheetName: 'Applications',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Application No', value: (a) => a.applicationNumber },
+        { header: 'Applicant Name', value: (a) => a.fullName },
+        { header: 'Phone', value: (a) => a.phone },
+        { header: 'Email', value: (a) => a.email || '' },
+        { header: 'Program', value: (a) => a.program?.name || a.programName || '' },
+        { header: 'Regulation', value: (a) => a.regulation?.code || '' },
+        { header: 'Admission Type', value: (a) => a.admissionType || 'REGULAR' },
+        { header: 'Entry Semester', value: (a) => a.entrySemester || 1 },
+        { header: 'Offer Fee', value: (a) => (a.offerFee != null ? Number(a.offerFee) : '') },
+        { header: 'Status', value: (a) => a.status },
+        { header: 'Created', value: (a) => a.createdAt },
+      ],
+    });
+  }
+
   @Post('applications')
   @ApiOperation({ summary: 'Submit new student application' })
   async createApplication(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
@@ -73,10 +124,29 @@ export class AdmissionsController {
   @ApiOperation({ summary: 'Update application review status' })
   async updateApplicationStatus(
     @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
     @Param('id') id: string,
     @Body('status') status: string,
+    @Body('overrideMissingDocuments') overrideMissingDocuments?: boolean,
+    @Body('overrideReason') overrideReason?: string,
   ) {
-    return this.admissionsService.updateApplicationStatus(this.ensureTenant(tenant), id, status);
+    return this.admissionsService.updateApplicationStatus(this.ensureTenant(tenant), id, status, user, {
+      overrideMissingDocuments: overrideMissingDocuments === true || String(overrideMissingDocuments) === 'true',
+      overrideReason,
+    });
+  }
+
+  // D3: which documents must be in before an application can be approved.
+  @Get('settings/mandatory-documents')
+  @ApiOperation({ summary: 'Mandatory admission documents for approval' })
+  async getMandatoryDocuments(@CurrentTenant() tenant: Tenant) {
+    return this.admissionsService.getMandatoryDocuments(this.ensureTenant(tenant));
+  }
+
+  @Put('settings/mandatory-documents')
+  @ApiOperation({ summary: 'Set the mandatory admission documents' })
+  async setMandatoryDocuments(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body('documentTypes') documentTypes: any) {
+    return this.admissionsService.setMandatoryDocuments(this.ensureTenant(tenant), documentTypes, user);
   }
 
   @Patch('applications/:id')
@@ -138,8 +208,11 @@ export class AdmissionsController {
     @CurrentTenant() tenant: Tenant,
     @Param('id') id: string,
     @Body() dto: any,
+    @CurrentUser() user: any,
   ) {
-    return this.admissionsService.updateDocumentVerification(this.ensureTenant(tenant), id, dto);
+    // F06-04: record the signed-in user as the verifier, not a fixed label.
+    const verifiedBy = user?.name || user?.email || dto?.verifiedBy;
+    return this.admissionsService.updateDocumentVerification(this.ensureTenant(tenant), id, { ...dto, verifiedBy });
   }
 
   // --- QUOTAS & CATEGORIES ---
@@ -207,6 +280,29 @@ export class AdmissionsController {
     return this.admissionsService.getPayments(this.ensureTenant(tenant), query);
   }
 
+  @Get('payments/export')
+  @ApiOperation({ summary: 'Export filtered admission payments as XLSX or CSV' })
+  async exportPayments(@CurrentTenant() tenant: Tenant, @Query() query: any, @Res() res: Response) {
+    const rows = await this.admissionsService.exportPayments(this.ensureTenant(tenant), query);
+    return sendTabularExport(res, {
+      filename: 'admissions_payments_export',
+      sheetName: 'Payments',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Receipt No', value: (p) => p.receiptNumber },
+        { header: 'Application No', value: (p) => p.application?.applicationNumber || 'DIRECT' },
+        { header: 'Applicant Name', value: (p) => p.applicantName },
+        { header: 'Program', value: (p) => p.application?.program?.name || p.application?.programName || '' },
+        { header: 'Amount', value: (p) => Number(p.amount || 0) },
+        { header: 'Mode', value: (p) => p.paymentMode },
+        { header: 'Reference', value: (p) => p.gatewayReference || '' },
+        { header: 'Status', value: (p) => p.status },
+        { header: 'Paid At', value: (p) => p.createdAt },
+      ],
+    });
+  }
+
   @Post('payments')
   @ApiOperation({ summary: 'Record admission seat booking or application payment' })
   async createPayment(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
@@ -225,6 +321,20 @@ export class AdmissionsController {
   @ApiOperation({ summary: 'List detained or barred students' })
   async getDetainedStudents(@CurrentTenant() tenant: Tenant) {
     return this.admissionsService.getDetainedStudents(this.ensureTenant(tenant));
+  }
+
+  @Post('detained')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Record or update a detained student with reason' })
+  async saveDetainedStudent(@CurrentTenant() tenant: Tenant, @Body() dto: any) {
+    return this.admissionsService.saveDetainedStudent(this.ensureTenant(tenant), dto);
+  }
+
+  @Patch('detained/:id')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Update detained student record' })
+  async updateDetainedStudent(@CurrentTenant() tenant: Tenant, @Param('id') id: string, @Body() dto: any) {
+    return this.admissionsService.saveDetainedStudent(this.ensureTenant(tenant), { ...dto, studentId: dto?.studentId || id });
   }
 
   @Post('detained/:id/readmit')

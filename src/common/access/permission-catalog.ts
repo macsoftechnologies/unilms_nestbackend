@@ -60,12 +60,18 @@ export const PERMISSION_CATALOG: PermissionModule[] = [
       { id: 'acad_structure', label: 'Manage academic years, semesters, departments, programs, batches and sections' },
       { id: 'acad_syllabus', label: 'Manage regulations, subjects and lesson plans' },
       { id: 'acad_timetable', label: 'Build and publish class timetables' },
+      { id: 'timetable_publish', label: 'Publish and restore auto-generated timetables' },
       { id: 'acad_faculty', label: 'Allocate faculty to subjects' },
       { id: 'acad_attendance', label: 'Mark, edit and audit attendance' },
       { id: 'acad_obe', label: 'Set up OBE course outcomes and mappings' },
       { id: 'acad_attainment', label: 'View PO/CO attainment reports', readOnly: true },
       { id: 'acad_student_analysis', label: 'View student scorecards and at-risk lists', readOnly: true },
       { id: 'acad_risk_alerts', label: 'Raise early-warning and detention alerts' },
+      { id: 'research_manage', label: 'Verify faculty research, publications and IQAC records' },
+      { id: 'acad_teaching_methods', label: 'Manage the teaching methods list' },
+      { id: 'acad_teaching_report', label: 'View teaching method reports and the NAAC 2.3.1 export', readOnly: true },
+      { id: 'acad_projects', label: 'Manage student projects: cycles, teams, guides, panels and marks sheets' },
+      { id: 'acad_projects_view', label: 'View student projects, marks sheets and the NAAC project list', readOnly: true },
     ],
   },
   {
@@ -87,6 +93,7 @@ export const PERMISSION_CATALOG: PermissionModule[] = [
     permissions: [
       { id: 'exam_schedule', label: 'Configure exams, schedules and date sheets' },
       { id: 'exam_hallticket', label: 'Generate and release hall tickets' },
+      { id: 'exam_seating', label: 'Generate and publish exam seating plans' },
       { id: 'exam_marks_entry', label: 'Enter internal and external marks' },
       { id: 'exam_ratify', label: 'Ratify marks, publish results and view exam reports' },
       { id: 'exam_backlogs', label: 'Manage supplementary / backlog registrations' },
@@ -115,6 +122,7 @@ export const PERMISSION_CATALOG: PermissionModule[] = [
       { id: 'acc_heads', label: 'Manage account heads' },
       { id: 'acc_banks', label: 'Manage bank and cash accounts' },
       { id: 'acc_vouchers', label: 'Post income and expense vouchers' },
+      { id: 'acc_tally', label: 'Map ledgers and export Tally XML vouchers' },
     ],
   },
   {
@@ -126,7 +134,8 @@ export const PERMISSION_CATALOG: PermissionModule[] = [
       { id: 'hr_leaves', label: 'Review and approve staff leave' },
       { id: 'hr_payroll', label: 'Run payroll and generate payslips' },
       { id: 'hr_appraisals', label: 'Conduct staff appraisals' },
-      { id: 'hr_attendance', label: 'Audit staff attendance logs', readOnly: true },
+      { id: 'hr_attendance', label: 'View and manage staff attendance & muster' },
+      { id: 'hr_attendance_devices', label: 'Manage biometric attendance devices and API keys' },
     ],
   },
   {
@@ -182,6 +191,7 @@ export const PERMISSION_CATALOG: PermissionModule[] = [
       { id: 'place_drives', label: 'Schedule drives and manage applications' },
       { id: 'place_offers', label: 'Record offer letters and packages' },
       { id: 'place_internships', label: 'Manage internship postings and records' },
+      { id: 'place_internship_certify', label: 'Audit internships and issue or revoke certificates' },
     ],
   },
   {
@@ -224,6 +234,7 @@ export const PERMISSION_CATALOG: PermissionModule[] = [
       { id: 'mis_financial_reports', label: 'View fee revenue and recovery reports', readOnly: true },
       { id: 'mis_academic_reports', label: 'View pass rates and attainment reports', readOnly: true },
       { id: 'mis_compliance_naac', label: 'Generate NAAC, NIRF and AICTE reports', readOnly: true },
+      { id: 'iqac_manage', label: 'Manage NAAC, NBA and NIRF accreditation evidence and exports' },
     ],
   },
   {
@@ -235,6 +246,19 @@ export const PERMISSION_CATALOG: PermissionModule[] = [
       { id: 'sys_access_groups', label: 'Create and edit access groups' },
       { id: 'sys_college_details', label: 'Update the college profile, contact details and logo' },
       { id: 'sys_audit_logs', label: 'Inspect audit trails and login history', readOnly: true },
+      { id: 'pii_view', label: 'View unmasked Aadhaar, PAN and bank account numbers (audited)' },
+    ],
+  },
+  {
+    id: 'stores',
+    label: 'Stores, Purchase & Assets',
+    menu: 'stores',
+    permissions: [
+      { id: 'stores_view', label: 'View items, indents, stock balances and assets', readOnly: true },
+      { id: 'stores_manage', label: 'Manage items, vendors, stores, GRNs and stock issues' },
+      { id: 'stores_approve', label: 'Approve or reject department indents' },
+      { id: 'purchase_approve', label: 'Approve or cancel purchase orders' },
+      { id: 'assets_manage', label: 'Manage fixed assets, transfers, repairs and depreciation' },
     ],
   },
 ];

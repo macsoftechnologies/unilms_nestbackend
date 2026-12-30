@@ -10,7 +10,7 @@ import { getStudentCurrentSubjects } from '../../common/helpers/student-subjects
 import { LocalDiskStorageProvider, StorageProvider } from './storage.interface';
 import { validateUploadedFile } from './file-validation';
 
-const VALID_PURPOSES = new Set(['material', 'submission', 'document', 'certificate', 'resume', 'internship', 'leave']);
+const VALID_PURPOSES = new Set(['material', 'assignments', 'submission', 'document', 'certificate', 'resume', 'internship', 'leave', 'project']);
 
 @Injectable()
 export class FilesService {
@@ -34,7 +34,7 @@ export class FilesService {
     }
 
     const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
-    if (role === 'STUDENT' && !['submission', 'resume', 'internship', 'leave'].includes(purpose)) {
+    if (role === 'STUDENT' && !['submission', 'resume', 'internship', 'leave', 'project'].includes(purpose)) {
       throw new ForbiddenException('Students may only upload submission, resume, internship, or leave files.');
     }
     if (role === 'PARENT') {
@@ -141,6 +141,20 @@ export class FilesService {
     };
   }
 
+  private async getParentWardStudentIds(tenantId: string, user: any): Promise<string[]> {
+    const userId = user?.id || user?.userId || user?.sub;
+    const orClauses: any[] = [];
+    if (userId) orClauses.push({ userId });
+    if (user?.email) orClauses.push({ email: { equals: String(user.email), mode: 'insensitive' } });
+    if (user?.phone) orClauses.push({ phone: String(user.phone) });
+    if (orClauses.length === 0) return [];
+    const wards = await this.prisma.parentProfile.findMany({
+      where: { tenantId, OR: orClauses },
+      select: { studentId: true },
+    });
+    return Array.from(new Set(wards.map((w) => w.studentId).filter(Boolean)));
+  }
+
   private async assertCanDownload(tenantId: string, file: any, user: any) {
     const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
     const userId = user?.id || user?.userId || user?.sub;
@@ -176,6 +190,26 @@ export class FilesService {
           throw new ForbiddenException('You do not have access to this study material.');
         }
         return;
+      }
+      if (role === 'PARENT') {
+        const wardIds = await this.getParentWardStudentIds(tenantId, user);
+        const materials = await this.prisma.studyMaterial.findMany({
+          where: { tenantId, fileId: file.id },
+          select: { subjectId: true, cohortId: true, sectionId: true },
+        });
+        for (const studentId of wardIds) {
+          const { student, subjects } = await getStudentCurrentSubjects(this.prisma, tenantId, studentId);
+          if (!student) continue;
+          const allowedSubjectIds = new Set(subjects.map((s) => s.id));
+          const hasAccess = materials.some(
+            (m) =>
+              allowedSubjectIds.has(m.subjectId) &&
+              (!m.cohortId || m.cohortId === student.cohortId) &&
+              (!m.sectionId || m.sectionId === student.sectionId),
+          );
+          if (hasAccess) return;
+        }
+        throw new ForbiddenException('You do not have access to this study material.');
       }
       throw new ForbiddenException('Access denied to study material.');
     }
@@ -247,6 +281,19 @@ export class FilesService {
       throw new ForbiddenException(`Access denied to ${file.purpose} file.`);
     }
 
+    // Teaching methods Phase 3: project documents. Members of the project, staff and the uploader.
+    if (file.purpose === 'project') {
+      if (file.uploadedByUserId === userId || role === 'STAFF' || role === 'FACULTY') return;
+      if (role === 'STUDENT' && user?.studentId) {
+        const doc = await this.prisma.projectDocument.findFirst({
+          where: { tenantId, fileId: file.id, project: { members: { some: { studentId: user.studentId } } } },
+          select: { id: true },
+        });
+        if (doc) return;
+      }
+      throw new ForbiddenException('Only members of this project and staff can open this file.');
+    }
+
     if (file.purpose === 'certificate') {
       if (role === 'STUDENT') {
         const studentId = user?.studentId;
@@ -276,6 +323,63 @@ export class FilesService {
         select: { id: true },
       });
       if (cert) return;
+
+      const { student, subjects } = await getStudentCurrentSubjects(this.prisma, tenantId, user.studentId);
+      if (student && subjects.length > 0) {
+        const sectionOrCohortFilter: any[] = [];
+        if (student.sectionId) sectionOrCohortFilter.push({ sectionId: student.sectionId });
+        if (student.cohortId) sectionOrCohortFilter.push({ sectionId: null, cohortId: student.cohortId });
+        if (sectionOrCohortFilter.length > 0) {
+          const assignmentMatch = await this.prisma.continuousAssessment.findFirst({
+            where: {
+              tenantId,
+              kind: 'ASSIGNMENT',
+              status: 'ACTIVE',
+              attachmentFileId: file.id,
+              subjectId: { in: subjects.map((s) => s.id) },
+              OR: sectionOrCohortFilter,
+            },
+            select: { id: true },
+          });
+          if (assignmentMatch) return;
+        }
+      }
+    }
+    if (role === 'PARENT') {
+      const wardIds = await this.getParentWardStudentIds(tenantId, user);
+      for (const studentId of wardIds) {
+        const { student, subjects } = await getStudentCurrentSubjects(this.prisma, tenantId, studentId);
+        if (!student || subjects.length === 0) continue;
+        const subjectIds = subjects.map((s) => s.id);
+        const sectionOrCohortFilter: any[] = [];
+        if (student.sectionId) sectionOrCohortFilter.push({ sectionId: student.sectionId });
+        if (student.cohortId) sectionOrCohortFilter.push({ sectionId: null, cohortId: student.cohortId });
+        if (sectionOrCohortFilter.length === 0) continue;
+        const [asgnMatch, matMatch] = await Promise.all([
+          this.prisma.continuousAssessment.findFirst({
+            where: {
+              tenantId,
+              kind: 'ASSIGNMENT',
+              status: 'ACTIVE',
+              attachmentFileId: file.id,
+              subjectId: { in: subjectIds },
+              OR: sectionOrCohortFilter,
+            },
+            select: { id: true },
+          }),
+          this.prisma.studyMaterial.findFirst({
+            where: {
+              tenantId,
+              status: { equals: 'active', mode: 'insensitive' },
+              fileId: file.id,
+              subjectId: { in: subjectIds },
+              OR: sectionOrCohortFilter,
+            },
+            select: { id: true },
+          }),
+        ]);
+        if (asgnMatch || matMatch) return;
+      }
     }
     throw new ForbiddenException('Access denied to this file.');
   }

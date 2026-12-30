@@ -1,0 +1,14 @@
+ALTER TABLE "student_profiles"
+  ADD COLUMN IF NOT EXISTS "admissionCategory" VARCHAR(100),
+  ADD COLUMN IF NOT EXISTS "intakeType" VARCHAR(50),
+  ADD COLUMN IF NOT EXISTS "previousInstitute" VARCHAR(255),
+  ADD COLUMN IF NOT EXISTS "previousQualifyingExam" VARCHAR(255),
+  ADD COLUMN IF NOT EXISTS "previousMarksPercentage" VARCHAR(50),
+  ADD COLUMN IF NOT EXISTS "transferOrderRef" VARCHAR(100),
+  ADD COLUMN IF NOT EXISTS "detentionCategory" VARCHAR(100),
+  ADD COLUMN IF NOT EXISTS "detentionReason" TEXT,
+  ADD COLUMN IF NOT EXISTS "detainedAt" TIMESTAMP(3);
+
+ALTER TABLE "subjects"
+  ADD COLUMN IF NOT EXISTS "internalMaxMarks" INTEGER,
+  ADD COLUMN IF NOT EXISTS "externalMaxMarks" INTEGER;

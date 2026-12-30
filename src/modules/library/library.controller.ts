@@ -7,9 +7,13 @@ import {
   Body,
   Param,
   Query,
+  ForbiddenException,
   UnauthorizedException,
+  Res,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
+import { sendTabularExport } from '../../common/helpers/export.helper';
 import { LibraryService } from './library.service';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -111,14 +115,41 @@ export class LibraryController {
   // 3. CIRCULATION DESK (ISSUES & RETURNS)
   // ==========================================
   @Get('issues')
+  @Roles('STUDENT', 'CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
   @ApiOperation({ summary: 'List book issue transactions' })
   async findIssues(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
     const tenantId = this.getTenantId(tenant, user);
-    const role = (user?.role || '').toUpperCase();
+    const role = (user?.role || '').toUpperCase().replace(/-/g, '_');
     if (role === 'STUDENT') {
+      if (!user?.studentId) {
+        throw new ForbiddenException('Student profile not linked to your account.');
+      }
       query = { ...(query || {}), studentId: user.studentId };
     }
     return this.libraryService.findIssues(tenantId, query);
+  }
+
+  @Get('issues/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Export library book issues as XLSX or CSV' })
+  async exportIssues(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any, @Res() res: Response) {
+    const tenantId = this.getTenantId(tenant, user);
+    const rows = await this.libraryService.exportIssues(tenantId, query);
+    return sendTabularExport(res, {
+      filename: 'library_issues_export',
+      sheetName: 'Book Issues',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Accession No', value: (i) => i.book?.accessionNo || '' },
+        { header: 'Book Title', value: (i) => i.book?.title || '' },
+        { header: 'Member Code / Roll No', value: (i) => i.student?.rollNumber || i.staff?.employeeCode || '' },
+        { header: 'Member Name', value: (i) => i.student ? `${i.student.firstName} ${i.student.lastName || ''}`.trim() : (i.staff ? `${i.staff.firstName} ${i.staff.lastName || ''}`.trim() : '') },
+        { header: 'Issue Date', value: (i) => i.issueDate },
+        { header: 'Due Date', value: (i) => i.dueDate },
+        { header: 'Status', value: (i) => i.status },
+      ],
+    });
   }
 
   @Post('issues')
@@ -140,6 +171,19 @@ export class LibraryController {
   ) {
     const tenantId = this.getTenantId(tenant, user);
     return this.libraryService.returnBook(tenantId, id, fineAmount);
+  }
+
+  @Put('issues/:id/lost')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Mark issued book as lost and raise replacement fine' })
+  async markLost(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body('fineAmount') fineAmount?: number,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.libraryService.markLost(tenantId, id, fineAmount);
   }
 
   @Put('issues/:id/renew')
@@ -172,6 +216,28 @@ export class LibraryController {
   async findMembers(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any) {
     const tenantId = this.getTenantId(tenant, user);
     return this.libraryService.findMembers(tenantId, query);
+  }
+
+  @Get('members/export')
+  @Roles('CAMPUS_ADMIN', 'SUPER_ADMIN', 'STAFF')
+  @ApiOperation({ summary: 'Export library members as XLSX or CSV' })
+  async exportMembers(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Query() query: any, @Res() res: Response) {
+    const tenantId = this.getTenantId(tenant, user);
+    const rows = await this.libraryService.exportMembers(tenantId, query);
+    return sendTabularExport(res, {
+      filename: 'library_members_export',
+      sheetName: 'Library Members',
+      format: query?.format,
+      rows,
+      columns: [
+        { header: 'Card No', value: (m) => m.cardNo },
+        { header: 'Type', value: (m) => m.memberType },
+        { header: 'Roll No / Emp Code', value: (m) => m.student?.rollNumber || m.staff?.employeeCode || '' },
+        { header: 'Name', value: (m) => m.student ? `${m.student.firstName} ${m.student.lastName || ''}`.trim() : (m.staff ? `${m.staff.firstName} ${m.staff.lastName || ''}`.trim() : '') },
+        { header: 'Max Books', value: (m) => m.maxBooksAllowed },
+        { header: 'Created', value: (m) => m.createdAt },
+      ],
+    });
   }
 
   @Post('members')

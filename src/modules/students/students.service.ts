@@ -1,3 +1,5 @@
+import { formatDmy } from '../../common/helpers/date-format.helper';
+import { checkEmail, checkPhone, optionalText, requireText, requireTextIfPresent } from '../../common/helpers/input-validation.helper';
 import { Injectable, NotFoundException, BadRequestException, ConflictException, InternalServerErrorException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { assertSameTenant } from '../../common/tenant-scope';
@@ -7,8 +9,9 @@ import { Role } from '@prisma/client';
 import { AuditService } from '../../common/audit/audit.service';
 import { assertStudentCapacity } from '../../common/subscription/subscription.policy';
 import { getStudentCurrentSubjects, getTenantExemptionsMap } from '../../common/helpers/student-subjects.helper';
-import { getActiveAcademicYear, getStudentAttendance, getAttendanceRules } from '../../common/helpers/attendance-calc.helper';
+import { getActiveAcademicYear, getStudentAttendance, getAttendanceRules, eligibilityFromAttendance } from '../../common/helpers/attendance-calc.helper';
 import { generateTenantInvoiceNumber } from '../../common/helpers/invoice-number.helper';
+import { assertRollNumberFree, normaliseRollNumber } from '../../common/helpers/roll-number.helper';
 import { FilesService } from '../files/files.service';
 import { generateCertificatePdfBuffer } from '../../common/helpers/simple-pdf.helper';
 import {
@@ -16,6 +19,13 @@ import {
   sanitizeQuizConfigForStudent,
   sanitizeStudentSubmission,
 } from '../../common/helpers/assessment-quiz.helper';
+import {
+  ListQuery,
+  parsePaging,
+  isPagedRequest,
+  pagedResult,
+} from '../../common/helpers/paging.helper';
+import { istDateRangeBounds, sendTabularExport, formatDateDDMMYYYY, parseImportDateDDMMYYYY, EXPORT_ROW_CAP } from '../../common/helpers/export.helper';
 
 @Injectable()
 export class StudentsService {
@@ -25,11 +35,11 @@ export class StudentsService {
     @Optional() private readonly filesService?: FilesService,
   ) {}
 
-  async findAll(
+  private async buildStudentWhere(
     tenantId: string,
-    query?: { search?: string; programId?: string; cohortId?: string; sectionId?: string; status?: string },
+    query?: ListQuery,
     user?: any,
-  ) {
+  ): Promise<{ where: any; empty?: boolean }> {
     const where: any = { tenantId };
 
     const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
@@ -43,7 +53,7 @@ export class StudentsService {
             select: { id: true },
           })
         : null;
-      if (!staff) return [];
+      if (!staff) return { where, empty: true };
 
       const hodDept = await this.prisma.department.findFirst({
         where: { tenantId, headStaffId: staff.id },
@@ -57,9 +67,9 @@ export class StudentsService {
           select: { sectionId: true },
         });
         const allowedSectionIds = Array.from(new Set(allocs.map((a) => a.sectionId).filter(Boolean) as string[]));
-        if (allowedSectionIds.length === 0) return [];
+        if (allowedSectionIds.length === 0) return { where, empty: true };
         if (query?.sectionId && query.sectionId !== 'ALL') {
-          if (!allowedSectionIds.includes(query.sectionId)) return [];
+          if (!allowedSectionIds.includes(query.sectionId)) return { where, empty: true };
           where.sectionId = query.sectionId;
         } else {
           where.sectionId = { in: allowedSectionIds };
@@ -67,6 +77,9 @@ export class StudentsService {
       }
     }
 
+    if (query?.departmentId && query.departmentId !== 'ALL' && !where.program?.departmentId) {
+      where.program = { ...(where.program || {}), departmentId: query.departmentId };
+    }
     if (query?.programId && query.programId !== 'ALL') {
       where.programId = query.programId;
     }
@@ -76,36 +89,171 @@ export class StudentsService {
     if (query?.sectionId && query.sectionId !== 'ALL' && !where.sectionId) {
       where.sectionId = query.sectionId;
     }
+    if (query?.semester && query.semester !== 'ALL' && !Number.isNaN(Number(query.semester))) {
+      where.currentSemester = Number(query.semester);
+    }
     if (query?.status && query.status !== 'ALL') {
+      if (
+        !isAdmin &&
+        role === 'FACULTY' &&
+        ['detained', 'discontinued', 'graduated'].includes(String(query.status).toLowerCase())
+      ) {
+        return { where, empty: true };
+      }
       where.status = { equals: query.status, mode: 'insensitive' };
     }
+    const dateBounds = istDateRangeBounds(query?.from, query?.to);
+    if (dateBounds) {
+      where.createdAt = dateBounds;
+    }
+    if (String(query?.apaarMissing) === 'true' || String(query?.apaarMissing) === '1') {
+      where.apaarId = null;
+    }
 
-    if (query?.search) {
+    const searchTerm = String(query?.search || '').trim();
+    if (searchTerm) {
       where.OR = [
-        { rollNumber: { contains: query.search, mode: 'insensitive' } },
-        { firstName: { contains: query.search, mode: 'insensitive' } },
-        { lastName: { contains: query.search, mode: 'insensitive' } },
-        { email: { contains: query.search, mode: 'insensitive' } },
-        { phone: { contains: query.search, mode: 'insensitive' } },
+        { rollNumber: { contains: searchTerm, mode: 'insensitive' } },
+        { universityRegNo: { contains: searchTerm, mode: 'insensitive' } },
+        { apaarId: { contains: searchTerm, mode: 'insensitive' } },
+        { firstName: { contains: searchTerm, mode: 'insensitive' } },
+        { lastName: { contains: searchTerm, mode: 'insensitive' } },
+        { email: { contains: searchTerm, mode: 'insensitive' } },
+        { phone: { contains: searchTerm, mode: 'insensitive' } },
       ];
     }
 
-    const [students, exemptMap] = await Promise.all([
+    return { where };
+  }
+
+  async findAll(
+    tenantId: string,
+    query?: ListQuery,
+    user?: any,
+  ) {
+    const { where, empty } = await this.buildStudentWhere(tenantId, query, user);
+    if (empty) {
+      return isPagedRequest(query)
+        ? pagedResult([], 0, 1, 25, query?.withCounts === 'status' ? { counts: {} } : undefined)
+        : [];
+    }
+
+    if (!isPagedRequest(query)) {
+      const [students, exemptMap] = await Promise.all([
+        this.prisma.studentProfile.findMany({
+          where,
+          orderBy: { rollNumber: 'asc' },
+          include: {
+            program: { select: { id: true, name: true, code: true, departmentId: true } },
+            cohort: { select: { id: true, name: true } },
+            section: { select: { id: true, name: true } },
+          },
+        }),
+        getTenantExemptionsMap(this.prisma, tenantId),
+      ]);
+      return students.map((st) => ({
+        ...st,
+        exemptedSubjectIds: Array.from(exemptMap.get(st.id) || []),
+      }));
+    }
+
+    const { page, pageSize, skip, take, orderBy } = parsePaging(
+      query,
+      ['rollNumber', 'firstName', 'createdAt', 'currentSemester', 'status'],
+      'rollNumber:asc',
+    );
+    const wantCounts = query?.withCounts === 'status';
+    const countsWhere = { ...where };
+    if (typeof countsWhere.status === 'object' && !countsWhere.status?.notIn) {
+      delete countsWhere.status;
+    }
+
+    const [students, total, exemptMap, statusGroups] = await Promise.all([
       this.prisma.studentProfile.findMany({
         where,
-        orderBy: { rollNumber: 'asc' },
+        skip,
+        take,
+        orderBy,
         include: {
-          program: { select: { id: true, name: true, code: true } },
+          program: { select: { id: true, name: true, code: true, departmentId: true } },
           cohort: { select: { id: true, name: true } },
           section: { select: { id: true, name: true } },
         },
       }),
+      this.prisma.studentProfile.count({ where }),
       getTenantExemptionsMap(this.prisma, tenantId),
+      wantCounts
+        ? this.prisma.studentProfile.groupBy({
+            by: ['status'],
+            where: countsWhere,
+            _count: { _all: true },
+          })
+        : Promise.resolve(null),
     ]);
-    return students.map((st) => ({
+
+    const items = students.map((st) => ({
       ...st,
       exemptedSubjectIds: Array.from(exemptMap.get(st.id) || []),
     }));
+
+    let counts: Record<string, number> | undefined;
+    if (statusGroups) {
+      counts = {};
+      for (const row of statusGroups as any[]) {
+        counts[String(row.status || 'Unknown')] = row._count?._all ?? 0;
+      }
+    }
+
+    return pagedResult(items, total, page, pageSize, counts ? { counts } : undefined);
+  }
+
+  async lookup(tenantId: string, query?: ListQuery, user?: any, withParent = false) {
+    const { where, empty } = await this.buildStudentWhere(tenantId, query, user);
+    if (empty) return [];
+    const limit = Math.min(100, Math.max(1, Number(query?.limit) || 20));
+    return this.prisma.studentProfile.findMany({
+      where,
+      take: limit,
+      orderBy: { rollNumber: 'asc' },
+      select: {
+        id: true,
+        rollNumber: true,
+        universityRegNo: true,
+        firstName: true,
+        lastName: true,
+        email: true,
+        phone: true,
+        currentSemester: true,
+        status: true,
+        programId: true,
+        cohortId: true,
+        sectionId: true,
+        program: { select: { id: true, name: true, code: true } },
+        cohort: { select: { id: true, name: true } },
+        section: { select: { id: true, name: true } },
+        ...(withParent ? { parentName: true, parentPhone: true, parentEmail: true, motherName: true } : {}),
+      },
+    });
+  }
+
+  async exportList(tenantId: string, query?: ListQuery, user?: any) {
+    const { where, empty } = await this.buildStudentWhere(tenantId, query, user);
+    if (empty) return [];
+    const { orderBy } = parsePaging(
+      query || {},
+      ['rollNumber', 'firstName', 'createdAt', 'currentSemester', 'status'],
+      'rollNumber:asc',
+    );
+    return this.prisma.studentProfile.findMany({
+      where,
+      take: 50_001,
+      orderBy,
+      include: {
+        program: { select: { name: true, code: true } },
+        cohort: { select: { name: true } },
+        section: { select: { name: true } },
+      },
+    });
   }
 
   async findById(tenantId: string, id: string) {
@@ -237,29 +385,123 @@ export class StudentsService {
     };
   }
 
+  async getStudentAttendanceDetails(tenantId: string, studentId: string, user?: any) {
+    const student = await this.prisma.studentProfile.findFirst({
+      where: { id: studentId, tenantId },
+      select: {
+        id: true,
+        currentSemester: true,
+        sectionId: true,
+        program: { select: { departmentId: true } },
+      },
+    });
+    if (!student) throw new NotFoundException('Student profile not found.');
+
+    const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
+    const isAdmin = role === 'SUPER_ADMIN' || role === 'CAMPUS_ADMIN' || Boolean(user?.isOrgAdmin);
+    if (!isAdmin && role === 'FACULTY') {
+      const userId = user?.id || user?.userId || user?.sub;
+      const staff = userId
+        ? await this.prisma.staffProfile.findFirst({ where: { tenantId, userId }, select: { id: true } })
+        : null;
+      if (!staff) throw new NotFoundException('Student profile not found.');
+      const hodDept = await this.prisma.department.findFirst({
+        where: { tenantId, headStaffId: staff.id },
+        select: { id: true },
+      });
+      if (hodDept) {
+        if (student.program?.departmentId !== hodDept.id) {
+          throw new NotFoundException('Student is outside your department.');
+        }
+      } else {
+        const allocs = await this.prisma.facultySubjectAllocation.findMany({
+          where: { tenantId, staffId: staff.id, sectionId: { not: null } },
+          select: { sectionId: true },
+        });
+        const allowed = new Set(allocs.map((a) => a.sectionId).filter(Boolean));
+        if (!student.sectionId || !allowed.has(student.sectionId)) {
+          throw new NotFoundException('Student is outside your allocated sections.');
+        }
+      }
+    }
+
+    const [att, recentRecords, condonations] = await Promise.all([
+      getStudentAttendance(this.prisma, tenantId, studentId),
+      this.prisma.periodAttendance.findMany({
+        where: { tenantId, studentId },
+        orderBy: [{ session: { sessionDate: 'desc' } }, { session: { periodNumber: 'desc' } }],
+        take: 100,
+        include: {
+          session: {
+            select: {
+              id: true,
+              sessionDate: true,
+              periodNumber: true,
+              topicTaught: true,
+              subject: { select: { id: true, code: true, name: true } },
+            },
+          },
+        },
+      }),
+      this.prisma.attendanceCondonation.findMany({
+        where: { tenantId, studentId },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, semester: true, reason: true, createdAt: true },
+      }),
+    ]);
+
+    return {
+      ...att,
+      eligibility: eligibilityFromAttendance(att),
+      recentRecords: recentRecords.map((r) => ({
+        id: r.id,
+        date: r.session?.sessionDate,
+        periodNumber: r.session?.periodNumber,
+        topic: r.session?.topicTaught || '',
+        subjectCode: r.session?.subject?.code || '',
+        subjectName: r.session?.subject?.name || '',
+        status: r.status,
+      })),
+      condonations,
+    };
+  }
+
   async create(tenantId: string, dto: any) {
-    const rollNumber = dto.rollNumber || dto.roll_number;
+    const rawRoll = dto.rollNumber || dto.roll_number;
     const firstName = dto.firstName || dto.first_name;
     const lastName = dto.lastName || dto.last_name || null;
     const email = dto.email || null;
     const phone = dto.phone || null;
 
-    if (!rollNumber || !firstName) {
+    if (!rawRoll || !firstName) {
       throw new BadRequestException('Roll Number and First Name are required.');
     }
+    // M6: length, email and phone checks on the server.
+    requireText(rawRoll, 'Roll number', 50);
+    requireText(firstName, 'First name', 100);
+    optionalText(lastName, 'Last name', 100);
+    checkEmail(email, 'Email');
+    checkPhone(phone, 'Phone number');
+    checkPhone(dto.parentPhone ?? dto.parent_phone, 'Parent phone number');
 
-    // Check roll number uniqueness within this tenant
-    const existing = await this.prisma.studentProfile.findUnique({
-      where: {
-        tenantId_rollNumber: {
-          tenantId,
-          rollNumber,
-        },
-      },
-    });
-
-    if (existing) {
-      throw new ConflictException(`Student with Roll Number '${rollNumber}' already exists in this institution.`);
+    // Check roll number format and case-insensitive uniqueness within this tenant
+    const rollNumber = await assertRollNumberFree(this.prisma, tenantId, rawRoll);
+    const universityRegNo = dto.universityRegNo || dto.university_reg_no
+      ? String(dto.universityRegNo || dto.university_reg_no).trim().toUpperCase()
+      : null;
+    const rawApaar = dto.apaarId ?? dto.apaar_id;
+    const apaarId = rawApaar ? String(rawApaar).trim() : null;
+    if (apaarId) {
+      if (!/^\d{12}$/.test(apaarId)) {
+        throw new BadRequestException('APAAR / ABC ID must be exactly 12 digits.');
+      }
+      const apaarClash = await this.prisma.studentProfile.findFirst({
+        where: { tenantId, apaarId },
+        select: { firstName: true, lastName: true, rollNumber: true },
+      });
+      if (apaarClash) {
+        throw new ConflictException(`APAAR ID ${apaarId} is already assigned to ${apaarClash.firstName} ${apaarClash.lastName || ''} (${apaarClash.rollNumber}).`.trim());
+      }
     }
 
     // Subscription plan limit: block new students beyond the plan's maxStudents
@@ -277,11 +519,34 @@ export class StudentsService {
       });
       if (matchedCh) cohortIdForCreate = matchedCh.id;
     }
-    await assertSameTenant(this.prisma, tenantId, [['cohort', cohortIdForCreate, 'Batch'], ['section', dto.sectionId || dto.section_id || null, 'Section'], ['program', dto.programId || dto.program_id || null, 'Program']]);
+    let resolvedProgramId = dto.programId || dto.program_id || null;
+    if (!resolvedProgramId && (dto.programCode || dto.program_code || dto.programName || dto.program_name || dto.program)) {
+      const pKey = String(dto.programCode || dto.program_code || dto.programName || dto.program_name || dto.program).trim();
+      const matchedProg = await this.prisma.program.findFirst({
+        where: {
+          tenantId,
+          OR: [
+            { code: { equals: pKey, mode: 'insensitive' } },
+            { name: { equals: pKey, mode: 'insensitive' } },
+          ],
+        },
+        select: { id: true },
+      });
+      if (matchedProg) resolvedProgramId = matchedProg.id;
+    }
+    let resolvedSectionId = dto.sectionId || dto.section_id || null;
+    if (!resolvedSectionId && cohortIdForCreate && (dto.sectionName || dto.section_name || dto.section)) {
+      const sName = String(dto.sectionName || dto.section_name || dto.section).trim();
+      const matchedSec = await this.prisma.section.findFirst({
+        where: { tenantId, cohortId: cohortIdForCreate, name: { equals: sName, mode: 'insensitive' } },
+        select: { id: true },
+      });
+      if (matchedSec) resolvedSectionId = matchedSec.id;
+    }
+    await assertSameTenant(this.prisma, tenantId, [['cohort', cohortIdForCreate, 'Batch'], ['section', resolvedSectionId, 'Section'], ['program', resolvedProgramId, 'Program']]);
     let resolvedSem = (dto.currentSemester || dto.current_semester || dto.semester)
       ? parseInt(String(dto.currentSemester || dto.current_semester || dto.semester), 10)
       : null;
-    let resolvedProgramId = dto.programId || dto.program_id || null;
     if (cohortIdForCreate && (!resolvedSem || !resolvedProgramId)) {
       const ch = await this.prisma.cohort.findFirst({
         where: { id: cohortIdForCreate, tenantId },
@@ -338,28 +603,36 @@ export class StudentsService {
           tenantId,
           userId,
           rollNumber,
+          universityRegNo,
+          apaarId,
           firstName,
           lastName,
           email,
           phone,
           programId: resolvedProgramId,
           cohortId: cohortIdForCreate,
-          sectionId: dto.sectionId || dto.section_id || null,
+          sectionId: resolvedSectionId,
           currentSemester: effectiveSem,
           parentName: dto.parentName || dto.parent_name || null,
           parentPhone: dto.parentPhone || dto.parent_phone || null,
           parentEmail: dto.parentEmail || dto.parent_email || null,
           motherName: dto.motherName || dto.mother_name || null,
           gender: dto.gender || null,
-          dob: dto.dob ? new Date(dto.dob) : null,
+          dob: (dto.dob || dto.dateOfBirth || dto.date_of_birth) ? new Date(dto.dob || dto.dateOfBirth || dto.date_of_birth) : null,
           bloodGroup: dto.bloodGroup || dto.blood_group || null,
+          admissionCategory: dto.admissionCategory || dto.admission_category || dto.category || null,
+          intakeType: dto.intakeType || dto.intake_type || null,
+          previousInstitute: dto.previousInstitute || dto.previous_institute || null,
+          previousQualifyingExam: dto.previousQualifyingExam || dto.previous_qualifying_exam || null,
+          previousMarksPercentage: dto.previousMarksPercentage || dto.previous_marks_percentage || null,
+          transferOrderRef: dto.transferOrderRef || dto.transfer_order_ref || null,
           aadharNumber: dto.aadharNumber || dto.aadhar_number || null,
           emergencyContact: dto.emergencyContact || dto.emergency_contact || null,
           address: dto.address || null,
           city: dto.city || null,
           state: dto.state || null,
           pincode: dto.pincode || null,
-          status: dto.status || 'Active',
+          status: (!dto.status || String(dto.status).toLowerCase() === 'active') ? 'Active' : dto.status,
         },
         include: {
           program: true,
@@ -378,19 +651,56 @@ export class StudentsService {
         recordLabel: `Student: ${created.firstName} ${created.lastName || ''} (${created.rollNumber})`.trim(),
       });
     }
+    // D1: Add Student can also create the parent login (same as Admissions enrolment).
+    // A problem with the parent login never undoes the student: it is reported back instead.
+    let parentLogin: { email: string; temporaryPassword?: string; linkedExisting?: boolean } | null = null;
+    let parentLoginError: string | null = null;
+    const wantsParentLogin = dto.createParentLogin === true || dto.createParentLogin === 'true';
+    if (wantsParentLogin && !dto._bulkImport) {
+      const pEmail = String(dto.parentEmail || dto.parent_email || '').trim();
+      const pName = String(dto.parentName || dto.parent_name || '').trim();
+      const pPhone = String(dto.parentPhone || dto.parent_phone || '').trim();
+      if (!pEmail || !pName || !pPhone) {
+        parentLoginError = 'Parent login not created: parent name, phone and email are all needed.';
+      } else {
+        try {
+          const res = await this.createParentForStudent(tenantId, created.id, {
+            fatherName: pName,
+            motherName: dto.motherName || dto.mother_name || undefined,
+            email: pEmail,
+            phone: pPhone,
+            relationship: 'Parent',
+          });
+          parentLogin = res.temporaryPassword
+            ? { email: pEmail.toLowerCase(), temporaryPassword: res.temporaryPassword }
+            : { email: pEmail.toLowerCase(), linkedExisting: true };
+        } catch (e: any) {
+          parentLoginError = `Parent login not created: ${e?.response?.message || e?.message || 'unknown error'}`;
+        }
+      }
+    }
     return {
       ...created,
       ...(temporaryPassword ? { temporaryPassword } : {}),
+      ...(parentLogin ? { parentLogin } : {}),
+      ...(parentLoginError ? { parentLoginError } : {}),
     };
   }
 
   async bulkImport(tenantId: string, students: any[]) {
     const results = [];
-    for (const s of students) {
+    for (let i = 0; i < students.length; i++) {
+      const s = students[i];
+      const rowNum = i + 1;
       try {
         const rollNumber = s.rollNumber || s.roll_number;
         const firstName = s.firstName || s.first_name;
         if (!rollNumber || !firstName) continue;
+
+        const rawDob = s.dateOfBirth ?? s.date_of_birth ?? s.dob;
+        const parsedDob = parseImportDateDDMMYYYY(rawDob, rowNum, 'Date of Birth');
+        const rawAdm = s.admissionDate ?? s.admission_date;
+        const parsedAdm = parseImportDateDDMMYYYY(rawAdm, rowNum, 'Admission Date');
 
         const existing = await this.prisma.studentProfile.findUnique({
           where: {
@@ -398,20 +708,26 @@ export class StudentsService {
           }
         });
         if (existing) {
-          results.push({ rollNumber, success: true, id: existing.id, status: 'existing' });
+          results.push({ rollNumber, row: rowNum, success: true, id: existing.id, status: 'existing' });
           continue;
         }
 
-        const created = await this.create(tenantId, { ...s, _bulkImport: true });
+        const created = await this.create(tenantId, {
+          ...s,
+          ...(parsedDob ? { dob: parsedDob } : {}),
+          ...(parsedAdm ? { admissionDate: parsedAdm } : {}),
+          _bulkImport: true,
+        });
         results.push({
           rollNumber,
+          row: rowNum,
           success: true,
           id: created.id,
           status: 'created',
           ...(created.temporaryPassword ? { temporaryPassword: created.temporaryPassword } : {}),
         });
       } catch (err: any) {
-        results.push({ rollNumber: s.rollNumber || s.roll_number, success: false, error: err.message });
+        results.push({ rollNumber: s.rollNumber || s.roll_number, row: rowNum, success: false, error: err.message });
       }
     }
     const importedCount = results.filter(r => r.success && r.status === 'created').length;
@@ -434,6 +750,27 @@ export class StudentsService {
     };
   }
 
+  async checkRollNumberAvailable(tenantId: string, value: string, exceptId?: string) {
+    const norm = normaliseRollNumber(value || '');
+    if (!norm) return { available: false, error: 'Roll number is required.' };
+    if (!/^[A-Z0-9\-\/]{3,30}$/.test(norm)) {
+      return { available: false, error: '3–30 letters, digits, - or / only.' };
+    }
+    const clash = await this.prisma.studentProfile.findFirst({
+      where: {
+        tenantId,
+        rollNumber: { equals: norm, mode: 'insensitive' },
+        ...(exceptId ? { NOT: { id: exceptId } } : {}),
+      },
+      select: { firstName: true, lastName: true },
+    });
+    if (clash) {
+      const usedBy = `${clash.firstName || ''} ${clash.lastName || ''}`.trim() || 'another student';
+      return { available: false, usedBy };
+    }
+    return { available: true, normalized: norm };
+  }
+
   async update(tenantId: string, id: string, dto: any) {
     const existing = await this.prisma.studentProfile.findFirst({
       where: { id, tenantId },
@@ -442,12 +779,61 @@ export class StudentsService {
     if (!existing) {
       throw new NotFoundException(`Student #${id} not found.`);
     }
+    // M6: same checks as create, for the fields being changed.
+    requireTextIfPresent(dto.firstName ?? dto.first_name, 'First name', 100);
+    if ((dto.lastName ?? dto.last_name) !== undefined) optionalText(dto.lastName ?? dto.last_name, 'Last name', 100);
+    if (dto.email !== undefined) checkEmail(dto.email, 'Email');
+    if (dto.phone !== undefined) checkPhone(dto.phone, 'Phone number');
+    if ((dto.parentPhone ?? dto.parent_phone) !== undefined) checkPhone(dto.parentPhone ?? dto.parent_phone, 'Parent phone number');
 // Linked records must belong to this institution.
 await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undefined ? dto.cohortId : existing.cohortId, 'Batch'], ['section', dto.sectionId !== undefined ? dto.sectionId : existing.sectionId, 'Section'], ['program', dto.programId !== undefined ? dto.programId : existing.programId, 'Program']]);
+
+    let nextRoll = existing.rollNumber;
+    const incomingRoll = dto.rollNumber ?? dto.roll_number;
+    const rollChanged = incomingRoll !== undefined && normaliseRollNumber(incomingRoll) !== normaliseRollNumber(existing.rollNumber);
+    if (rollChanged) {
+      nextRoll = await assertRollNumberFree(this.prisma, tenantId, incomingRoll, id);
+    }
+
+    const incomingUnivReg = dto.universityRegNo !== undefined ? dto.universityRegNo : dto.university_reg_no;
+    const nextUnivReg = incomingUnivReg !== undefined
+      ? (incomingUnivReg ? String(incomingUnivReg).trim().toUpperCase() : null)
+      : (existing as any).universityRegNo;
+    if (nextUnivReg && nextUnivReg !== (existing as any).universityRegNo) {
+      const regClash = await this.prisma.studentProfile.findFirst({
+        where: { tenantId, universityRegNo: nextUnivReg, NOT: { id } } as any,
+        select: { firstName: true, lastName: true },
+      });
+      if (regClash) {
+        throw new ConflictException(`University Reg. No. ${nextUnivReg} is already used by ${regClash.firstName} ${regClash.lastName || ''}.`.trim());
+      }
+    }
+
+    const incomingApaar = dto.apaarId !== undefined ? dto.apaarId : dto.apaar_id;
+    const nextApaar = incomingApaar !== undefined
+      ? (incomingApaar ? String(incomingApaar).trim() : null)
+      : (existing as any).apaarId;
+    if (nextApaar) {
+      if (!/^\d{12}$/.test(nextApaar)) {
+        throw new BadRequestException('APAAR / ABC ID must be exactly 12 digits.');
+      }
+      if (nextApaar !== (existing as any).apaarId) {
+        const apaarClash = await this.prisma.studentProfile.findFirst({
+          where: { tenantId, apaarId: nextApaar, NOT: { id } } as any,
+          select: { firstName: true, lastName: true, rollNumber: true },
+        });
+        if (apaarClash) {
+          throw new ConflictException(`APAAR ID ${nextApaar} is already assigned to ${apaarClash.firstName} ${apaarClash.lastName || ''} (${apaarClash.rollNumber}).`.trim());
+        }
+      }
+    }
 
     const updated = await this.prisma.studentProfile.update({
       where: { id },
       data: {
+        rollNumber: nextRoll,
+        ...(incomingUnivReg !== undefined ? { universityRegNo: nextUnivReg } as any : {}),
+        ...(incomingApaar !== undefined ? { apaarId: nextApaar } as any : {}),
         firstName: dto.firstName ?? dto.first_name ?? existing.firstName,
         lastName: dto.lastName ?? dto.last_name ?? existing.lastName,
         email: dto.email !== undefined ? dto.email : existing.email,
@@ -463,6 +849,12 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
         gender: dto.gender ?? existing.gender,
         dob: dto.dob !== undefined ? (dto.dob ? new Date(dto.dob) : null) : existing.dob,
         bloodGroup: dto.bloodGroup ?? dto.blood_group ?? existing.bloodGroup,
+        admissionCategory: dto.admissionCategory ?? dto.admission_category ?? (existing as any).admissionCategory,
+        intakeType: dto.intakeType ?? dto.intake_type ?? (existing as any).intakeType,
+        previousInstitute: dto.previousInstitute ?? dto.previous_institute ?? (existing as any).previousInstitute,
+        previousQualifyingExam: dto.previousQualifyingExam ?? dto.previous_qualifying_exam ?? (existing as any).previousQualifyingExam,
+        previousMarksPercentage: dto.previousMarksPercentage ?? dto.previous_marks_percentage ?? (existing as any).previousMarksPercentage,
+        transferOrderRef: dto.transferOrderRef ?? dto.transfer_order_ref ?? (existing as any).transferOrderRef,
         aadharNumber: dto.aadharNumber ?? dto.aadhar_number ?? (existing as any).aadharNumber,
         emergencyContact: dto.emergencyContact ?? dto.emergency_contact ?? (existing as any).emergencyContact,
         address: dto.address !== undefined ? dto.address : existing.address,
@@ -477,6 +869,22 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
         section: true,
       },
     });
+    if (rollChanged && existing.userId) {
+      await this.prisma.user.update({ where: { id: existing.userId }, data: { rollNumber: nextRoll } }).catch(() => null);
+    }
+    if (rollChanged) {
+      await this.auditService?.log({
+        tenantId,
+        module: 'Student Self-Service',
+        subModule: 'Student Directory',
+        action: 'ROLL_NUMBER_CHANGED',
+        recordId: id,
+        recordLabel: `${updated.firstName} ${updated.lastName || ''}`.trim(),
+        fieldChanged: 'rollNumber',
+        oldValue: existing.rollNumber,
+        newValue: nextRoll,
+      });
+    }
     await this.auditService?.logDiff({
       tenantId,
       module: 'Student Self-Service',
@@ -615,7 +1023,7 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
       where: {
         tenantId,
         cohortId: { in: cohorts.map((c) => c.id) },
-        status: { notIn: ['Detained', 'Discontinued', 'Graduated', 'detained', 'discontinued', 'graduated'] },
+        status: { notIn: ['Discontinued', 'Graduated', 'discontinued', 'graduated'] },
       },
       include: {
         program: { include: { department: true } },
@@ -635,12 +1043,13 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
     const previewStudents = await Promise.all(
       activeStudents.map(async (stu: any) => {
         const att = await getStudentAttendance(this.prisma, tenantId, stu.id, { allowNoActiveYear: true }).catch(() => null);
+        const r = att?.rules || rules; // the student's regulation rule (MP1)
         const overallPct = att ? Number(att.overall.percentage || 0) : 100;
         const subjectsWithClasses = (att?.subjects || []).filter((s) => s.classesHeld > 0);
         const lowestSubjectPct = subjectsWithClasses.length > 0
           ? Math.min(...subjectsWithClasses.map((s) => Number(s.percentage || 0)))
           : overallPct;
-        const effectivePct = rules.attendanceBasis === 'OVERALL' ? overallPct : lowestSubjectPct;
+        const effectivePct = r.attendanceBasis === 'OVERALL' ? overallPct : lowestSubjectPct;
         const hasAttendanceData = att ? att.overall.classesHeld > 0 : false;
 
         const condonedSubjects = (att?.subjects || [])
@@ -648,7 +1057,7 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
           .map((s) => ({ subjectId: s.subjectId, subjectCode: s.subjectCode, subjectName: s.subjectName }));
 
         const shortSubjects = (att?.subjects || [])
-          .filter((s) => s.classesHeld > 0 && s.percentage < rules.attendanceThresholdPct && !s.condoned)
+          .filter((s) => s.classesHeld > 0 && s.percentage < r.attendanceThresholdPct && !s.condoned)
           .map((s) => ({
             subjectId: s.subjectId,
             subjectCode: s.subjectCode,
@@ -664,8 +1073,8 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
         }));
 
         const attendanceOk = !hasAttendanceData || (
-          rules.attendanceBasis === 'OVERALL'
-            ? (!att!.overall.shortage || att!.overall.condoned || overallPct >= rules.attendanceThresholdPct)
+          r.attendanceBasis === 'OVERALL'
+            ? (!att!.overall.shortage || att!.overall.condoned || overallPct >= r.attendanceThresholdPct)
             : shortSubjects.length === 0
         );
 
@@ -703,10 +1112,14 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
           }
         }
 
-        let suggestion: 'Promote' | 'Promote with backlogs' | 'Condonation needed' | 'Detain';
+        let suggestion: 'Promote' | 'Promote with backlogs' | 'Condonation needed' | 'Detain' | 'Held back (Detained)';
         let defaultTicked: boolean;
-        if (!attendanceOk) {
-          if (effectivePct >= rules.condonationMinPct) {
+        const isAlreadyDetained = String(stu.status || '').toLowerCase() === 'detained';
+        if (isAlreadyDetained) {
+          suggestion = 'Held back (Detained)';
+          defaultTicked = false;
+        } else if (!attendanceOk) {
+          if (effectivePct >= r.condonationMinPct) {
             suggestion = 'Condonation needed';
             defaultTicked = false;
           } else {
@@ -725,6 +1138,8 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
           id: stu.id,
           rollNumber: stu.rollNumber,
           name: `${stu.firstName} ${stu.lastName || ''}`.trim(),
+          status: stu.status || 'Active',
+          isDetained: isAlreadyDetained,
           departmentId: stu.program?.departmentId || null,
           departmentName: stu.program?.department?.name || stu.program?.name || 'General',
           programId: stu.programId,
@@ -747,6 +1162,15 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
       }),
     );
 
+    const hasAnyAttendance = previewStudents.some((s: any) => s.hasAttendanceData);
+    const hasAnyExamMarks = activeStudents.some((s: any) =>
+      (s.examMarks || []).some((m: any) => Number(m.schedule?.exam?.semester ?? currentSemester) === currentSemester),
+    );
+    const semesterEmptyWarning =
+      !isFinalSemester && previewStudents.length > 0 && !hasAnyAttendance && !hasAnyExamMarks
+        ? `Semester ${currentSemester} has no attendance sessions, exams, or results recorded yet.`
+        : null;
+
     return {
       rules,
       batches: batchItems,
@@ -756,6 +1180,7 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
       targetSemester,
       isFinalSemester,
       missingFeePrograms,
+      semesterEmptyWarning,
     };
   }
 
@@ -775,6 +1200,27 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
 
     if (cohortIds.length === 0 && promotedStudentIds.length === 0 && detainedStudents.length === 0) {
       throw new BadRequestException('No cohorts or students specified for promotion.');
+    }
+
+    if (!isGraduation && !dto?.confirmEmptySemester && promotedStudentIds.length > 0 && cohortIds.length > 0) {
+      const targetCohorts = await this.prisma.cohort.findMany({
+        where: { tenantId, id: { in: cohortIds } },
+        select: { semesterName: true },
+      });
+      const currentSem = this.parseSemesterNum(targetCohorts[0]?.semesterName);
+      const [sessCount, markCount] = await Promise.all([
+        this.prisma.classSession.count({
+          where: { tenantId, section: { cohortId: { in: cohortIds } }, subject: { semester: currentSem } },
+        }),
+        this.prisma.examMark.count({
+          where: { tenantId, studentId: { in: promotedStudentIds }, schedule: { exam: { semester: currentSem } } },
+        }),
+      ]);
+      if (sessCount === 0 && markCount === 0) {
+        throw new BadRequestException(
+          `Cannot promote batch: Semester ${currentSem} has no attendance sessions, exams, or results recorded yet.`,
+        );
+      }
     }
 
     const activeYear = await getActiveAcademicYear(this.prisma, tenantId, true);
@@ -839,6 +1285,11 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
           currentSemForCondonation = currSem;
           const isAnnual = String(c.program?.termType || '').toUpperCase() === 'ANNUAL';
           const maxSems = Number((c.program as any)?.totalSemesters || ((c.program?.durationYears || 4) * (isAnnual ? 1 : 2))) || 8;
+          // MY1: the batch's current timetable becomes history (kept, viewable) when it moves on.
+          await tx.timetableSlot.updateMany({
+            where: { tenantId, archivedAt: null, OR: [{ cohortId: c.id }, { section: { cohortId: c.id } }] },
+            data: { archivedAt: new Date() },
+          });
           if (isGraduation) {
             await tx.cohort.update({
               where: { id: c.id },
@@ -911,6 +1362,38 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
             doneBy: actorName,
           })),
         });
+
+        let skippedAlumniStudentIds: string[] = [];
+        if (isGraduation && promotedRows.length > 0) {
+          const ayParts = String(academicYearName || '').split('-');
+          const parsedYear = parseInt(ayParts[ayParts.length - 1], 10);
+          const passingYear = Number.isFinite(parsedYear) && parsedYear >= 2000
+            ? parsedYear
+            : new Date().getFullYear();
+
+          const alumniData: any[] = [];
+          for (const s of promotedRows as any[]) {
+            const resolvedProgramId = s.programId ?? s.cohort?.programId ?? null;
+            if (!resolvedProgramId) {
+              skippedAlumniStudentIds.push(s.id);
+              continue;
+            }
+            alumniData.push({
+              tenantId,
+              studentId: s.id,
+              passingYear,
+              programId: resolvedProgramId,
+              status: 'UNKNOWN',
+            });
+          }
+
+          if (alumniData.length > 0) {
+            await (tx as any).alumniProfile.createMany({
+              data: alumniData,
+              skipDuplicates: true,
+            });
+          }
+        }
       }
 
       let detainedCount = 0;
@@ -1244,7 +1727,7 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
   async getCertificateRequests(
     tenantId: string,
     studentId?: string,
-    query?: { programId?: string; cohortId?: string; sectionId?: string; status?: string },
+    query?: { programId?: string; cohortId?: string; sectionId?: string; status?: string; search?: string; page?: string; pageSize?: string; sort?: string; withCounts?: string },
   ) {
     const where: any = { tenantId };
     if (studentId) {
@@ -1257,40 +1740,127 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
       if (Object.keys(studentWhere).length > 0) {
         where.student = studentWhere;
       }
-      if (query?.status && query.status !== 'All') {
+      if (query?.status && query.status !== 'All' && query.status !== 'ALL') {
         where.status = query.status;
       }
+      if (query?.search) {
+        const s = String(query.search).trim();
+        where.OR = [
+          { certificateType: { contains: s, mode: 'insensitive' } },
+          { certificateNumber: { contains: s, mode: 'insensitive' } },
+          { student: { firstName: { contains: s, mode: 'insensitive' } } },
+          { student: { lastName: { contains: s, mode: 'insensitive' } } },
+          { student: { rollNumber: { contains: s, mode: 'insensitive' } } },
+        ];
+      }
+    }
+
+    const include = {
+      student: {
+        select: {
+          id: true,
+          rollNumber: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          programId: true,
+          cohortId: true,
+          sectionId: true,
+          program: { select: { id: true, name: true, code: true } },
+          cohort: { select: { id: true, name: true } },
+          section: { select: { id: true, name: true } },
+        },
+      },
+      file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+    };
+
+    if (!isPagedRequest(query)) {
+      const rows = await this.prisma.studentCertificateRequest.findMany({
+        where,
+        include,
+        orderBy: studentId ? { createdAt: 'desc' } : { createdAt: 'asc' },
+      });
+
+      if (studentId) return rows;
+      return rows.sort((a, b) => {
+        const aPend = a.status === 'Pending' ? 0 : 1;
+        const bPend = b.status === 'Pending' ? 0 : 1;
+        if (aPend !== bPend) return aPend - bPend;
+        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      });
+    }
+
+    const { page, pageSize, skip, take, orderBy } = parsePaging(
+      query || {},
+      ['createdAt', 'status', 'certificateType'],
+      'createdAt:desc',
+    );
+    const [items, total] = await Promise.all([
+      this.prisma.studentCertificateRequest.findMany({ where, include, orderBy, skip, take }),
+      this.prisma.studentCertificateRequest.count({ where }),
+    ]);
+
+    let counts: Record<string, number> | undefined;
+    if (String(query?.withCounts) === 'true' || String(query?.withCounts) === '1') {
+      const baseWhere: any = { ...where };
+      delete baseWhere.status;
+      const grouped = await this.prisma.studentCertificateRequest.groupBy({
+        by: ['status'],
+        where: baseWhere,
+        _count: { _all: true },
+      });
+      counts = { all: 0, Pending: 0, Approved: 0, Rejected: 0 };
+      for (const g of grouped) {
+        counts.all += g._count._all;
+        counts[g.status] = (counts[g.status] || 0) + g._count._all;
+      }
+    }
+
+    return pagedResult(items, total, page, pageSize, { counts });
+  }
+
+  async exportCertificateRequests(tenantId: string, query: any, res: any) {
+    const where: any = { tenantId };
+    const studentWhere: any = {};
+    if (query?.sectionId) studentWhere.sectionId = query.sectionId;
+    if (query?.cohortId) studentWhere.cohortId = query.cohortId;
+    if (query?.programId) studentWhere.programId = query.programId;
+    if (Object.keys(studentWhere).length > 0) where.student = studentWhere;
+    if (query?.status && query.status !== 'All' && query.status !== 'ALL') where.status = query.status;
+    if (query?.search) {
+      const s = String(query.search).trim();
+      where.OR = [
+        { certificateType: { contains: s, mode: 'insensitive' } },
+        { certificateNumber: { contains: s, mode: 'insensitive' } },
+        { student: { firstName: { contains: s, mode: 'insensitive' } } },
+        { student: { lastName: { contains: s, mode: 'insensitive' } } },
+        { student: { rollNumber: { contains: s, mode: 'insensitive' } } },
+      ];
     }
 
     const rows = await this.prisma.studentCertificateRequest.findMany({
       where,
       include: {
-        student: {
-          select: {
-            id: true,
-            rollNumber: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            programId: true,
-            cohortId: true,
-            sectionId: true,
-            program: { select: { id: true, name: true, code: true } },
-            cohort: { select: { id: true, name: true } },
-            section: { select: { id: true, name: true } },
-          },
-        },
-        file: { select: { id: true, originalName: true, mimeType: true, sizeBytes: true } },
+        student: { select: { rollNumber: true, firstName: true, lastName: true, program: { select: { name: true } } } },
       },
-      orderBy: studentId ? { createdAt: 'desc' } : { createdAt: 'asc' },
+      orderBy: { createdAt: 'desc' },
+      take: EXPORT_ROW_CAP + 1,
     });
 
-    if (studentId) return rows;
-    return rows.sort((a, b) => {
-      const aPend = a.status === 'Pending' ? 0 : 1;
-      const bPend = b.status === 'Pending' ? 0 : 1;
-      if (aPend !== bPend) return aPend - bPend;
-      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    return sendTabularExport(res, {
+      format: query?.format === 'csv' ? 'csv' : 'xlsx',
+      filename: 'certificate-requests',
+      sheetName: 'Certificate Requests',
+      columns: [
+        { header: 'Certificate No', value: (c: any) => c.certificateNumber || 'PENDING' },
+        { header: 'Type', value: (c: any) => c.certificateType || '' },
+        { header: 'Roll Number', value: (c: any) => c.student?.rollNumber || '' },
+        { header: 'Student Name', value: (c: any) => `${c.student?.firstName || ''} ${c.student?.lastName || ''}`.trim() },
+        { header: 'Program', value: (c: any) => c.student?.program?.name || '' },
+        { header: 'Status', value: (c: any) => c.status || 'Pending' },
+        { header: 'Requested On', value: (c: any) => formatDateDDMMYYYY(c.createdAt) },
+      ],
+      rows,
     });
   }
 
@@ -1560,7 +2130,8 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
         category: dto.category || 'Academic',
         subject: dto.subject,
         description: dto.description,
-        status: 'In Progress',
+        priority: ['Low', 'Normal', 'Medium', 'High', 'Urgent', 'Emergency'].includes(String(dto.priority)) ? String(dto.priority) : 'Normal',
+        status: 'Open',
         resolutionRemarks: null,
       },
     });
@@ -1611,14 +2182,23 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
     return updated;
   }
 
+  /** One-way owner key for anonymous feedback: the student can find their own rows, staff cannot tell who wrote them. */
+  private feedbackOwnerHash(tenantId: string, studentId: string) {
+    const secret = process.env.JWT_SECRET || 'unilms-feedback';
+    return crypto.createHmac('sha256', secret).update(`${tenantId}:${studentId}`).digest('hex');
+  }
+
   async getFeedbacks(tenantId: string, studentId?: string) {
-    return this.prisma.studentFeedback.findMany({
+    const rows = await this.prisma.studentFeedback.findMany({
       where: {
         tenantId,
-        ...(studentId ? { studentId } : {}),
+        ...(studentId
+          ? { OR: [{ studentId }, { ownerHash: this.feedbackOwnerHash(tenantId, studentId) }] }
+          : {}),
       },
       orderBy: { createdAt: 'desc' },
     });
+    return rows.map(({ ownerHash, ...rest }: any) => rest);
   }
 
   async createFeedback(tenantId: string, dto: any) {
@@ -1629,16 +2209,18 @@ await assertSameTenant(this.prisma, tenantId, [['cohort', dto.cohortId !== undef
 // Linked records must belong to this institution.
 await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null, 'Subject']]);
 
+    const isAnon = dto.isAnonymous !== undefined ? Boolean(dto.isAnonymous) : true;
     const created = await this.prisma.studentFeedback.create({
       data: {
         tenantId,
-        studentId: targetStudentId,
+        studentId: isAnon ? null : targetStudentId,
         subjectId: dto.subjectId || null,
         subjectName: dto.subjectName || dto.subject || 'Subject Feedback',
         facultyName: dto.facultyName || dto.faculty || 'Faculty Member',
         rating: parseInt(String(dto.rating || 5), 10),
         comments: dto.comments || '',
-        isAnonymous: dto.isAnonymous !== undefined ? Boolean(dto.isAnonymous) : true,
+        isAnonymous: isAnon,
+        ownerHash: this.feedbackOwnerHash(tenantId, targetStudentId),
       },
     });
     await this.auditService?.log({
@@ -1649,7 +2231,8 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       recordId: created.id,
       recordLabel: `Feedback submitted: ${created.subjectName} (Rating ${created.rating}/5)`,
     });
-    return created;
+    const { ownerHash: _hidden, ...safe } = created as any;
+    return safe;
   }
 
   async getAcademicNotices(tenantId: string) {
@@ -1670,7 +2253,9 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
         tag: dto.tag || 'Official',
         tagColor: dto.tagColor || 'var(--primary)',
         description: String(dto.description ?? dto.content ?? ''),
-      },
+        ...(dto.publishDate ? { publishedAt: new Date(dto.publishDate) } : {}),
+        ...(dto.expiryDate ? { expiryDate: new Date(dto.expiryDate) } : {}),
+      } as any,
     });
     await this.auditService?.log({
       tenantId,
@@ -1697,6 +2282,8 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       data.category = String(dto.category ?? dto.targetAudience).slice(0, 100);
     }
     if (dto.tag !== undefined) data.tag = String(dto.tag).slice(0, 50);
+    if (dto.publishDate !== undefined && dto.publishDate) data.publishedAt = new Date(dto.publishDate);
+    if (dto.expiryDate !== undefined) data.expiryDate = dto.expiryDate ? new Date(dto.expiryDate) : null;
     const updated = await this.prisma.academicNotice.update({ where: { id }, data });
     await this.auditService?.log({
       tenantId,
@@ -1814,7 +2401,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       };
     }
 
-    const certRequests = await this.getCertificateRequests(tenantId, student.id);
+    const certRequests = (await this.getCertificateRequests(tenantId, student.id)) as any[];
     const complaints = await this.getComplaints(tenantId, student.id);
     const examRegistrations = await this.getExamRegistrations(tenantId, student.id);
 
@@ -1864,6 +2451,22 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
     const endDate = new Date(startDate);
     endDate.setFullYear(endDate.getFullYear() + durationYears);
 
+    // F12-20: the hostel room comes from the student's active hostel allocation.
+    let hostelRoom = 'Day Scholar';
+    try {
+      const allocation = await this.prisma.hostelAllocation.findFirst({
+        where: { tenantId, studentId: targetStudent.id, status: 'ACTIVE' },
+        include: { room: { include: { hostel: { select: { name: true } } } } },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (allocation?.room) {
+        const hostelName = (allocation.room as any).hostel?.name;
+        hostelRoom = hostelName ? `${hostelName} - Room ${allocation.room.roomNumber}` : `Room ${allocation.room.roomNumber}`;
+      }
+    } catch {
+      // Hostel module not set up for this college: keep Day Scholar.
+    }
+
     return {
       id: targetStudent.id,
       cardId: `ID-${targetStudent.rollNumber}`,
@@ -1881,9 +2484,10 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       currentSemester: targetStudent.currentSemester || 1,
       validFrom: startDate.toISOString().slice(0, 10),
       validUntil: endDate.toISOString().slice(0, 10),
+      validTo: endDate.toISOString().slice(0, 10),
       libraryMemberId: `LIB-${targetStudent.rollNumber}`,
       busPassId: `PASS-${targetStudent.rollNumber}`,
-      hostelRoom: (targetStudent as any).hostelRoom || 'Day Scholar',
+      hostelRoom,
       barcode: `*UNILMS-STD-${targetStudent.rollNumber}*`,
       qrVerificationUrl: `/credentials/student/${targetStudent.id}`,
       emergencyContact: 'Campus Health & Security Desk',
@@ -1932,8 +2536,27 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       orderBy: [{ dueAt: 'asc' }, { createdAt: 'desc' }],
     });
 
+    // Phase 2: the student's group for each group assignment and who submitted for it.
+    const groupSetIds = Array.from(new Set(assessments.filter((a: any) => a.isGroupAssignment && a.groupSetId).map((a: any) => a.groupSetId)));
+    const myGroups = groupSetIds.length
+      ? await this.prisma.studentGroupMember.findMany({
+          where: { tenantId, studentId, group: { groupSetId: { in: groupSetIds } } },
+          include: { group: { include: { members: { select: { studentId: true } } } } },
+        })
+      : [];
+    const groupBySet = new Map(myGroups.map((m) => [m.group.groupSetId, m.group]));
+    const peopleIds = Array.from(new Set([
+      ...myGroups.flatMap((m) => m.group.members.map((x) => x.studentId)),
+      ...assessments.map((a: any) => a.submissions[0]?.submittedByStudentId).filter(Boolean),
+    ]));
+    const people = peopleIds.length
+      ? await this.prisma.studentProfile.findMany({ where: { tenantId, id: { in: peopleIds as string[] } }, select: { id: true, rollNumber: true, firstName: true, lastName: true } })
+      : [];
+    const personName = new Map(people.map((p) => [p.id, `${p.firstName} ${p.lastName || ''}`.trim()]));
+
     const assignments = assessments.map((a) => {
       const sub = a.submissions[0] || null;
+      const grp: any = (a as any).isGroupAssignment && (a as any).groupSetId ? groupBySet.get((a as any).groupSetId) : null;
       const canSeeResults = canStudentViewQuizResults(a, sub?.status);
       const sanitizedSub = sanitizeStudentSubmission(a, sub);
       return {
@@ -1950,10 +2573,19 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
         allowLateSubmission: a.allowLateSubmission,
         examType: a.examType,
         submissionType: a.submissionType,
+        attachmentFileId: a.attachmentFileId || null,
+        attachmentName: a.attachmentName || null,
         videoUrl: a.videoUrl || null,
         durationMinutes: a.durationMinutes ?? null,
         resultsPublished: Boolean(a.resultsPublished),
         quizConfigJson: sanitizeQuizConfigForStudent(a.quizConfigJson, canSeeResults),
+        activityType: (a as any).activityType || 'STANDARD',
+        isGroupAssignment: Boolean((a as any).isGroupAssignment),
+        peerRatingEnabled: Boolean((a as any).peerRatingEnabled),
+        rubricJson: (a as any).rubricJson || null,
+        group: grp
+          ? { id: grp.id, name: grp.name, members: grp.members.map((m: any) => ({ id: m.studentId, name: personName.get(m.studentId) || '', isMe: m.studentId === studentId })) }
+          : null,
         submission: sanitizedSub
           ? {
               id: sanitizedSub.id,
@@ -1966,6 +2598,8 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
               score: sanitizedSub.score !== null && sanitizedSub.score !== undefined ? Number(sanitizedSub.score) : null,
               feedback: sanitizedSub.feedback,
               gradedAt: sanitizedSub.gradedAt,
+              rubricScores: (sub as any)?.rubricScoresJson || null,
+              submittedBy: (sub as any)?.submittedByStudentId ? personName.get((sub as any).submittedByStudentId) || null : null,
             }
           : null,
       };
@@ -1992,7 +2626,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       scopeFilter.push({ sectionId: null, cohortId: null, subjectId: { in: subjectIds } });
     }
 
-    if (scopeFilter.length === 0) {
+    if (scopeFilter.length === 0 || subjectIds.length === 0) {
       return { materials: [], subjects, setupIssue };
     }
 
@@ -2000,6 +2634,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       where: {
         tenantId,
         status: { equals: 'active', mode: 'insensitive' },
+        subjectId: { in: subjectIds },
         OR: scopeFilter,
       },
       include: {
@@ -2109,7 +2744,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       subModule: 'Student Leave',
       action: 'CREATE',
       recordId: created.id,
-      recordLabel: `Leave Request (${created.sessions}): ${fromDate.toISOString().slice(0, 10)} to ${toDate.toISOString().slice(0, 10)}`,
+      recordLabel: `Leave Request (${created.sessions}): ${formatDmy(fromDate)} to ${formatDmy(toDate)}`,
     });
 
     return created;
@@ -2143,8 +2778,12 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
     const allocs = await this.prisma.facultySubjectAllocation.findMany({
       where: {
         tenantId,
-        sectionId: student.sectionId,
         subjectId: { in: subjects.map((s) => s.id) },
+        OR: [
+          { sectionId: student.sectionId },
+          ...(student.cohortId ? [{ cohortId: student.cohortId, sectionId: null }] : []),
+          { electiveClassId: { not: null } },
+        ],
       },
       include: {
         staff: {
@@ -2184,7 +2823,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
     return { teachers, setupIssue: null };
   }
 
-  async listParents(tenantId: string, studentId?: string, user?: any) {
+  async listParents(tenantId: string, studentId?: string, user?: any, query?: any) {
     const role = String(user?.baseRole || user?.role || '').toUpperCase().replace(/-/g, '_');
     const isAdmin =
       role === 'SUPER_ADMIN' ||
@@ -2206,7 +2845,7 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
         },
         select: { id: true },
       });
-      if (!staff) return [];
+      if (!staff) return isPagedRequest(query) ? pagedResult([], 0, 1, 25) : [];
       const [allocs, hodDept] = await Promise.all([
         this.prisma.facultySubjectAllocation.findMany({
           where: { tenantId, staffId: staff.id },
@@ -2221,30 +2860,94 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       const orClauses: any[] = [];
       if (sectionIds.length > 0) orClauses.push({ sectionId: { in: sectionIds } });
       if (hodDept?.id) orClauses.push({ program: { departmentId: hodDept.id } });
-      if (orClauses.length === 0) return [];
+      if (orClauses.length === 0) return isPagedRequest(query) ? pagedResult([], 0, 1, 25) : [];
       studentFilter = orClauses.length === 1 ? orClauses[0] : { OR: orClauses };
     }
 
-    return this.prisma.parentProfile.findMany({
-      where: {
-        tenantId,
-        ...(studentId ? { studentId } : {}),
-        ...(studentFilter ? { student: studentFilter } : {}),
-      },
-      include: {
-        student: {
-          select: {
-            id: true,
-            rollNumber: true,
-            firstName: true,
-            lastName: true,
-            program: { select: { name: true } },
-            section: { select: { name: true } },
-          },
+    const where: any = {
+      tenantId,
+      ...(studentId ? { studentId } : {}),
+      ...(studentFilter ? { student: studentFilter } : {}),
+    };
+
+    const paged = isPagedRequest(query);
+    if (paged && query?.search) {
+      const s = String(query.search).trim();
+      where.OR = [
+        { fatherName: { contains: s, mode: 'insensitive' } },
+        { motherName: { contains: s, mode: 'insensitive' } },
+        { email: { contains: s, mode: 'insensitive' } },
+        { phone: { contains: s, mode: 'insensitive' } },
+        { student: { firstName: { contains: s, mode: 'insensitive' } } },
+        { student: { lastName: { contains: s, mode: 'insensitive' } } },
+        { student: { rollNumber: { contains: s, mode: 'insensitive' } } },
+      ];
+    }
+
+    const include = {
+      student: {
+        select: {
+          id: true,
+          rollNumber: true,
+          firstName: true,
+          lastName: true,
+          program: { select: { name: true } },
+          section: { select: { name: true } },
         },
-        user: { select: { id: true, email: true, status: true, mustChangePassword: true } },
       },
-      orderBy: { createdAt: 'desc' },
+      user: { select: { id: true, email: true, status: true, mustChangePassword: true } },
+    };
+
+    if (!paged) {
+      return this.prisma.parentProfile.findMany({
+        where,
+        include,
+        orderBy: { createdAt: 'desc' },
+      });
+    }
+
+    const { page, pageSize, skip, take, orderBy } = parsePaging(
+      query,
+      ['createdAt', 'fatherName'],
+      'createdAt:desc',
+    );
+    const [items, total] = await Promise.all([
+      this.prisma.parentProfile.findMany({ where, include, orderBy, skip, take }),
+      this.prisma.parentProfile.count({ where }),
+    ]);
+
+    return pagedResult(items, total, page, pageSize);
+  }
+
+  async exportParents(tenantId: string, user: any, query: any, res: any) {
+    const rows = (await this.listParents(tenantId, undefined, user, {
+      ...(query || {}),
+      page: undefined,
+    })) as any[];
+    const search = String(query?.search || '').trim().toLowerCase();
+    const filtered = search
+      ? rows.filter((p: any) =>
+          [p.fatherName, p.motherName, p.email, p.phone, p.student?.rollNumber, p.student?.firstName, p.student?.lastName]
+            .filter(Boolean)
+            .some((v) => String(v).toLowerCase().includes(search)),
+        )
+      : rows;
+
+    return sendTabularExport(res, {
+      format: query?.format === 'csv' ? 'csv' : 'xlsx',
+      filename: 'parent-accounts',
+      sheetName: 'Parent Accounts',
+      columns: [
+        { header: 'Guardian Name', value: (p: any) => p.fatherName || '' },
+        { header: 'Mother Name', value: (p: any) => p.motherName || '' },
+        { header: 'Email', value: (p: any) => p.email || '' },
+        { header: 'Phone', value: (p: any) => p.phone || '' },
+        { header: 'Relationship', value: (p: any) => p.relationship || 'Parent' },
+        { header: 'Student Roll No', value: (p: any) => p.student?.rollNumber || '' },
+        { header: 'Student Name', value: (p: any) => `${p.student?.firstName || ''} ${p.student?.lastName || ''}`.trim() },
+        { header: 'Status', value: (p: any) => (p.user?.status === 'active' ? 'Active' : p.user?.status || 'Linked') },
+      ],
+      rows: filtered,
     });
   }
 
@@ -2449,5 +3152,106 @@ await assertSameTenant(this.prisma, tenantId, [['subject', dto.subjectId || null
       email: parent.email,
       temporaryPassword: plainPassword,
     };
+  }
+
+  async getApaarStatusReport(tenantId: string, query?: { cohortId?: string; search?: string }) {
+    const cohorts = await this.prisma.cohort.findMany({
+      where: { tenantId },
+      include: { program: { select: { name: true, code: true } } },
+      orderBy: { name: 'asc' },
+    });
+
+    const students = await this.prisma.studentProfile.findMany({
+      where: {
+        tenantId,
+        status: { notIn: ['Discontinued'] },
+        ...(query?.cohortId && query.cohortId !== 'ALL' ? { cohortId: query.cohortId } : {}),
+      },
+      select: {
+        id: true,
+        rollNumber: true,
+        universityRegNo: true,
+        apaarId: true,
+        firstName: true,
+        lastName: true,
+        email: true,
+        phone: true,
+        cohortId: true,
+        currentSemester: true,
+        program: { select: { name: true, code: true } },
+        cohort: { select: { id: true, name: true } },
+        section: { select: { name: true } },
+      },
+      orderBy: { rollNumber: 'asc' },
+    });
+
+    const batchMap = new Map<string, { cohortId: string; cohortName: string; programName: string; total: number; withApaar: number; missingApaar: number }>();
+    for (const c of cohorts) {
+      batchMap.set(c.id, {
+        cohortId: c.id,
+        cohortName: c.name,
+        programName: c.program?.name || '',
+        total: 0,
+        withApaar: 0,
+        missingApaar: 0,
+      });
+    }
+
+    let withApaar = 0;
+    let missingApaar = 0;
+    const missingAll: any[] = [];
+
+    for (const s of students) {
+      const hasApaar = Boolean(s.apaarId && /^\d{12}$/.test(s.apaarId));
+      if (hasApaar) withApaar++;
+      else {
+        missingApaar++;
+        missingAll.push(s);
+      }
+      if (s.cohortId && batchMap.has(s.cohortId)) {
+        const b = batchMap.get(s.cohortId)!;
+        b.total++;
+        if (hasApaar) b.withApaar++;
+        else b.missingApaar++;
+      }
+    }
+
+    const search = String(query?.search || '').trim().toLowerCase();
+    const missingStudents = search
+      ? missingAll.filter((s) =>
+          [s.rollNumber, s.firstName, s.lastName, s.email, s.phone]
+            .filter(Boolean)
+            .some((v) => String(v).toLowerCase().includes(search)),
+        )
+      : missingAll;
+
+    return {
+      totalStudents: students.length,
+      withApaar,
+      missingApaar,
+      byBatch: Array.from(batchMap.values()).filter((b) => b.total > 0),
+      missingStudents,
+    };
+  }
+
+  async exportApaarMissing(tenantId: string, query: any, res: any) {
+    const report = await this.getApaarStatusReport(tenantId, query);
+    return sendTabularExport(res, {
+      format: query?.format === 'csv' ? 'csv' : 'xlsx',
+      filename: 'apaar-missing-students',
+      sheetName: 'APAAR Missing',
+      columns: [
+        { header: 'Roll Number', value: (s: any) => s.rollNumber || '' },
+        { header: 'University Reg No', value: (s: any) => s.universityRegNo || '' },
+        { header: 'Student Name', value: (s: any) => `${s.firstName || ''} ${s.lastName || ''}`.trim() },
+        { header: 'Program', value: (s: any) => s.program?.name || '' },
+        { header: 'Batch', value: (s: any) => s.cohort?.name || '' },
+        { header: 'Section', value: (s: any) => s.section?.name || '' },
+        { header: 'Semester', value: (s: any) => s.currentSemester || '' },
+        { header: 'Email', value: (s: any) => s.email || '' },
+        { header: 'Phone', value: (s: any) => s.phone || '' },
+      ],
+      rows: report.missingStudents,
+    });
   }
 }

@@ -25,7 +25,10 @@ export const STANDARD_ACCESS_GROUPS: StandardAccessGroupDefinition[] = [
   {
     name: 'Accounts Officer / Fee Cashier',
     description: 'Fee collection, receipts, invoices, dues and the accounts day book.',
-    permissions: ['fee_invoices', 'fee_collect', 'fee_dues', 'fee_reports', 'acc_view', 'acc_vouchers'],
+    permissions: [
+      'fee_invoices', 'fee_collect', 'fee_dues', 'fee_reports', 'fee_structures', 'fee_discounts',
+      'acc_view', 'acc_vouchers', 'acc_heads', 'acc_banks', 'acc_tally',
+    ],
   },
   {
     name: 'Admissions Counselor',
@@ -34,8 +37,19 @@ export const STANDARD_ACCESS_GROUPS: StandardAccessGroupDefinition[] = [
   },
   {
     name: 'Examinations Assistant',
-    description: 'Exam schedules, hall tickets, backlog registrations and revaluation.',
-    permissions: ['exam_schedule', 'exam_hallticket', 'exam_backlogs', 'exam_revaluation'],
+    description: 'Exam schedules, hall tickets, seating, external marks entry, backlog registrations and revaluation processing.',
+    permissions: [
+      'exam_schedule', 'exam_hallticket', 'exam_seating', 'exam_marks_entry',
+      'exam_backlogs', 'exam_revaluation',
+    ],
+  },
+  {
+    name: 'Controller of Examinations',
+    description: 'Full examination cell authority including result publishing, grace marks, moderation and official transcripts.',
+    permissions: [
+      'exam_schedule', 'exam_hallticket', 'exam_seating', 'exam_marks_entry',
+      'exam_ratify', 'exam_backlogs', 'exam_revaluation',
+    ],
   },
   {
     name: 'Hostel Warden',
@@ -54,8 +68,8 @@ export const STANDARD_ACCESS_GROUPS: StandardAccessGroupDefinition[] = [
   },
   {
     name: 'HR Operations Executive',
-    description: 'Employee records, staff leave approval and staff attendance logs.',
-    permissions: ['hr_employees', 'hr_leaves', 'hr_attendance', 'staff_view', 'staff_manage'],
+    description: 'Employee records, staff leave approval, staff attendance logs and payroll.',
+    permissions: ['hr_employees', 'hr_leaves', 'hr_attendance', 'hr_attendance_devices', 'hr_payroll', 'staff_view', 'staff_manage'],
   },
   {
     name: 'Training & Placement Officer (TPO)',
@@ -68,6 +82,34 @@ export const STANDARD_ACCESS_GROUPS: StandardAccessGroupDefinition[] = [
     permissions: ['sys_users', 'sys_audit_logs'],
   },
   {
+    name: 'Principal',
+    description: 'Institution head: dashboards, reports, approvals for HOD leave, concessions and result publishing.',
+    permissions: [
+      'mis_executive_cockpit', 'mis_financial_reports', 'mis_academic_reports', 'mis_compliance_naac', 'iqac_manage',
+      'acad_syllabus', 'acad_faculty', 'acad_attendance',
+      'acad_obe', 'acad_attainment', 'acad_student_analysis', 'acad_risk_alerts',
+      'stu_view', 'exam_schedule', 'exam_results', 'fee_reports', 'acc_view',
+      // N2-08: no payroll access, so staff salaries stay hidden from the Principal.
+      'hr_leaves', 'staff_view', 'adm_reports', 'adm_funnel',
+      // Principal is a view-only oversight role: reports and project lists, no editing.
+      'acad_teaching_report', 'acad_projects_view',
+    ],
+  },
+  {
+    name: 'IQAC Coordinator',
+    description: 'NAAC/NBA/NIRF dashboards, accreditation evidence upload, OBE reports and surveys.',
+    permissions: [
+      'mis_academic_reports', 'mis_compliance_naac', 'iqac_manage',
+      'acad_obe', 'acad_attainment', 'acad_student_analysis', 'acad_syllabus',
+      'acad_teaching_methods', 'acad_teaching_report', 'acad_projects_view',
+    ],
+  },
+  {
+    name: 'Stores & Purchase',
+    description: 'Stores inventory, indents, purchase orders, GRN, stock and asset register.',
+    permissions: ['stores_view', 'stores_manage', 'assets_manage'],
+  },
+  {
     name: ADMIN_GROUP_NAME,
     description: 'Full control of every module and setting in the institution.',
     permissions: [],
@@ -78,7 +120,9 @@ export const STANDARD_ACCESS_GROUPS: StandardAccessGroupDefinition[] = [
     description: 'Department leadership: faculty allocation, syllabus, OBE, attendance and marks oversight.',
     permissions: [
       'acad_syllabus', 'acad_faculty', 'acad_attendance', 'acad_obe', 'acad_attainment',
-      'acad_student_analysis', 'acad_risk_alerts', 'stu_view', 'exam_marks_entry', 'lms_progress',
+      'acad_student_analysis', 'acad_risk_alerts', 'stu_view', 'lms_progress',
+      // Teaching methods report and projects: the services limit a HOD to their own department.
+      'acad_teaching_report', 'acad_projects',
     ],
   },
   {
@@ -90,7 +134,7 @@ export const STANDARD_ACCESS_GROUPS: StandardAccessGroupDefinition[] = [
     name: FACULTY_GROUP_NAME,
     description: 'Teaching: attendance, internal marks, assignments, quizzes and study materials.',
     permissions: [
-      'acad_attendance', 'acad_obe', 'exam_marks_entry',
+      'acad_attendance', 'acad_obe',
       'lms_courses', 'lms_materials', 'lms_assignments', 'lms_quizzes', 'lms_progress',
     ],
   },

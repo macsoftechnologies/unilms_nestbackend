@@ -1,5 +1,6 @@
 import { Module, MiddlewareConsumer, NestModule } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
+import { ScheduleModule } from '@nestjs/schedule';
 import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { TenantMiddleware } from './common/middleware/tenant.middleware';
 import { AuditContextMiddleware } from './common/audit/audit-context.middleware';
@@ -13,6 +14,7 @@ import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { TenantBindingGuard } from './common/guards/tenant-binding.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { ModuleAccessGuard } from './common/guards/module-access.guard';
+import { LmsFeatureGuard } from './common/guards/lms-feature.guard';
 import { AuthModule } from './modules/auth/auth.module';
 import { TenantsModule } from './modules/tenants/tenants.module';
 import { SuperAdminModule } from './modules/superadmin/superadmin.module';
@@ -31,6 +33,9 @@ import { TransportModule } from './modules/transport/transport.module';
 import { LibraryModule } from './modules/library/library.module';
 import { FrontOfficeModule } from './modules/front-office/front-office.module';
 import { FacultyModule } from './modules/faculty/faculty.module';
+import { TeachingMethodsModule } from './modules/teaching-methods/teaching-methods.module';
+import { LearningActivitiesModule } from './modules/learning-activities/learning-activities.module';
+import { ProjectsModule } from './modules/projects/projects.module';
 import { LmsModule } from './modules/lms/lms.module';
 import { CbtModule } from './modules/cbt/cbt.module';
 import { ParentModule } from './modules/parent/parent.module';
@@ -38,6 +43,19 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { PlacementsModule } from './modules/placements/placements.module';
 import { FilesModule } from './modules/files/files.module';
 import { CareerModule } from './modules/career/career.module';
+import { InterviewModule } from './modules/interview/interview.module';
+import { DataImportModule } from './modules/data-import/data-import.module';
+import { MentoringModule } from './modules/mentoring/mentoring.module';
+import { SurveysModule } from './modules/surveys/surveys.module';
+import { EventsModule } from './modules/events/events.module';
+import { ResearchModule } from './modules/research/research.module';
+import { AlumniModule } from './modules/alumni/alumni.module';
+import { DpdpModule } from './modules/dpdp/dpdp.module';
+import { AccreditationModule } from './modules/accreditation/accreditation.module';
+import { StaffAttendanceModule } from './modules/staff-attendance/staff-attendance.module';
+import { StoresModule } from './modules/stores/stores.module';
+import { OpsS5Module } from './modules/ops-s5/ops-s5.module';
+import { PlatformS5Module } from './modules/platform-s5/platform-s5.module';
 import { HealthController } from './modules/health/health.controller';
 
 @Module({
@@ -46,6 +64,7 @@ import { HealthController } from './modules/health/health.controller';
       isGlobal: true,
       envFilePath: '.env',
     }),
+    ScheduleModule.forRoot(),
     RedisModule,
     PrismaModule,
     AuditModule,
@@ -69,6 +88,9 @@ import { HealthController } from './modules/health/health.controller';
     LibraryModule,
     FrontOfficeModule,
     FacultyModule,
+    TeachingMethodsModule,
+    LearningActivitiesModule,
+    ProjectsModule,
     LmsModule,
     CbtModule,
     ParentModule,
@@ -76,6 +98,19 @@ import { HealthController } from './modules/health/health.controller';
     PlacementsModule,
     FilesModule,
     CareerModule,
+    InterviewModule,
+    DataImportModule,
+    MentoringModule,
+    OpsS5Module,
+    PlatformS5Module,
+    SurveysModule,
+    EventsModule,
+    ResearchModule,
+    AlumniModule,
+    DpdpModule,
+    AccreditationModule,
+    StaffAttendanceModule,
+    StoresModule,
   ],
   controllers: [HealthController],
   providers: [
@@ -98,6 +133,11 @@ import { HealthController } from './modules/health/health.controller';
     {
       provide: APP_GUARD,
       useClass: ModuleAccessGuard,
+    },
+    // 3c. Per-feature LMS switch enforcement
+    {
+      provide: APP_GUARD,
+      useClass: LmsFeatureGuard,
     },
     // 4. Fourth: Populate Audit Request Context after Auth/Tenant Guards
     {

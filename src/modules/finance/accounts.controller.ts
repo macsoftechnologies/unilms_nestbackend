@@ -7,8 +7,10 @@ import {
   Body,
   Param,
   Query,
+  Res,
   UnauthorizedException,
 } from '@nestjs/common';
+import { Response } from 'express';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
 import { AccountsService } from './accounts.service';
 import { CurrentTenant } from '../../common/decorators/current-tenant.decorator';
@@ -123,6 +125,18 @@ export class AccountsController {
     return this.accountsService.findTransactions(tenantId, query);
   }
 
+  @Get('transactions/export')
+  @ApiOperation({ summary: 'Export financial voucher transactions as Excel/CSV' })
+  async exportTransactions(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Query() query: any,
+    @Res() res: Response,
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.accountsService.exportTransactions(tenantId, query, res);
+  }
+
   @Post('transactions')
   @ApiOperation({ summary: 'Post new financial voucher transaction with automatic bank balance update' })
   async createTransaction(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
@@ -142,11 +156,28 @@ export class AccountsController {
     return this.accountsService.updateTransaction(tenantId, id, dto);
   }
 
-  @Delete('transactions/:id')
-  @ApiOperation({ summary: 'Void / delete financial transaction and revert balance change' })
-  async deleteTransaction(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Param('id') id: string) {
+  @Post('transactions/:id/reverse')
+  @ApiOperation({ summary: 'Reverse a financial transaction with an opposite voucher and reason' })
+  async reverseTransaction(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto: { reason?: string },
+  ) {
     const tenantId = this.getTenantId(tenant, user);
-    return this.accountsService.deleteTransaction(tenantId, id);
+    return this.accountsService.reverseTransaction(tenantId, id, dto?.reason);
+  }
+
+  @Delete('transactions/:id')
+  @ApiOperation({ summary: 'Reverse financial transaction and revert balance change' })
+  async deleteTransaction(
+    @CurrentTenant() tenant: Tenant,
+    @CurrentUser() user: any,
+    @Param('id') id: string,
+    @Body() dto?: { reason?: string },
+  ) {
+    const tenantId = this.getTenantId(tenant, user);
+    return this.accountsService.deleteTransaction(tenantId, id, dto?.reason);
   }
 
   // --- 5. Daybook Register ---
