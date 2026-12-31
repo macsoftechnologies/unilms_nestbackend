@@ -2875,10 +2875,10 @@ export class FacultyService {
     if (this.sms) {
       const sms = this.sms;
       const fromText = new Date(leave.fromDate).toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' });
-      setImmediate(async () => {
+      setTimeout(async () => {
         const to = await sms.studentAndParentRecipients(tenantId, [leave.student.id]).catch(() => []);
         await sms.sendEvent(tenantId, 'LEAVE_DECISION', to, [leave.student.firstName || 'Student', fromText, decision.toLowerCase()]);
-      });
+      }, 0);
     }
 
     return updated;

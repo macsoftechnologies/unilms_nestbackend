@@ -240,7 +240,7 @@ export class SmsService {
 
   /** Fire-and-forget helper for request handlers: the user's action never waits for or fails on SMS. */
   sendLater(tenantId: string, event: Exclude<SmsEventCode, 'TEST'>, recipients: SmsRecipient[], vars: string[] | ((r: SmsRecipient) => string[]), opts?: { dedupeToday?: boolean }) {
-    setImmediate(() => { void this.sendEvent(tenantId, event, recipients, vars, opts); });
+    setTimeout(() => { void this.sendEvent(tenantId, event, recipients, vars, opts); }, 0);
   }
 
   async sendTest(tenantId: string, dto: any, user: any) {

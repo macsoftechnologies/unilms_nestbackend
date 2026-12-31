@@ -30,7 +30,7 @@ export class ExaminationsService {
   private smsExamAudience(tenantId: string, exam: { id: string; title: string; programId?: string | null; semester?: number | null; startDate?: Date | null }, event: 'EXAM_ANNOUNCED' | 'RESULTS_PUBLISHED', fromMarks = false) {
     if (!this.sms) return;
     const sms = this.sms;
-    setImmediate(async () => {
+    setTimeout(async () => {
       try {
         if (!(await sms.isEventOn(tenantId, event))) return;
         let studentIds: string[] = [];
@@ -49,7 +49,7 @@ export class ExaminationsService {
           : [exam.title, tenant?.name || 'College'];
         await sms.sendEvent(tenantId, event, recipients, vars);
       } catch { /* logged inside SmsService */ }
-    });
+    }, 0);
   }
 
   private async ensureAcademicYearBelongsToTenant(tenantId: string, academicYear: string) {
@@ -122,6 +122,11 @@ export class ExaminationsService {
       throw new BadRequestException('Exam end date cannot be before start date.');
     }
 
+    await assertSameTenant(this.prisma, tenantId, [
+      ['program', dto.programId || null, 'Program'],
+      ['regulation', dto.regulationId || null, 'Regulation'],
+    ]);
+
     const created = await this.prisma.exam.create({
       data: {
         tenantId,
@@ -173,6 +178,13 @@ export class ExaminationsService {
         ? parseInt((dto.term.match(/\d+/) || [''])[0], 10) || existing.semester
         : existing.semester;
 
+    const nextProgramId = dto.programId !== undefined ? (dto.programId || null) : (existing as any).programId;
+    const nextRegulationId = dto.regulationId !== undefined ? (dto.regulationId || null) : (existing as any).regulationId;
+    await assertSameTenant(this.prisma, tenantId, [
+      ['program', nextProgramId, 'Program'],
+      ['regulation', nextRegulationId, 'Regulation'],
+    ]);
+
     const updated = await this.prisma.exam.update({
       where: { id },
       data: {
@@ -181,8 +193,8 @@ export class ExaminationsService {
         academicYear: academicYear || existing.academicYear,
         semester: parsedTermSem,
         examFee: dto.examFee !== undefined && dto.examFee !== '' ? Number(dto.examFee) : existing.examFee,
-        programId: dto.programId !== undefined ? (dto.programId || null) : (existing as any).programId,
-        regulationId: dto.regulationId !== undefined ? (dto.regulationId || null) : (existing as any).regulationId,
+        programId: nextProgramId,
+        regulationId: nextRegulationId,
         description: dto.description !== undefined ? (dto.description || null) : (existing as any).description,
         startDate: dto.startDate ? new Date(dto.startDate) : existing.startDate,
         endDate: dto.endDate ? new Date(dto.endDate) : existing.endDate,

@@ -882,11 +882,11 @@ export class FinanceService {
       const amountText = Number(amount).toLocaleString('en-IN');
       const dateText = formatDateDDMMYYYY(payment.paidAt || new Date());
       const sms = this.sms;
-      setImmediate(async () => {
+      setTimeout(async () => {
         const parents = (await sms.parentRecipients(tenantId, [invoice.studentId]).catch(() => [])).filter((r) => r.phone);
         const to = parents.length ? parents : [{ phone: invoice.student?.phone, name: studentName }];
         await sms.sendEvent(tenantId, 'PAYMENT_RECEIVED', to, [amountText, studentName, rcptNum, dateText]);
-      });
+      }, 0);
     }
 
     return {

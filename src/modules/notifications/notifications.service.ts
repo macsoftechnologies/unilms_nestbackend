@@ -17,7 +17,7 @@ export class NotificationsService {
   private smsBroadcast(tenantId: string, audience: string, data: any, title: string) {
     if (!this.sms) return;
     const sms = this.sms;
-    setImmediate(async () => {
+    setTimeout(async () => {
       try {
         if (!(await sms.isEventOn(tenantId, 'BROADCAST'))) return;
         const active = { in: ['Active', 'active', 'ACTIVE'] };
@@ -36,7 +36,7 @@ export class NotificationsService {
         const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true } });
         await sms.sendEvent(tenantId, 'BROADCAST', recipients, [String(title).slice(0, 30), tenant?.name || 'College']);
       } catch { /* logged inside SmsService */ }
-    });
+    }, 0);
   }
 
   async findNotifications(tenantId: string, userId?: string, unreadOnly = false) {
