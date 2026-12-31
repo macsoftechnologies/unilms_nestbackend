@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException, ForbiddenException, InternalServerErrorException, Optional } from '@nestjs/common';
+import { SmsService } from '../sms/sms.service';
 import * as fs from 'fs';
 import * as path from 'path';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -22,7 +23,34 @@ export class ExaminationsService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly auditService?: AuditService,
+    @Optional() private readonly sms?: SmsService,
   ) {}
+
+  /** Version 1.1: SMS to students (and parents) of the exam's programme and semester. Never blocks the action. */
+  private smsExamAudience(tenantId: string, exam: { id: string; title: string; programId?: string | null; semester?: number | null; startDate?: Date | null }, event: 'EXAM_ANNOUNCED' | 'RESULTS_PUBLISHED', fromMarks = false) {
+    if (!this.sms) return;
+    const sms = this.sms;
+    setImmediate(async () => {
+      try {
+        if (!(await sms.isEventOn(tenantId, event))) return;
+        let studentIds: string[] = [];
+        if (fromMarks) {
+          const marks = await this.prisma.examMark.findMany({ where: { tenantId, schedule: { examId: exam.id } }, select: { studentId: true }, distinct: ['studentId'] });
+          studentIds = marks.map((m) => m.studentId).filter(Boolean) as string[];
+        } else if (exam.programId) {
+          const st = await this.prisma.studentProfile.findMany({ where: { tenantId, programId: exam.programId, currentSemester: exam.semester || undefined, status: { in: ['Active', 'active', 'ACTIVE'] } }, select: { id: true } });
+          studentIds = st.map((s) => s.id);
+        }
+        if (!studentIds.length) return;
+        const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true } });
+        const recipients = await sms.studentAndParentRecipients(tenantId, studentIds);
+        const vars = event === 'EXAM_ANNOUNCED'
+          ? [exam.title, exam.startDate ? new Date(exam.startDate).toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' }) : 'the announced date']
+          : [exam.title, tenant?.name || 'College'];
+        await sms.sendEvent(tenantId, event, recipients, vars);
+      } catch { /* logged inside SmsService */ }
+    });
+  }
 
   private async ensureAcademicYearBelongsToTenant(tenantId: string, academicYear: string) {
     const year = await this.prisma.academicYear.findFirst({
@@ -122,6 +150,7 @@ export class ExaminationsService {
       recordId: created.id,
       recordLabel: `Exam: ${created.title} (${created.examType}, Sem ${created.semester})`,
     });
+    this.smsExamAudience(tenantId, created, 'EXAM_ANNOUNCED');
     return created;
   }
 
@@ -262,6 +291,7 @@ export class ExaminationsService {
       oldValue: String(existing.resultsPublished),
       newValue: String(published),
     });
+    if (published && !existing.resultsPublished) this.smsExamAudience(tenantId, existing, 'RESULTS_PUBLISHED', true);
 
     return updated;
   }

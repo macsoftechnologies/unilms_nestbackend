@@ -1,4 +1,5 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { Optional, BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { SmsService } from '../sms/sms.service';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../prisma/prisma.service';
 import { MailerService } from './mailer.service';
@@ -13,6 +14,7 @@ export class ScheduledJobsService {
     private readonly prisma: PrismaService,
     private readonly mailer: MailerService,
     private readonly financeService: FinanceService,
+    @Optional() private readonly sms?: SmsService,
   ) {}
 
   private todayStr(): string {
@@ -125,7 +127,7 @@ export class ScheduledJobsService {
         this.prisma.studentInvoice.findMany({
           where: { balanceAmount: { gt: 0 }, status: { in: ['PENDING', 'PARTIAL', 'OVERDUE'] }, ...(onlyTenantId ? { tenantId: onlyTenantId } : {}) },
           include: {
-            student: { select: { firstName: true, lastName: true, email: true, parentEmail: true } },
+            student: { select: { id: true, firstName: true, lastName: true, email: true, parentEmail: true, phone: true } },
             tenant: { select: { name: true } },
           },
           take: 500,
@@ -143,9 +145,22 @@ export class ScheduledJobsService {
       ]);
 
       let feeEmails = 0;
+      let feeSms = 0;
       for (const inv of invoices) {
         const diffDays = Math.round((new Date(inv.dueDate).getTime() - now.getTime()) / 86400000);
         const shouldRemind = diffDays === 7 || diffDays === 0 || (diffDays < 0 && Math.abs(diffDays) % 15 === 0);
+        // Version 1.1: the same reminder by SMS to student and parent, when the college switched it on.
+        if (shouldRemind && this.sms && inv.student?.id) {
+          const event = diffDays >= 0 ? 'FEE_DUE' : 'FEE_OVERDUE';
+          if (await this.sms.isEventOn(inv.tenantId, event)) {
+            const to = await this.sms.studentAndParentRecipients(inv.tenantId, [inv.student.id]);
+            const r = await this.sms.sendEvent(inv.tenantId, event, to, [
+              inv.student.firstName || 'Student', inv.invoiceNumber, Number(inv.balanceAmount).toLocaleString('en-IN'),
+              new Date(inv.dueDate).toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' }),
+            ]);
+            feeSms += r.sent;
+          }
+        }
         const to = inv.student?.email || inv.student?.parentEmail;
         if (shouldRemind && to) {
           await this.mailer.sendMail({
@@ -172,7 +187,7 @@ export class ScheduledJobsService {
         }
       }
 
-      return `Sent ${feeEmails} fee reminder(s) and ${libEmails} library overdue email(s).`;
+      return `Sent ${feeEmails} fee reminder(s) and ${libEmails} library overdue email(s)${feeSms ? `; ${feeSms} fee SMS` : ''}.`;
     }, onlyTenantId);
   }
 
@@ -281,8 +296,42 @@ export class ScheduledJobsService {
       .slice(0, 50);
   }
 
+  /**
+   * Version 1.1, daily 17:00 IST: one SMS per student who was absent in any class today, to the parent.
+   * Runs only for colleges that switched on the "Student absent" SMS. Students on approved leave are not included.
+   */
+  @Cron('0 17 * * *', { timeZone: 'Asia/Kolkata' })
+  async runAbsentSmsJob(onlyTenantId?: string) {
+    if (process.env.RUN_JOBS === 'false' && !onlyTenantId) return;
+    return this.recordRun('SMS_ABSENT_ALERTS', async () => {
+      if (!this.sms) return 'SMS module not available.';
+      const ist = new Date(Date.now() + 330 * 60000);
+      const day = new Date(Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate()));
+      const dayEnd = new Date(day.getTime() + 86400000 - 1);
+      const dateText = `${String(ist.getUTCDate()).padStart(2, '0')}/${String(ist.getUTCMonth() + 1).padStart(2, '0')}/${ist.getUTCFullYear()}`;
+      const tenants = await this.prisma.tenant.findMany({ where: { deletedAt: null, ...(onlyTenantId ? { id: onlyTenantId } : {}) }, select: { id: true, name: true } });
+      let sent = 0; let colleges = 0;
+      for (const t of tenants) {
+        if (!(await this.sms.isEventOn(t.id, 'ABSENT'))) continue;
+        colleges++;
+        const rows = await this.prisma.periodAttendance.findMany({
+          where: { tenantId: t.id, status: 'ABSENT', session: { sessionDate: { gte: day, lte: dayEnd } } },
+          select: { studentId: true },
+          distinct: ['studentId'],
+        });
+        const ids = rows.map((r) => r.studentId).filter(Boolean) as string[];
+        if (!ids.length) continue;
+        const recipients = await this.sms.parentRecipients(t.id, ids);
+        const r = await this.sms.sendEvent(t.id, 'ABSENT', recipients, (x: any) => [x.studentName || 'Your ward', dateText, (t.name || 'College').slice(0, 30)], { dedupeToday: true });
+        sent += r.sent;
+      }
+      return colleges ? `Sent ${sent} absent SMS across ${colleges} college(s).` : 'No college has the absent SMS switched on.';
+    }, onlyTenantId);
+  }
+
   /** Manual run. A college admin's run covers only their own college. */
   async triggerJob(jobName: string, onlyTenantId?: string) {
+    if (jobName === 'SMS_ABSENT_ALERTS') return this.runAbsentSmsJob(onlyTenantId);
     if (jobName === 'LATE_FEES') return this.runLateFeesJob(onlyTenantId);
     if (jobName === 'VEHICLE_DOCUMENTS') return this.runVehicleDocsExpiryJob(onlyTenantId);
     if (jobName === 'ATTENDANCE_SHORTAGE') return this.runAttendanceShortageJob(onlyTenantId);

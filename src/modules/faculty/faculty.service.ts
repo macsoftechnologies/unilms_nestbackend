@@ -1,4 +1,5 @@
 import { formatDmy } from '../../common/helpers/date-format.helper';
+import { SmsService } from '../sms/sms.service';
 import { Injectable, NotFoundException, ForbiddenException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { getStaffSectionScope } from '../../common/helpers/staff-section-scope.helper';
@@ -17,6 +18,7 @@ export class FacultyService {
     private readonly access: AccessService,
     @Optional() private readonly auditService?: AuditService,
     @Optional() private readonly teachingMethods?: TeachingMethodsService,
+    @Optional() private readonly sms?: SmsService,
   ) {}
 
   /** Teaching-method fields sent with a class (all optional; ignored when the college switched the feature off). */
@@ -2869,6 +2871,15 @@ export class FacultyService {
       newValue: decision,
       performedBy: staffName,
     });
+    // Version 1.1: leave decision SMS to the student and parent (only when the college switched it on).
+    if (this.sms) {
+      const sms = this.sms;
+      const fromText = new Date(leave.fromDate).toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' });
+      setImmediate(async () => {
+        const to = await sms.studentAndParentRecipients(tenantId, [leave.student.id]).catch(() => []);
+        await sms.sendEvent(tenantId, 'LEAVE_DECISION', to, [leave.student.firstName || 'Student', fromText, decision.toLowerCase()]);
+      });
+    }
 
     return updated;
   }

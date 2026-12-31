@@ -34,6 +34,11 @@ export class InterviewController {
     return id;
   }
 
+  private requireStudentId(user?: any): string {
+    if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
+    return user.studentId;
+  }
+
   private isSuperAdmin(user?: any): boolean {
     return String(user?.role || '').toUpperCase().replace(/-/g, '_') === 'SUPER_ADMIN';
   }
@@ -146,6 +151,84 @@ export class InterviewController {
   async getMySessions(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
     if (!user?.studentId) throw new ForbiddenException('Student profile not linked.');
     return this.interviewService.getMySessions(this.getTenantId(tenant, user), user.studentId);
+  }
+
+  // --- Question sets by department (student cards) + college switch ---
+  @Get('me/departments')
+  @Roles('STUDENT')
+  @RequiresModule('lms')
+  @RequiresLmsFeature('interviewPrep')
+  async myDepartments(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    return this.interviewService.getPracticeDepartments(this.getTenantId(tenant, user), this.requireStudentId(user));
+  }
+
+  @Get('settings')
+  @Roles('CAMPUS_ADMIN', 'STAFF')
+  async getSettings(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any) {
+    return this.interviewService.getCollegeSettings(this.getTenantId(tenant, user));
+  }
+
+  @Put('settings')
+  @Roles('CAMPUS_ADMIN', 'STAFF')
+  async saveSettings(@CurrentTenant() tenant: Tenant, @CurrentUser() user: any, @Body() dto: any) {
+    return this.interviewService.saveCollegeSettings(this.getTenantId(tenant, user), dto, user);
+  }
+
+  // --- CONTENT CREATORS: write questions and send them to departments ---
+  @Get('creator/context')
+  @Roles('CREATOR')
+  creatorContext(@CurrentUser() user: any) {
+    return this.interviewService.creatorContext(user);
+  }
+
+  @Get('creator/colleges/:tenantId/departments')
+  @Roles('CREATOR')
+  creatorDepartments(@CurrentUser() user: any, @Param('tenantId') tenantId: string) {
+    return this.interviewService.creatorCollegeDepartments(user, tenantId);
+  }
+
+  @Get('creator/questions')
+  @Roles('CREATOR')
+  creatorList(@CurrentUser() user: any, @Query() query: any) {
+    return this.interviewService.creatorListQuestions(user, query);
+  }
+
+  @Post('creator/questions')
+  @Roles('CREATOR')
+  creatorCreate(@CurrentUser() user: any, @Body() dto: any) {
+    return this.interviewService.creatorCreateQuestion(user, dto);
+  }
+
+  @Put('creator/questions/:id')
+  @Roles('CREATOR')
+  creatorUpdate(@CurrentUser() user: any, @Param('id') id: string, @Body() dto: any) {
+    return this.interviewService.creatorUpdateQuestion(user, id, dto);
+  }
+
+  @Patch('creator/questions/:id/active')
+  @Roles('CREATOR')
+  creatorActive(@CurrentUser() user: any, @Param('id') id: string, @Body('isActive') isActive: boolean) {
+    return this.interviewService.creatorSetActive(user, id, Boolean(isActive));
+  }
+
+  @Post('creator/questions/import')
+  @Roles('CREATOR')
+  creatorImport(@CurrentUser() user: any, @Body() dto: any) {
+    return this.interviewService.creatorImportCsv(user, dto);
+  }
+
+  @Get('creator/questions/template.csv')
+  @Roles('CREATOR')
+  creatorTemplate(@Res() res: Response) {
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Disposition', 'attachment; filename="interview_questions_template.csv"');
+    res.send(this.interviewService.getCsvTemplate());
+  }
+
+  @Put('creator/domains')
+  @Roles('CREATOR')
+  creatorSaveDomains(@CurrentUser() user: any, @Body() body: any) {
+    return this.interviewService.creatorSaveDomains(user, Array.isArray(body) ? body : body?.domains);
   }
 
   // --- DOMAINS & QUESTION BANK ---

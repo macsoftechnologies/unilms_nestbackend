@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import { SmsService } from '../sms/sms.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/audit/audit.service';
 import { assertLeaveAllowed } from '../../common/helpers/hr-policy.helper';
@@ -8,6 +9,7 @@ export class LeavesService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly auditService?: AuditService,
+    @Optional() private readonly sms?: SmsService,
   ) { }
 
   async findAll(tenantId: string, query?: { staffId?: string; status?: string; leaveType?: string }, currentUser?: any) {
@@ -165,6 +167,13 @@ export class LeavesService {
       newValue: updated.status,
       performedBy: currentUser?.email || approvedBy,
     });
+    // Version 1.1: leave decision SMS to the staff member (only when the college switched it on).
+    if (this.sms && (normStatus === 'approved' || normStatus === 'rejected') && existing.status !== updated.status) {
+      const from = existing.startDate;
+      this.sms.sendLater(tenantId, 'LEAVE_DECISION', [{ phone: existing.staff?.phone, name: existing.staff?.firstName }], [
+        existing.staff?.firstName || 'Staff', from ? new Date(from).toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' }) : '-', normStatus,
+      ]);
+    }
     return updated;
   }
 

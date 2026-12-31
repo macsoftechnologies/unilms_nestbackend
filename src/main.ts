@@ -33,7 +33,13 @@ async function bootstrap() {
   // ADMS biometric devices (eSSL / ZKTeco) POST plain-text ATTLOG payloads.
   app.use('/api/v1/hr/attendance/iclock', text({ type: '*/*', limit: bodyLimit }));
   app.use('/iclock', text({ type: '*/*', limit: bodyLimit }));
-  app.use(json({ limit: bodyLimit }));
+  // Razorpay webhooks are signed over the exact request bytes, so keep a copy of the raw body for them only.
+  app.use(json({
+    limit: bodyLimit,
+    verify: (req: any, _res, buf) => {
+      if (typeof req.originalUrl === 'string' && req.originalUrl.includes('/payments/razorpay/webhook/')) req.rawBody = Buffer.from(buf);
+    },
+  }));
   app.use(urlencoded({ extended: true, limit: bodyLimit }));
 
   // CORS Configuration: Dynamic whitelist supporting development, production domains, and env overrides

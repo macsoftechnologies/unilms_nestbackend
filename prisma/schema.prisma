@@ -3899,6 +3899,10 @@ model InterviewQuestion {
   videoUrl           String?           @db.Text
   isActive           Boolean           @default(true)
   createdBy          String?           @db.VarChar(255)
+  /// Content creator who wrote it (null for questions added by Super Admin earlier).
+  creatorId          String?           @db.Uuid
+  /// College questions only: departments that receive it. Empty = every department of the college.
+  targetDepartmentIds String[]         @default([]) @db.Uuid
   createdAt          DateTime          @default(now())
   updatedAt          DateTime          @updatedAt
 
@@ -3907,6 +3911,7 @@ model InterviewQuestion {
 
   @@index([domain, isActive], map: "interview_questions_domain_idx")
   @@index([tenantId], map: "interview_questions_tenant_idx")
+  @@index([creatorId], map: "interview_questions_creator_idx")
   @@map("interview_questions")
 }
 
@@ -3919,6 +3924,9 @@ model InterviewSession {
   type            String            @db.VarChar(20)
   difficulty      String            @db.VarChar(10)
   questionIds     String[]          @db.Uuid
+  /// Department whose question set the student chose (own or another, when the college allows it).
+  practiceDepartmentId   String?    @db.Uuid
+  practiceDepartmentName String?    @db.VarChar(255)
   profileSnapshot Json
   status          String            @default("IN_PROGRESS") @db.VarChar(20)
   mcqScore        Int               @default(0)
@@ -5521,4 +5529,63 @@ model ProjectDocument {
   @@index([tenantId])
   @@index([projectId])
   @@map("project_documents")
+}
+
+// ============================================================
+// Version 1.1: online fee payments (Razorpay, each college's own account) and SMS
+// ============================================================
+model OnlinePayment {
+  id                String    @id @default(uuid()) @db.Uuid
+  tenantId          String    @db.Uuid
+  studentId         String    @db.Uuid
+  payerUserId       String?   @db.Uuid
+  payerRole         String?   @db.VarChar(20)
+  provider          String    @default("RAZORPAY") @db.VarChar(20)
+  mode              String    @db.VarChar(10)
+  amount            Decimal   @db.Decimal(12, 2)
+  currency          String    @default("INR") @db.VarChar(5)
+  allocationsJson   Json
+  providerOrderId   String    @db.VarChar(64)
+  providerPaymentId String?   @db.VarChar(64)
+  method            String?   @db.VarChar(30)
+  status            String    @default("CREATED") @db.VarChar(30)
+  failureReason     String?   @db.Text
+  feePaymentIds     String[]  @default([]) @db.Uuid
+  receiptNumbers    String[]  @default([])
+  refundedAmount    Decimal   @default(0) @db.Decimal(12, 2)
+  refundNote        String?   @db.Text
+  refundRef         String?   @db.VarChar(100)
+  refundedAt        DateTime?
+  refundedBy        String?   @db.VarChar(255)
+  paidAt            DateTime?
+  lastCheckedAt     DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@unique([provider, providerOrderId])
+  @@index([tenantId, status])
+  @@index([tenantId, createdAt])
+  @@index([studentId])
+  @@map("online_payments")
+}
+
+model SmsLog {
+  id                String   @id @default(uuid()) @db.Uuid
+  tenantId          String   @db.Uuid
+  event             String   @db.VarChar(40)
+  provider          String   @db.VarChar(20)
+  phone             String   @db.VarChar(20)
+  recipientName     String?  @db.VarChar(255)
+  templateId        String?  @db.VarChar(64)
+  variables         String[] @default([])
+  status            String   @default("QUEUED") @db.VarChar(20)
+  providerMessageId String?  @db.VarChar(128)
+  error             String?  @db.Text
+  isTest            Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, event])
+  @@map("sms_logs")
 }

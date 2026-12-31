@@ -106,6 +106,11 @@ export const DEFAULT_DOMAINS: InterviewDomainConfig[] = [
   },
 ];
 
+function keywordMatches(hay: string, kw: string): boolean {
+  const esc = kw.toUpperCase().trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+  return new RegExp(`(^|[^A-Z0-9])${esc}([^A-Z0-9]|$)`).test(hay);
+}
+
 export function resolveDomainFromProgram(
   domains: InterviewDomainConfig[],
   programCode?: string | null,
@@ -115,7 +120,8 @@ export function resolveDomainFromProgram(
   const hay = `${programCode || ''} ${programName || ''} ${departmentName || ''}`.toUpperCase();
   for (const d of domains) {
     if (d.key === 'GENERAL') continue;
-    if ((d.programMatch || []).some((kw) => kw && hay.includes(kw.toUpperCase()))) {
+    // Whole words only: "CS" must not match inside "ELECTRONICS", nor "IT" inside "CIVIL ENGINEERING".
+    if ((d.programMatch || []).some((kw) => kw && keywordMatches(hay, kw))) {
       return d;
     }
   }

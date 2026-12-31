@@ -38,7 +38,7 @@ function parseCsvLine(line: string): string[] {
   return out;
 }
 
-export function parseInterviewCsv(csvText: string): {
+export function parseInterviewCsv(csvText: string, defaultDomain?: string): {
   rows: ParsedInterviewCsvRow[];
   errors: Array<{ row: number; message: string }>;
 } {
@@ -66,7 +66,8 @@ export function parseInterviewCsv(csvText: string): {
       return idx >= 0 && idx < cols.length ? cols[idx].trim() : '';
     };
 
-    const domain = get('domain').toUpperCase();
+    // College questions sent to departments have no subject area; the caller passes GENERAL.
+    const domain = (defaultDomain || get('domain')).toUpperCase();
     const type = get('type').toUpperCase() as any;
     const difficulty = (get('difficulty') || 'MEDIUM').toUpperCase() as any;
     const questionText = get('questionText');

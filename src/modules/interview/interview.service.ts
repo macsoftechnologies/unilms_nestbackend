@@ -100,6 +100,8 @@ export class InterviewService {
       domainLabel: domainCfg.label,
       programCode: student.program?.code || null,
       programName: student.program?.name || 'General Program',
+      departmentId: student.program?.departmentId || null,
+      departmentName: student.program?.department?.name || null,
       semester: student.currentSemester || 1,
       skills,
       hasSkills: skills.length > 0,
@@ -115,9 +117,13 @@ export class InterviewService {
       type?: 'TECHNICAL' | 'HR' | 'MIXED';
       length?: number;
       difficulty?: 'AUTO' | 'EASY' | 'MEDIUM' | 'HARD';
+      departmentId?: string;
     },
   ) {
-    const profile = await this.getStudentInterviewProfile(tenantId, studentId);
+    const baseProfile = await this.getStudentInterviewProfile(tenantId, studentId);
+    // Question set: the student's own department, or another department when the college allows it.
+    const practice = await this.resolvePracticeDepartment(tenantId, baseProfile, dto?.departmentId);
+    const profile = { ...baseProfile, domain: practice.domain, domainLabel: practice.domainLabel, roles: practice.roles, departmentId: practice.departmentId };
     const targetRole = String(dto?.targetRole || profile.roles[0] || 'Graduate Trainee').trim();
     const type = (['TECHNICAL', 'HR', 'MIXED'].includes(String(dto?.type || '').toUpperCase())
       ? String(dto.type).toUpperCase()
@@ -139,13 +145,22 @@ export class InterviewService {
       this.prisma.interviewQuestion.findMany({
         where: {
           isActive: true,
-          AND: [
-            { OR: [{ tenantId: null }, { tenantId }] },
-            { OR: [{ domain: profile.domain }, { domain: 'GENERAL' }] },
+          OR: [
+            // Shared questions (all colleges), by subject area.
+            { tenantId: null, OR: [{ domain: profile.domain }, { domain: 'GENERAL' }] },
+            // Older college questions added without a content creator, by subject area.
+            { tenantId, creatorId: null, targetDepartmentIds: { isEmpty: true }, OR: [{ domain: profile.domain }, { domain: 'GENERAL' }] },
+            // Content creator questions sent to every department of this college.
+            { tenantId, creatorId: { not: null }, targetDepartmentIds: { isEmpty: true } },
+            // Content creator questions sent to the student's department.
+            ...(profile.departmentId ? [{ tenantId, targetDepartmentIds: { has: profile.departmentId } }] : []),
           ],
         },
         select: {
           id: true,
+          tenantId: true,
+          creatorId: true,
+          targetDepartmentIds: true,
           domain: true,
           targetRoles: true,
           skillTags: true,
@@ -156,6 +171,11 @@ export class InterviewService {
     ]);
 
     const recentQuestionIds = recentSessions.flatMap((s) => s.questionIds || []);
+    // A question the college sent to this student's department (or to all departments) counts
+    // as a question for the student's own subject area when picking.
+    const poolForPicker = pool.map((q) =>
+      q.tenantId && (q.creatorId || (q.targetDepartmentIds || []).length > 0) ? { ...q, domain: profile.domain } : q,
+    );
     const picked = pickInterviewQuestions({
       domain: profile.domain,
       semester: profile.semester,
@@ -165,12 +185,12 @@ export class InterviewService {
       length,
       difficulty,
       recentQuestionIds,
-      pool,
+      pool: poolForPicker,
     });
 
     if (picked.questionIds.length === 0) {
       throw new BadRequestException(
-        `No active practice questions are available yet for ${profile.domainLabel}. Ask your platform administrator to add questions.`,
+        `No practice questions are available yet for ${practice.departmentName || profile.domainLabel}${type === 'HR' ? ' (HR)' : ''}. Try another type or ask your college to add questions.`,
       );
     }
 
@@ -185,6 +205,8 @@ export class InterviewService {
         type,
         difficulty,
         questionIds: picked.questionIds,
+        practiceDepartmentId: practice.departmentId,
+        practiceDepartmentName: practice.departmentName,
         profileSnapshot: {
           programName: profile.programName,
           semester: profile.semester,
@@ -488,6 +510,7 @@ export class InterviewService {
     return {
       sessionId: session.id,
       domain: session.domain,
+      practiceDepartmentName: session.practiceDepartmentName || null,
       targetRole: session.targetRole,
       type: session.type,
       difficulty: session.difficulty,
@@ -546,12 +569,142 @@ export class InterviewService {
       sessions: sessions.map((s) => ({
         id: s.id,
         date: s.completedAt || s.startedAt,
+        practiceDepartmentName: s.practiceDepartmentName || null,
         targetRole: s.targetRole,
         type: s.type,
         mcqScore: s.mcqScore,
         mcqTotal: s.mcqTotal,
         scorePct: s.mcqTotal > 0 ? Math.round((s.mcqScore / s.mcqTotal) * 100) : null,
       })),
+    };
+  }
+
+
+  // ============================================================
+  // Question sets by department (student cards) + college switch
+  // ============================================================
+  private settingsKey(tenantId: string) {
+    return `${tenantId}:interview_settings`;
+  }
+
+  async getCollegeSettings(tenantId: string) {
+    const row = await this.prisma.platformSetting.findUnique({ where: { key: this.settingsKey(tenantId) } });
+    const v: any = row?.value || {};
+    return { allowOtherDepartments: v.allowOtherDepartments !== false, updatedAt: v.updatedAt || null, updatedBy: v.updatedBy || null };
+  }
+
+  async saveCollegeSettings(tenantId: string, dto: any, user: any) {
+    const value = {
+      allowOtherDepartments: dto?.allowOtherDepartments !== false,
+      updatedAt: new Date().toISOString(),
+      updatedBy: user?.name || user?.email || 'College Admin',
+    };
+    await this.prisma.platformSetting.upsert({
+      where: { key: this.settingsKey(tenantId) },
+      update: { value: value as any },
+      create: { key: this.settingsKey(tenantId), value: value as any },
+    });
+    return value;
+  }
+
+  /** Subject area for a department (used for shared questions when a student explores another department). */
+  private async domainForDepartment(dept: { code?: string | null; name?: string | null }) {
+    const domains = await this.getDomains();
+    return resolveDomainFromProgram(domains, dept.code || null, null, dept.name || null);
+  }
+
+  private async resolvePracticeDepartment(tenantId: string, profile: any, requested?: string) {
+    const own = {
+      departmentId: profile.departmentId as string | null,
+      departmentName: profile.departmentName as string | null,
+      domain: profile.domain as string,
+      domainLabel: profile.domainLabel as string,
+      roles: profile.roles as string[],
+    };
+    const wanted = String(requested || '').trim();
+    if (!wanted || wanted === profile.departmentId) return own;
+    const settings = await this.getCollegeSettings(tenantId);
+    if (!settings.allowOtherDepartments) {
+      throw new ForbiddenException("Your college lets you practise only your own department's questions.");
+    }
+    const dept = await this.prisma.department.findFirst({ where: { id: wanted, tenantId }, select: { id: true, code: true, name: true } });
+    if (!dept) throw new BadRequestException('Choose a department of your college.');
+    const d = await this.domainForDepartment(dept);
+    return { departmentId: dept.id, departmentName: dept.name, domain: d.key, domainLabel: d.label, roles: d.roles || [] };
+  }
+
+  /** Cards for the student: own department first, then the others that have questions (if the college allows it). */
+  async getPracticeDepartments(tenantId: string, studentId: string) {
+    const profile: any = await this.getStudentInterviewProfile(tenantId, studentId);
+    const settings = await this.getCollegeSettings(tenantId);
+    const [depts, targeted, domains] = await Promise.all([
+      this.prisma.department.findMany({
+        where: { tenantId, status: { in: ['active', 'Active', 'ACTIVE'] } },
+        select: { id: true, code: true, name: true },
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.interviewQuestion.findMany({
+        where: { tenantId, isActive: true, NOT: { targetDepartmentIds: { isEmpty: true } } },
+        select: { targetDepartmentIds: true, type: true },
+      }),
+      this.getDomains(),
+    ]);
+    const tally = new Map<string, { technical: number; hr: number }>();
+    for (const q of targeted) {
+      for (const id of q.targetDepartmentIds || []) {
+        const t = tally.get(id) || { technical: 0, hr: 0 };
+        if (q.type === 'HR') t.hr++; else t.technical++;
+        tally.set(id, t);
+      }
+    }
+    // Questions every card includes: this college's all-department questions + shared questions for that card's subject area.
+    const commonFor = async (domain: string) => {
+      const rows = await this.prisma.interviewQuestion.findMany({
+        where: {
+          isActive: true,
+          OR: [
+            { tenantId: null, OR: [{ domain }, { domain: 'GENERAL' }] },
+            { tenantId, creatorId: null, targetDepartmentIds: { isEmpty: true }, OR: [{ domain }, { domain: 'GENERAL' }] },
+            { tenantId, creatorId: { not: null }, targetDepartmentIds: { isEmpty: true } },
+          ],
+        },
+        select: { type: true, domain: true, tenantId: true, creatorId: true },
+      });
+      let technical = 0; let hr = 0;
+      for (const q of rows) {
+        if (q.type === 'HR') hr++;
+        // Shared GENERAL technical questions are not used for a technical interview (same rule as the picker).
+        else if (q.domain === domain || (q.tenantId && q.creatorId)) technical++;
+      }
+      return { technical, hr };
+    };
+    const cards: any[] = [];
+    const commonCache = new Map<string, { technical: number; hr: number }>();
+    for (const d of depts) {
+      const isMine = d.id === profile.departmentId;
+      if (!isMine && !settings.allowOtherDepartments) continue;
+      const dom = isMine ? { key: profile.domain, label: profile.domainLabel, roles: profile.roles } : resolveDomainFromProgram(domains, d.code, null, d.name);
+      if (!commonCache.has(dom.key)) commonCache.set(dom.key, await commonFor(dom.key));
+      const own = tally.get(d.id) || { technical: 0, hr: 0 };
+      const common = commonCache.get(dom.key)!;
+      cards.push({
+        id: d.id,
+        code: d.code,
+        name: d.name,
+        isMine,
+        subjectArea: dom.label,
+        roles: dom.roles || [],
+        departmentQuestions: own,
+        commonQuestions: common,
+        totalQuestions: own.technical + own.hr + common.technical + common.hr,
+      });
+    }
+    cards.sort((a, b) => (a.isMine === b.isMine ? a.name.localeCompare(b.name) : a.isMine ? -1 : 1));
+    return {
+      allowOtherDepartments: settings.allowOtherDepartments,
+      myDepartmentId: profile.departmentId,
+      myDepartmentName: profile.departmentName,
+      cards,
     };
   }
 
@@ -746,5 +899,251 @@ export class InterviewService {
         weakSkills,
       };
     });
+  }
+
+  // ============================================================
+  // Content creators: write interview questions and send them to departments
+  // ============================================================
+  /** College creator → their college's departments. Platform creator → shared bank (by subject area) or one college's departments. */
+  private async resolveCreator(user: any) {
+    const role = String(user?.role || '').toUpperCase();
+    if (role !== 'CREATOR' || user?.tenantId) throw new ForbiddenException('Only content creators can manage interview questions here.');
+    const id = user?.creatorId || user?.userId || user?.id || user?.sub;
+    const c = await this.prisma.contentCreator.findUnique({
+      where: { id },
+      select: { id: true, name: true, email: true, status: true, tenantId: true, tenant: { select: { id: true, name: true, code: true, lmsEnabled: true, lmsFeatures: true } } },
+    });
+    if (!c || String(c.status).toLowerCase() !== 'active') throw new ForbiddenException('Your creator account is not active.');
+    return c;
+  }
+
+  private async departmentsOf(tenantId: string) {
+    return this.prisma.department.findMany({
+      where: { tenantId, status: { in: ['active', 'Active', 'ACTIVE'] } },
+      select: { id: true, code: true, name: true },
+      orderBy: { name: 'asc' },
+    });
+  }
+
+  async creatorContext(user: any) {
+    const c = await this.resolveCreator(user);
+    const domains = await this.getDomains();
+    if (c.tenantId && c.tenant) {
+      return {
+        scope: 'COLLEGE',
+        creatorName: c.name,
+        college: { id: c.tenant.id, name: c.tenant.name, code: c.tenant.code, interviewPrepOn: isLmsFeatureOn(c.tenant, 'interviewPrep') },
+        departments: await this.departmentsOf(c.tenantId),
+        domains,
+      };
+    }
+    const colleges = await this.prisma.tenant.findMany({
+      where: { lmsEnabled: true },
+      select: { id: true, name: true, code: true, lmsEnabled: true, lmsFeatures: true },
+      orderBy: { name: 'asc' },
+    });
+    return {
+      scope: 'PLATFORM',
+      creatorName: c.name,
+      colleges: colleges.map((t) => ({ id: t.id, name: t.name, code: t.code, interviewPrepOn: isLmsFeatureOn(t, 'interviewPrep') })),
+      domains,
+    };
+  }
+
+  async creatorCollegeDepartments(user: any, tenantId: string) {
+    const c = await this.resolveCreator(user);
+    if (c.tenantId && c.tenantId !== tenantId) throw new ForbiddenException('You can only send questions to your own college.');
+    const t = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { id: true, lmsEnabled: true } });
+    if (!t?.lmsEnabled) throw new BadRequestException('This college does not have the LMS.');
+    return this.departmentsOf(tenantId);
+  }
+
+  /** Works out where a question goes: { tenantId, domain, targetDepartmentIds }. */
+  private async creatorAudience(c: { tenantId: string | null }, dto: any) {
+    const wantsShared = !c.tenantId && String(dto?.audience || '').toUpperCase() === 'ALL_COLLEGES';
+    if (wantsShared) {
+      const domain = String(dto?.domain || '').trim().toUpperCase();
+      const domains = await this.getDomains();
+      if (!domains.some((d) => d.key === domain)) throw new BadRequestException('Choose the subject area for questions shared with all colleges.');
+      return { tenantId: null as string | null, domain, targetDepartmentIds: [] as string[] };
+    }
+    const tenantId = c.tenantId || String(dto?.tenantId || '').trim();
+    if (!tenantId) throw new BadRequestException('Choose the college that receives these questions.');
+    if (!c.tenantId) {
+      const t = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { lmsEnabled: true } });
+      if (!t?.lmsEnabled) throw new BadRequestException('This college does not have the LMS.');
+    }
+    const ids: string[] = Array.from(new Set((Array.isArray(dto?.departmentIds) ? dto.departmentIds : []).map((x: any) => String(x))));
+    if (ids.length) {
+      const found = await this.prisma.department.count({ where: { tenantId, id: { in: ids } } });
+      if (found !== ids.length) throw new BadRequestException('One or more departments do not belong to this college.');
+    }
+    return { tenantId, domain: 'GENERAL', targetDepartmentIds: ids };
+  }
+
+  private questionBody(dto: any) {
+    const type = String(dto?.type || 'MCQ').trim().toUpperCase();
+    const difficulty = String(dto?.difficulty || 'MEDIUM').trim().toUpperCase();
+    const questionText = String(dto?.questionText || '').trim();
+    if (!questionText) throw new BadRequestException('Enter the question.');
+    if (!['MCQ', 'SHORT_ANSWER', 'HR'].includes(type)) throw new BadRequestException('Question type must be MCQ, Short answer or HR.');
+    if (!['EASY', 'MEDIUM', 'HARD'].includes(difficulty)) throw new BadRequestException('Difficulty must be Easy, Medium or Hard.');
+    let options: string[] | null = null;
+    let correctOptionIndex: number | null = null;
+    if (type === 'MCQ') {
+      options = (Array.isArray(dto?.options) ? dto.options : []).map((o: any) => String(o ?? '').trim()).filter(Boolean);
+      if (options.length < 2) throw new BadRequestException('An MCQ needs at least 2 options.');
+      correctOptionIndex = Number(dto?.correctOptionIndex ?? 0);
+      if (!Number.isInteger(correctOptionIndex) || correctOptionIndex < 0 || correctOptionIndex >= options.length) {
+        throw new BadRequestException('Choose which option is correct.');
+      }
+    }
+    const list = (v: any, lower = false) =>
+      (Array.isArray(v) ? v : String(v || '').split(/[|,]/)).map((x: any) => String(x).trim()).map((x: string) => (lower ? x.toLowerCase() : x)).filter(Boolean);
+    return {
+      type,
+      difficulty,
+      questionText,
+      options: options as any,
+      correctOptionIndex,
+      targetRoles: list(dto?.targetRoles),
+      skillTags: list(dto?.skillTags, true),
+      modelAnswer: String(dto?.modelAnswer || '').trim() || null,
+      explanation: String(dto?.explanation || '').trim() || null,
+    };
+  }
+
+  /** Questions a creator may see and change. */
+  private creatorScopeWhere(c: { id: string; tenantId: string | null }) {
+    return c.tenantId ? { tenantId: c.tenantId } : { OR: [{ tenantId: null }, { creatorId: c.id }] };
+  }
+
+  private async decorateForCreator(items: any[]) {
+    const deptIds = Array.from(new Set(items.flatMap((q) => q.targetDepartmentIds || [])));
+    const tenantIds = Array.from(new Set(items.map((q) => q.tenantId).filter(Boolean)));
+    const depts: { id: string; name: string }[] = deptIds.length
+      ? await this.prisma.department.findMany({ where: { id: { in: deptIds as string[] } }, select: { id: true, name: true } })
+      : [];
+    const tenants: { id: string; name: string; code: string }[] = tenantIds.length
+      ? await this.prisma.tenant.findMany({ where: { id: { in: tenantIds as string[] } }, select: { id: true, name: true, code: true } })
+      : [];
+    const dn = new Map<string, string>(depts.map((d) => [d.id, d.name]));
+    const tn = new Map<string, { id: string; name: string; code: string }>(tenants.map((t) => [t.id, t]));
+    return items.map((q) => ({
+      ...q,
+      collegeName: q.tenantId ? tn.get(q.tenantId)?.name || '' : null,
+      audienceLabel: !q.tenantId
+        ? `All colleges · ${q.domain}`
+        : (q.targetDepartmentIds || []).length
+          ? (q.targetDepartmentIds as string[]).map((id) => dn.get(id) || 'Removed department').join(', ')
+          : 'All departments',
+    }));
+  }
+
+  async creatorListQuestions(user: any, query: any) {
+    const c = await this.resolveCreator(user);
+    const and: any[] = [this.creatorScopeWhere(c)];
+    if (query?.tenantId && !c.tenantId) and.push({ tenantId: String(query.tenantId) });
+    if (query?.shared === 'true' && !c.tenantId) and.push({ tenantId: null });
+    if (query?.departmentId) and.push({ OR: [{ targetDepartmentIds: { has: String(query.departmentId) } }, { targetDepartmentIds: { isEmpty: true }, tenantId: { not: null } }] });
+    if (query?.domain && query.domain !== 'ALL') and.push({ domain: String(query.domain).toUpperCase() });
+    if (query?.type && query.type !== 'ALL') and.push({ type: String(query.type).toUpperCase() });
+    if (query?.difficulty && query.difficulty !== 'ALL') and.push({ difficulty: String(query.difficulty).toUpperCase() });
+    if (query?.active === 'true') and.push({ isActive: true });
+    if (query?.active === 'false') and.push({ isActive: false });
+    if (query?.search) and.push({ questionText: { contains: String(query.search), mode: 'insensitive' } });
+    const where = { AND: and };
+    const page = Math.max(1, Number(query?.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(query?.limit) || 25));
+    const [items, total] = await Promise.all([
+      this.prisma.interviewQuestion.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (page - 1) * limit, take: limit }),
+      this.prisma.interviewQuestion.count({ where }),
+    ]);
+    return { items: await this.decorateForCreator(items), total, page, limit };
+  }
+
+  async creatorCreateQuestion(user: any, dto: any) {
+    const c = await this.resolveCreator(user);
+    const audience = await this.creatorAudience(c, dto);
+    const body = this.questionBody(dto);
+    const q = await this.prisma.interviewQuestion.create({
+      data: { id: crypto.randomUUID(), ...audience, ...body, isActive: true, creatorId: c.id, createdBy: c.name || c.email },
+    });
+    return (await this.decorateForCreator([q]))[0];
+  }
+
+  private async creatorOwned(c: { id: string; tenantId: string | null }, id: string) {
+    const q = await this.prisma.interviewQuestion.findFirst({ where: { AND: [{ id }, this.creatorScopeWhere(c)] } });
+    if (!q) throw new NotFoundException('Question not found.');
+    return q;
+  }
+
+  async creatorUpdateQuestion(user: any, id: string, dto: any) {
+    const c = await this.resolveCreator(user);
+    const existing = await this.creatorOwned(c, id);
+    const body = this.questionBody({ ...existing, ...dto });
+    const data: any = { ...body };
+    if (existing.tenantId) {
+      if (dto?.departmentIds !== undefined) {
+        data.targetDepartmentIds = (await this.creatorAudience({ tenantId: existing.tenantId }, { departmentIds: dto.departmentIds })).targetDepartmentIds;
+      }
+    } else if (dto?.domain !== undefined) {
+      data.domain = (await this.creatorAudience({ tenantId: null }, { audience: 'ALL_COLLEGES', domain: dto.domain })).domain;
+    }
+    const q = await this.prisma.interviewQuestion.update({ where: { id }, data });
+    return (await this.decorateForCreator([q]))[0];
+  }
+
+  async creatorSetActive(user: any, id: string, isActive: boolean) {
+    const c = await this.resolveCreator(user);
+    await this.creatorOwned(c, id);
+    const q = await this.prisma.interviewQuestion.update({ where: { id }, data: { isActive: Boolean(isActive) } });
+    return (await this.decorateForCreator([q]))[0];
+  }
+
+  /** CSV upload: every row goes to the same place (departments, or all colleges by subject area). */
+  async creatorImportCsv(user: any, dto: any) {
+    const c = await this.resolveCreator(user);
+    // Shared questions (platform creator, all colleges) without a subject area on the form take it from each row.
+    const perRow = !c.tenantId && String(dto?.audience || '').toUpperCase() === 'ALL_COLLEGES' && !String(dto?.domain || '').trim();
+    const audience = perRow ? null : await this.creatorAudience(c, dto);
+    const sharedPerRow = audience === null;
+    const { rows, errors } = parseInterviewCsv(String(dto?.csvText || ''), sharedPerRow ? undefined : audience!.domain);
+    if (sharedPerRow) {
+      const keys = new Set((await this.getDomains()).map((d) => d.key));
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (!keys.has(rows[i].domain)) { errors.push({ row: i + 2, message: `Unknown subject area "${rows[i].domain}"` }); rows.splice(i, 1); }
+      }
+    }
+    if (errors.length && dto?.partial !== true) return { imported: 0, errors };
+    if (!rows.length) return { imported: 0, errors };
+    await this.prisma.interviewQuestion.createMany({
+      data: rows.map((r) => ({
+        id: crypto.randomUUID(),
+        tenantId: sharedPerRow ? null : audience!.tenantId,
+        domain: sharedPerRow ? r.domain : audience!.domain,
+        targetDepartmentIds: sharedPerRow ? [] : audience!.targetDepartmentIds,
+        targetRoles: r.targetRoles,
+        skillTags: r.skillTags,
+        type: r.type,
+        difficulty: r.difficulty,
+        questionText: r.questionText,
+        options: r.options as any,
+        correctOptionIndex: r.correctOptionIndex,
+        modelAnswer: r.modelAnswer,
+        explanation: r.explanation,
+        isActive: true,
+        creatorId: c.id,
+        createdBy: c.name || c.email,
+      })),
+    });
+    return { imported: rows.length, errors };
+  }
+
+  /** Subject areas (used for shared questions and to match students to them): platform creators keep this list. */
+  async creatorSaveDomains(user: any, domains: any) {
+    const c = await this.resolveCreator(user);
+    if (c.tenantId) throw new ForbiddenException('Only platform content creators can change subject areas.');
+    return this.saveDomains(domains);
   }
 }

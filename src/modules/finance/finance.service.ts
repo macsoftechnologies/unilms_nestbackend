@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import { SmsService } from '../sms/sms.service';
 import { buildReceiptNumber, cleanReceiptPrefix, getReceiptPrefix, receiptPrefixKey } from '../../common/helpers/receipt-prefix.helper';
 import { sameAcademicYear } from '../../common/helpers/academic-year.helper';
 import { randomBytes } from 'crypto';
@@ -13,13 +14,14 @@ import {
   isPagedRequest,
   pagedResult,
 } from '../../common/helpers/paging.helper';
-import { istDateRangeBounds } from '../../common/helpers/export.helper';
+import { istDateRangeBounds, formatDateDDMMYYYY } from '../../common/helpers/export.helper';
 
 @Injectable()
 export class FinanceService {
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly auditService?: AuditService,
+    @Optional() private readonly sms?: SmsService,
   ) {}
 
   // --- FEE STRUCTURES ---
@@ -873,6 +875,19 @@ export class FinanceService {
       oldValue: invoice.status,
       newValue: newStatus,
     });
+
+    // Version 1.1: "payment received" SMS to the parent (or the student when no parent number). Never blocks the receipt.
+    if (this.sms && invoice.studentId) {
+      const studentName = invoice.student?.firstName || invoice.student?.user?.name || 'Student';
+      const amountText = Number(amount).toLocaleString('en-IN');
+      const dateText = formatDateDDMMYYYY(payment.paidAt || new Date());
+      const sms = this.sms;
+      setImmediate(async () => {
+        const parents = (await sms.parentRecipients(tenantId, [invoice.studentId]).catch(() => [])).filter((r) => r.phone);
+        const to = parents.length ? parents : [{ phone: invoice.student?.phone, name: studentName }];
+        await sms.sendEvent(tenantId, 'PAYMENT_RECEIVED', to, [amountText, studentName, rcptNum, dateText]);
+      });
+    }
 
     return {
       ...payment,

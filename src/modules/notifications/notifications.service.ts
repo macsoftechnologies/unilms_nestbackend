@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, Optional } from '@nestjs/common';
+import { SmsService } from '../sms/sms.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { RedisService } from '../../common/redis/redis.service';
 import { AuditService } from '../../common/audit/audit.service';
@@ -9,7 +10,34 @@ export class NotificationsService {
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
     @Optional() private readonly auditService?: AuditService,
+    @Optional() private readonly sms?: SmsService,
   ) {}
+
+  /** Version 1.1: "Also send SMS" on an announcement. Runs after the in-app broadcast is saved; never blocks it. */
+  private smsBroadcast(tenantId: string, audience: string, data: any, title: string) {
+    if (!this.sms) return;
+    const sms = this.sms;
+    setImmediate(async () => {
+      try {
+        if (!(await sms.isEventOn(tenantId, 'BROADCAST'))) return;
+        const active = { in: ['Active', 'active', 'ACTIVE'] };
+        let recipients: Array<{ phone?: string | null; name?: string | null }> = [];
+        if (audience === 'STAFF') {
+          recipients = (await this.prisma.staffProfile.findMany({ where: { tenantId, status: active }, select: { phone: true, firstName: true } })).map((r) => ({ phone: r.phone, name: r.firstName }));
+        } else if (audience === 'PARENTS') {
+          const studentIds = (await this.prisma.studentProfile.findMany({ where: { tenantId, status: active }, select: { id: true } })).map((s) => s.id);
+          recipients = await sms.parentRecipients(tenantId, studentIds);
+        } else {
+          const where: any = { tenantId, status: active };
+          if (audience === 'SECTION') where.sectionId = String(data?.sectionId || '');
+          if (audience === 'COHORT') where.cohortId = String(data?.cohortId || '');
+          recipients = (await this.prisma.studentProfile.findMany({ where, select: { phone: true, firstName: true } })).map((r) => ({ phone: r.phone, name: r.firstName }));
+        }
+        const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true } });
+        await sms.sendEvent(tenantId, 'BROADCAST', recipients, [String(title).slice(0, 30), tenant?.name || 'College']);
+      } catch { /* logged inside SmsService */ }
+    });
+  }
 
   async findNotifications(tenantId: string, userId?: string, unreadOnly = false) {
     if (!userId) return [];
@@ -208,7 +236,9 @@ export class NotificationsService {
       });
 
       await this.redis.delByPattern(`notif:${tenantId}:*`);
-      return { broadcastId: broadcast.id, sentCount: uniqueUserIds.length, audience, targetLabel };
+      const wantSms = data?.sendSms === true || String(data?.sendSms) === 'true';
+      if (wantSms) this.smsBroadcast(tenantId, audience, data, title);
+      return { broadcastId: broadcast.id, sentCount: uniqueUserIds.length, audience, targetLabel, smsRequested: wantSms };
     }
 
     if (!data?.userId) {

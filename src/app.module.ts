@@ -36,6 +36,8 @@ import { FacultyModule } from './modules/faculty/faculty.module';
 import { TeachingMethodsModule } from './modules/teaching-methods/teaching-methods.module';
 import { LearningActivitiesModule } from './modules/learning-activities/learning-activities.module';
 import { ProjectsModule } from './modules/projects/projects.module';
+import { OnlinePaymentsModule } from './modules/online-payments/online-payments.module';
+import { SmsModule } from './modules/sms/sms.module';
 import { LmsModule } from './modules/lms/lms.module';
 import { CbtModule } from './modules/cbt/cbt.module';
 import { ParentModule } from './modules/parent/parent.module';
@@ -91,6 +93,8 @@ import { HealthController } from './modules/health/health.controller';
     TeachingMethodsModule,
     LearningActivitiesModule,
     ProjectsModule,
+    OnlinePaymentsModule,
+    SmsModule,
     LmsModule,
     CbtModule,
     ParentModule,
