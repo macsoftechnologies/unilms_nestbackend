@@ -166,7 +166,6 @@ async function main() {
           order: 1,
           title: 'Initial Project Plan',
           dueDate: daysAhead(20),
-          maxScore: 25,
         },
       });
       bump('internshipMilestone');

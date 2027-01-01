@@ -7,7 +7,7 @@
  *   npx ts-node --transpile-only scripts/test-auth-and-tenant.ts
  */
 import 'reflect-metadata';
-import * as assert from 'assert/strict';
+import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
@@ -145,7 +145,7 @@ test('TenantBindingGuard: deleted tenant returns 403 TENANT_DELETED', async () =
   const guard = new TenantBindingGuard(reflector, makePrisma({ tenant: null }));
   await assert.rejects(
     () => guard.canActivate(ctx),
-    (err: any) => err instanceof ForbiddenException && err.getResponse()?.error === 'TENANT_DELETED',
+    (err: any) => err instanceof ForbiddenException && (err.getResponse() as any)?.error === 'TENANT_DELETED',
   );
 });
 
