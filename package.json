@@ -7,6 +7,9 @@
   "license": "UNLICENSED",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "test": "ts-node --transpile-only scripts/test-auth-and-tenant.ts && ts-node --transpile-only scripts/test-roles-guard.ts",
+    "test:auth": "ts-node --transpile-only scripts/test-auth-and-tenant.ts",
+    "test:roles": "ts-node --transpile-only scripts/test-roles-guard.ts",
     "start": "ts-node src/main.ts",
     "start:dev": "ts-node src/main.ts",
     "start:prod": "node dist/src/main.js",
