@@ -5589,3 +5589,23 @@ model SmsLog {
   @@index([tenantId, event])
   @@map("sms_logs")
 }
+
+model DemoRequest {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @db.VarChar(120)
+  role      String   @db.VarChar(80)
+  college   String   @db.VarChar(200)
+  strength  String   @db.VarChar(60)
+  phone     String   @db.VarChar(30)
+  email     String   @db.VarChar(160)
+  status    String   @default("NEW") @db.VarChar(20)
+  notes     String?  @db.Text
+  ipAddress String?  @db.VarChar(64)
+  userAgent String?  @db.VarChar(300)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, createdAt])
+  @@index([email, createdAt])
+  @@map("demo_requests")
+}
